@@ -1,0 +1,1271 @@
+namespace aortix
+
+pub struct PropSpec {
+    pub name: str
+    pub schema: Schema
+    pub required: bool
+}
+
+pub struct NamedSchema {
+    pub name: str
+    pub schema: Schema
+}
+
+pub enum SchemaKind {
+    String { min_len: Option<u64>, max_len: Option<u64>, format: str, allowed: Vec<str> }
+    Integer { min: Option<i64>, max: Option<i64> }
+    Number { min: Option<f64>, max: Option<f64> }
+    Boolean
+    Array { item: Vec<Schema>, min_items: Option<u64>, max_items: Option<u64> }
+    Object { props: Vec<PropSpec>, additional_properties: bool }
+    Ref { name: str }
+    Any
+}
+
+pub struct Schema {
+    pub kind: SchemaKind
+    pub nullable: bool
+    pub description: str
+    pub example: str
+}
+
+@derive(std.Json, std.Eq)
+pub struct ValidationIssue {
+    pub path: str
+    pub message: str
+}
+
+@derive(std.Json)
+struct ValidationErrorBody {
+    pub error: str
+    pub issues: Vec<ValidationIssue>
+}
+
+pub fn Schema.string() -> Schema {
+    Schema {
+        kind: .String { min_len: .None, max_len: .None, format: "", allowed: [] }
+        nullable: false
+        description: ""
+        example: ""
+    }
+}
+
+pub fn Schema.integer() -> Schema {
+    Schema {
+        kind: .Integer { min: .None, max: .None }
+        nullable: false
+        description: ""
+        example: ""
+    }
+}
+
+pub fn Schema.number() -> Schema {
+    Schema {
+        kind: .Number { min: .None, max: .None }
+        nullable: false
+        description: ""
+        example: ""
+    }
+}
+
+pub fn Schema.boolean() -> Schema {
+    Schema {
+        kind: .Boolean
+        nullable: false
+        description: ""
+        example: ""
+    }
+}
+
+pub fn Schema.array(move item: Schema) -> Schema {
+    let items: Vec<Schema> = []
+    items.push(move item)
+    Schema {
+        kind: .Array { item: move items, min_items: .None, max_items: .None }
+        nullable: false
+        description: ""
+        example: ""
+    }
+}
+
+pub fn Schema.object() -> Schema {
+    Schema {
+        kind: .Object { props: [], additional_properties: true }
+        nullable: false
+        description: ""
+        example: ""
+    }
+}
+
+pub fn Schema.ref_name(name: str) -> Schema {
+    Schema {
+        kind: .Ref { name: name.clone() }
+        nullable: false
+        description: ""
+        example: ""
+    }
+}
+
+pub fn Schema.any() -> Schema {
+    Schema {
+        kind: .Any
+        nullable: false
+        description: ""
+        example: ""
+    }
+}
+
+pub fn Schema.nullable(move s: Schema) -> Schema {
+    s.nullable = true
+    s
+}
+
+pub fn Schema.description(move s: Schema, desc: str) -> Schema {
+    s.description = desc.clone()
+    s
+}
+
+pub fn Schema.example(move s: Schema, ex: str) -> Schema {
+    s.example = ex.clone()
+    s
+}
+
+pub fn Schema.min_len(move s: Schema, n: u64) -> Schema {
+    match s.kind {
+        .String { min_len: _, max_len, format, allowed } => {
+            s.kind = .String { min_len: .Some(n), max_len: max_len, format: format.clone(), allowed: allowed.clone() }
+        }
+        _ => ()
+    }
+    s
+}
+
+pub fn Schema.max_len(move s: Schema, n: u64) -> Schema {
+    match s.kind {
+        .String { min_len, max_len: _, format, allowed } => {
+            s.kind = .String { min_len: min_len, max_len: .Some(n), format: format.clone(), allowed: allowed.clone() }
+        }
+        _ => ()
+    }
+    s
+}
+
+pub fn Schema.format(move s: Schema, fmt: str) -> Schema {
+    match s.kind {
+        .String { min_len, max_len, format: _, allowed } => {
+            s.kind = .String { min_len: min_len, max_len: max_len, format: fmt.clone(), allowed: allowed.clone() }
+        }
+        _ => ()
+    }
+    s
+}
+
+pub fn Schema.enum_values(move s: Schema, move vals: Vec<str>) -> Schema {
+    match s.kind {
+        .String { min_len, max_len, format, allowed: _ } => {
+            s.kind = .String { min_len: min_len, max_len: max_len, format: format.clone(), allowed: move vals }
+        }
+        _ => ()
+    }
+    s
+}
+
+pub fn Schema.min_i64(move s: Schema, n: i64) -> Schema {
+    match s.kind {
+        .Integer { min: _, max } => {
+            s.kind = .Integer { min: .Some(n), max: max }
+        }
+        _ => ()
+    }
+    s
+}
+
+pub fn Schema.max_i64(move s: Schema, n: i64) -> Schema {
+    match s.kind {
+        .Integer { min, max: _ } => {
+            s.kind = .Integer { min: min, max: .Some(n) }
+        }
+        _ => ()
+    }
+    s
+}
+
+pub fn Schema.min_f64(move s: Schema, n: f64) -> Schema {
+    match s.kind {
+        .Number { min: _, max } => {
+            s.kind = .Number { min: .Some(n), max: max }
+        }
+        _ => ()
+    }
+    s
+}
+
+pub fn Schema.max_f64(move s: Schema, n: f64) -> Schema {
+    match s.kind {
+        .Number { min, max: _ } => {
+            s.kind = .Number { min: min, max: .Some(n) }
+        }
+        _ => ()
+    }
+    s
+}
+
+pub fn Schema.min_items(move s: Schema, n: u64) -> Schema {
+    match s.kind {
+        .Array { item, min_items: _, max_items } => {
+            s.kind = .Array { item: item.clone(), min_items: .Some(n), max_items: max_items }
+        }
+        _ => ()
+    }
+    s
+}
+
+pub fn Schema.max_items(move s: Schema, n: u64) -> Schema {
+    match s.kind {
+        .Array { item, min_items, max_items: _ } => {
+            s.kind = .Array { item: item.clone(), min_items: min_items, max_items: .Some(n) }
+        }
+        _ => ()
+    }
+    s
+}
+
+priv fn upsert_prop(mut props: Vec<PropSpec>, name: str, move prop_schema: Schema, required: bool) {
+    let i: u64 = 0u64
+    while i < props.len() {
+        if props[i].name == name {
+            props[i] = PropSpec { name: name.clone(), schema: move prop_schema, required: required }
+            return
+        }
+        i += 1u64
+    }
+    props.push(PropSpec { name: name.clone(), schema: move prop_schema, required: required })
+}
+
+pub fn Schema.prop(move s: Schema, name: str, move prop_schema: Schema) -> Schema {
+    match s.kind {
+        .Object { props, additional_properties } => {
+            let next = props.clone()
+            upsert_prop(mut next, name, move prop_schema, true)
+            s.kind = .Object { props: move next, additional_properties: additional_properties }
+        }
+        _ => ()
+    }
+    s
+}
+
+pub fn Schema.optional(move s: Schema, name: str, move prop_schema: Schema) -> Schema {
+    match s.kind {
+        .Object { props, additional_properties } => {
+            let next = props.clone()
+            upsert_prop(mut next, name, move prop_schema, false)
+            s.kind = .Object { props: move next, additional_properties: additional_properties }
+        }
+        _ => ()
+    }
+    s
+}
+
+pub fn Schema.strict(move s: Schema) -> Schema {
+    match s.kind {
+        .Object { props, additional_properties: _ } => {
+            s.kind = .Object { props: props.clone(), additional_properties: false }
+        }
+        _ => ()
+    }
+    s
+}
+
+priv fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+priv fn is_ascii_alnum(c: u8) -> bool {
+    is_ascii_alpha(c) || (c >= 48u8 && c <= 57u8)
+}
+
+priv fn is_email_local_char(c: u8) -> bool {
+    is_ascii_alnum(c)
+        || c == 33u8
+        || c == 35u8
+        || c == 36u8
+        || c == 37u8
+        || c == 38u8
+        || c == 39u8
+        || c == 42u8
+        || c == 43u8
+        || c == 45u8
+        || c == 46u8
+        || c == 61u8
+        || c == 63u8
+        || c == 94u8
+        || c == 95u8
+        || c == 96u8
+        || c == 123u8
+        || c == 124u8
+        || c == 125u8
+        || c == 126u8
+}
+
+priv fn is_valid_email(s: str) -> bool {
+    let b: [u8] = s
+    let len = b.len()
+    if len < 5u64 || len > 254u64 {
+        return false
+    }
+    let at_pos: u64 = len
+    let i: u64 = 0u64
+    while i < len {
+        if b[i] == 64u8 {
+            if at_pos != len {
+                return false
+            }
+            at_pos = i
+        }
+        i += 1u64
+    }
+    if at_pos == 0u64 || at_pos > 64u64 || at_pos + 3u64 >= len {
+        return false
+    }
+    // Validate local part: no leading/trailing/consecutive dots, safe RFC 5322 atext + '.'
+    if b[0u64] == 46u8 || b[at_pos - 1u64] == 46u8 {
+        return false
+    }
+    let li: u64 = 0u64
+    let prev_dot = false
+    while li < at_pos {
+        let c = b[li]
+        if !is_email_local_char(c) {
+            return false
+        }
+        if c == 46u8 {
+            if prev_dot {
+                return false
+            }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+        li += 1u64
+    }
+    // Validate domain: dot-separated DNS labels [a-zA-Z0-9-], >= 2 labels, no leading/trailing '-' or '.'
+    let d_start = at_pos + 1u64
+    if b[d_start] == 46u8 || b[len - 1u64] == 46u8 {
+        return false
+    }
+    let label_len: u64 = 0u64
+    let label_count: u64 = 0u64
+    let di = d_start
+    while di < len {
+        let c = b[di]
+        if c == 46u8 {
+            if label_len == 0u64 || label_len > 63u64 || b[di - 1u64] == 45u8 {
+                return false
+            }
+            label_count += 1u64
+            label_len = 0u64
+        } else {
+            if !(is_ascii_alnum(c) || c == 45u8) {
+                return false
+            }
+            if label_len == 0u64 && c == 45u8 {
+                return false
+            }
+            label_len += 1u64
+        }
+        di += 1u64
+    }
+    if label_len == 0u64 || label_len > 63u64 || b[len - 1u64] == 45u8 {
+        return false
+    }
+    label_count += 1u64
+    label_count >= 2u64
+}
+
+priv fn is_uri_char(c: u8) -> bool {
+    if c <= 32u8 || c >= 127u8 {
+        return false
+    }
+    // Reject RFC 3986 disallowed / XSS characters: < > " { } | \ ^ `
+    c != 60u8
+        && c != 62u8
+        && c != 34u8
+        && c != 123u8
+        && c != 125u8
+        && c != 124u8
+        && c != 92u8
+        && c != 94u8
+        && c != 96u8
+}
+
+priv fn is_valid_uri(s: str) -> bool {
+    let b: [u8] = s
+    let len = b.len()
+    if len < 3u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    let colon: u64 = len
+    while i < len {
+        let c = b[i]
+        if !is_uri_char(c) {
+            return false
+        }
+        if c == 58u8 && colon == len {
+            colon = i
+        }
+        i += 1u64
+    }
+    if colon == 0u64 || colon + 1u64 >= len {
+        return false
+    }
+    // RFC 3986 scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+    if !is_ascii_alpha(b[0u64]) {
+        return false
+    }
+    let si: u64 = 1u64
+    while si < colon {
+        let c = b[si]
+        if !(is_ascii_alnum(c) || c == 43u8 || c == 45u8 || c == 46u8) {
+            return false
+        }
+        si += 1u64
+    }
+    // Block unsafe executable URI schemes
+    if eq_ignore_ascii_case(b, 0u64, colon, "javascript")
+        || eq_ignore_ascii_case(b, 0u64, colon, "data")
+        || eq_ignore_ascii_case(b, 0u64, colon, "vbscript")
+    {
+        return false
+    }
+    if eq_ignore_ascii_case(b, 0u64, colon, "http") || eq_ignore_ascii_case(b, 0u64, colon, "https") {
+        if colon + 3u64 >= len || b[colon + 1u64] != 47u8 || b[colon + 2u64] != 47u8 {
+            return false
+        }
+        let host_start = colon + 3u64
+        let host_end = host_start
+        while host_end < len && b[host_end] != 47u8 && b[host_end] != 63u8 && b[host_end] != 35u8 {
+            host_end += 1u64
+        }
+        if host_end == host_start {
+            return false
+        }
+        // Reject leading ':' or '.' or '?' in host; require at least one alnum or '[' (IPv6)
+        let hc0 = b[host_start]
+        if !(is_ascii_alnum(hc0) || hc0 == 91u8) {
+            return false
+        }
+        return true
+    }
+    true
+}
+
+priv fn is_hex_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+}
+
+priv fn is_valid_uuid(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 36u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 36u64 {
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b[i] != 45u8 {
+                return false
+            }
+        } else if !is_hex_byte(b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn unicode_char_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _ in s.chars() {
+        n += 1u64
+    }
+    n
+}
+
+@derive(Copy)
+enum ParsedJsonInt {
+    NotInteger
+    Signed { v: i64 }
+    Unsigned { v: u64 }
+    OutOfRange { negative: bool }
+}
+
+priv fn parse_json_number_as_int(text: str) -> ParsedJsonInt {
+    let b: [u8] = text
+    let len = b.len()
+    if len == 0u64 {
+        return .NotInteger
+    }
+    let i: u64 = 0u64
+    let negative = false
+    if b[0u64] == 45u8 {
+        negative = true
+        i = 1u64
+    }
+    let int_start = i
+    while i < len && b[i] >= 48u8 && b[i] <= 57u8 {
+        i += 1u64
+    }
+    let int_end = i
+    if int_end == int_start {
+        return .NotInteger
+    }
+    let frac_start = i
+    let frac_end = i
+    if i < len && b[i] == 46u8 {
+        i += 1u64
+        frac_start = i
+        while i < len && b[i] >= 48u8 && b[i] <= 57u8 {
+            i += 1u64
+        }
+        frac_end = i
+        if frac_end == frac_start {
+            return .NotInteger
+        }
+    }
+    let exp_val: i64 = 0i64
+    let exp_overflow = false
+    if i < len && (b[i] == 101u8 || b[i] == 69u8) {
+        i += 1u64
+        let exp_neg = false
+        if i < len && (b[i] == 43u8 || b[i] == 45u8) {
+            exp_neg = b[i] == 45u8
+            i += 1u64
+        }
+        let exp_start = i
+        let mag: i64 = 0i64
+        while i < len && b[i] >= 48u8 && b[i] <= 57u8 {
+            if mag < 1_000_000i64 {
+                mag = mag * 10i64 + (b[i] - 48u8).to_i64()
+            } else {
+                exp_overflow = true
+            }
+            i += 1u64
+        }
+        if i == exp_start {
+            return .NotInteger
+        }
+        exp_val = if exp_neg { -mag } else { mag }
+    }
+    if i != len {
+        return .NotInteger
+    }
+
+    // Collect all significant digits (int + frac) and track decimal point position
+    let digits: Vec<u8> = []
+    let k = int_start
+    while k < int_end {
+        digits.push(b[k] - 48u8)
+        k += 1u64
+    }
+    let f = frac_start
+    while f < frac_end {
+        digits.push(b[f] - 48u8)
+        f += 1u64
+    }
+    // Strip leading zeros and trailing zeros to get exact fractional shift
+    let first_nz: u64 = 0u64
+    while first_nz < digits.len() && digits[first_nz] == 0u8 {
+        first_nz += 1u64
+    }
+    if first_nz == digits.len() {
+        return .Signed { v: 0i64 }
+    }
+    let last_nz = digits.len() - 1u64
+    while last_nz > first_nz && digits[last_nz] == 0u8 {
+        last_nz -= 1u64
+    }
+    // Number of decimal places from last_nz to the right of the decimal point:
+    // position of decimal point is at index (int_end - int_start) + exp_val
+    // integer iff (last_nz + 1) <= (int_end - int_start) + exp_val
+    if exp_overflow {
+        if exp_val < 0i64 {
+            return .NotInteger
+        }
+        return .OutOfRange { negative: negative }
+    }
+    let int_digits_len = (int_end - int_start).to_i64()
+    let needed_places = (last_nz + 1u64).to_i64()
+    let eff_int_len = int_digits_len + exp_val
+    if needed_places > eff_int_len {
+        return .NotInteger
+    }
+    // Exact integer! Accumulate into u64 magnitude
+    let trailing_zeros = eff_int_len - needed_places
+    if (last_nz - first_nz + 1u64).to_i64() + trailing_zeros > 20i64 {
+        return .OutOfRange { negative: negative }
+    }
+    let mag_u64: u64 = 0u64
+    let d_idx = first_nz
+    while d_idx <= last_nz {
+        let dig = digits[d_idx].to_u64()
+        if mag_u64 > (std.u64.MAX - dig) / 10u64 {
+            return .OutOfRange { negative: negative }
+        }
+        mag_u64 = mag_u64 * 10u64 + dig
+        d_idx += 1u64
+    }
+    let z: i64 = 0i64
+    while z < trailing_zeros {
+        if mag_u64 > std.u64.MAX / 10u64 {
+            return .OutOfRange { negative: negative }
+        }
+        mag_u64 = mag_u64 * 10u64
+        z += 1i64
+    }
+    if negative {
+        if mag_u64 > 9223372036854775808u64 {
+            return .OutOfRange { negative: true }
+        }
+        if mag_u64 == 9223372036854775808u64 {
+            return .Signed { v: -9223372036854775807i64 - 1i64 }
+        }
+        return .Signed { v: -(mag_u64.to_i64()) }
+    }
+    if mag_u64 <= 9223372036854775807u64 {
+        return .Signed { v: mag_u64.to_i64() }
+    }
+    .Unsigned { v: mag_u64 }
+}
+
+priv fn find_named_schema_idx(components: [NamedSchema], name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < components.len() {
+        if components[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn child_path(base: str, key: str) -> str {
+    if base.is_empty() {
+        return key.clone()
+    }
+    "$base.$key"
+}
+
+priv fn index_path(base: str, idx: u64) -> str {
+    if base.is_empty() {
+        return "[$idx]"
+    }
+    "$base[$idx]"
+}
+
+priv fn check_duplicate_keys(val: std.json.Value, path: str, mut issues: Vec<ValidationIssue>) -> bool {
+    match val {
+        .Object { keys, values: _ } => {
+            let found_dup = false
+            let n = keys.len()
+            let i: u64 = 0u64
+            while i < n {
+                let k = keys[i]
+                let seen_before = false
+                let p: u64 = 0u64
+                while p < i {
+                    if keys[p] == k {
+                        seen_before = true
+                        break
+                    }
+                    p += 1u64
+                }
+                if !seen_before {
+                    let j = i + 1u64
+                    while j < n {
+                        if keys[j] == k {
+                            issues.push(ValidationIssue {
+                                path: child_path(path, k)
+                                message: "duplicate key not allowed"
+                            })
+                            found_dup = true
+                            break
+                        }
+                        j += 1u64
+                    }
+                }
+                i += 1u64
+            }
+            found_dup
+        }
+        _ => false
+    }
+}
+
+priv fn validate_rec(
+    s: Schema,
+    val: std.json.Value,
+    path: str,
+    components: [NamedSchema],
+    depth: u64,
+    mut issues: Vec<ValidationIssue>,
+) {
+    if depth > 32u64 {
+        issues.push(ValidationIssue { path: path.clone(), message: "schema nesting depth exceeded" })
+        return
+    }
+    if val.is_null() {
+        if s.nullable {
+            return
+        }
+        match s.kind {
+            .Any => { return }
+            _ => {
+                issues.push(ValidationIssue { path: path.clone(), message: "must not be null" })
+                return
+            }
+        }
+    }
+
+    match s.kind {
+        .Any => {
+            let _ = check_duplicate_keys(val, path, mut issues)
+        }
+        .Ref { name } => {
+            if find_named_schema_idx(components, name) is .Some(idx) {
+                validate_rec(components[idx].schema, val, path, components, depth + 1u64, mut issues)
+            } else {
+                issues.push(ValidationIssue { path: path.clone(), message: "unknown schema reference '$name'" })
+            }
+        }
+        .Boolean => {
+            if !val.is_bool() {
+                issues.push(ValidationIssue { path: path.clone(), message: "expected boolean" })
+            }
+        }
+        .String { min_len, max_len, format, allowed } => {
+            let .Some(sv) = val.as_str() else {
+                issues.push(ValidationIssue { path: path.clone(), message: "expected string" })
+                return
+            }
+            if min_len.is_some() || max_len.is_some() {
+                let n = unicode_char_count(sv)
+                if min_len is .Some(lo) {
+                    if n < lo {
+                        issues.push(ValidationIssue { path: path.clone(), message: "length must be at least $lo" })
+                    }
+                }
+                if max_len is .Some(hi) {
+                    if n > hi {
+                        issues.push(ValidationIssue { path: path.clone(), message: "length must be at most $hi" })
+                    }
+                }
+            }
+            if !allowed.is_empty() {
+                let ok = false
+                let ai: u64 = 0u64
+                while ai < allowed.len() {
+                    if allowed[ai] == sv {
+                        ok = true
+                        break
+                    }
+                    ai += 1u64
+                }
+                if !ok {
+                    issues.push(ValidationIssue { path: path.clone(), message: "value not in allowed enum" })
+                }
+            }
+            if format == "email" && !is_valid_email(sv) {
+                issues.push(ValidationIssue { path: path.clone(), message: "expected valid email" })
+            } else if format == "uri" && !is_valid_uri(sv) {
+                issues.push(ValidationIssue { path: path.clone(), message: "expected valid URI" })
+            } else if format == "uuid" && !is_valid_uuid(sv) {
+                issues.push(ValidationIssue { path: path.clone(), message: "expected valid UUID" })
+            }
+        }
+        .Integer { min, max } => {
+            match val {
+                .Number { value } => {
+                    match parse_json_number_as_int(value.text) {
+                        .NotInteger => {
+                            issues.push(ValidationIssue { path: path.clone(), message: "expected integer" })
+                        }
+                        .Signed { v } => {
+                            if min is .Some(lo) {
+                                if v < lo {
+                                    issues.push(ValidationIssue { path: path.clone(), message: "must be >= $lo" })
+                                }
+                            }
+                            if max is .Some(hi) {
+                                if v > hi {
+                                    issues.push(ValidationIssue { path: path.clone(), message: "must be <= $hi" })
+                                }
+                            }
+                        }
+                        .Unsigned { v } => {
+                            if min is .Some(lo) {
+                                if lo > 0i64 && v < lo.to_u64() {
+                                    issues.push(ValidationIssue { path: path.clone(), message: "must be >= $lo" })
+                                }
+                            }
+                            if max is .Some(hi) {
+                                if hi < 0i64 || v > hi.to_u64() {
+                                    issues.push(ValidationIssue { path: path.clone(), message: "must be <= $hi" })
+                                }
+                            }
+                        }
+                        .OutOfRange { negative } => {
+                            if negative {
+                                if min is .Some(lo) {
+                                    issues.push(ValidationIssue { path: path.clone(), message: "must be >= $lo" })
+                                }
+                            } else {
+                                if max is .Some(hi) {
+                                    issues.push(ValidationIssue { path: path.clone(), message: "must be <= $hi" })
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    issues.push(ValidationIssue { path: path.clone(), message: "expected integer" })
+                }
+            }
+        }
+        .Number { min, max } => {
+            let .Some(fv) = val.as_f64() else {
+                issues.push(ValidationIssue { path: path.clone(), message: "expected number" })
+                return
+            }
+            if min is .Some(lo) {
+                if fv < lo {
+                    issues.push(ValidationIssue { path: path.clone(), message: "must be >= $lo" })
+                }
+            }
+            if max is .Some(hi) {
+                if fv > hi {
+                    issues.push(ValidationIssue { path: path.clone(), message: "must be <= $hi" })
+                }
+            }
+        }
+        .Array { item, min_items, max_items } => {
+            if !val.is_array() {
+                issues.push(ValidationIssue { path: path.clone(), message: "expected array" })
+                return
+            }
+            let n = val.len()
+            if min_items is .Some(lo) {
+                if n < lo {
+                    issues.push(ValidationIssue { path: path.clone(), message: "must have at least $lo items" })
+                }
+            }
+            if max_items is .Some(hi) {
+                if n > hi {
+                    issues.push(ValidationIssue { path: path.clone(), message: "must have at most $hi items" })
+                }
+            }
+            if !item.is_empty() {
+                let elem_schema = item[0u64]
+                let i: u64 = 0u64
+                while i < n {
+                    if val.at_view(i) is .Some(ev) {
+                        validate_rec(elem_schema, ev, index_path(path, i), components, depth + 1u64, mut issues)
+                    }
+                    i += 1u64
+                }
+            }
+        }
+        .Object { props, additional_properties } => {
+            if !val.is_object() {
+                issues.push(ValidationIssue { path: path.clone(), message: "expected object" })
+                return
+            }
+            let _ = check_duplicate_keys(val, path, mut issues)
+            let pi: u64 = 0u64
+            while pi < props.len() {
+                let p = props[pi]
+                let fp = child_path(path, p.name)
+                if val.get_view(p.name) is .Some(fv) {
+                    validate_rec(p.schema, fv, fp, components, depth + 1u64, mut issues)
+                } else if p.required {
+                    issues.push(ValidationIssue { path: fp, message: "required field missing" })
+                }
+                pi += 1u64
+            }
+            if !additional_properties {
+                match val {
+                    .Object { keys, values: _ } => {
+                        let ki: u64 = 0u64
+                        while ki < keys.len() {
+                            let k = keys[ki]
+                            let known = false
+                            let pj: u64 = 0u64
+                            while pj < props.len() {
+                                if props[pj].name == k {
+                                    known = true
+                                    break
+                                }
+                                pj += 1u64
+                            }
+                            if !known {
+                                issues.push(ValidationIssue { path: child_path(path, k), message: "unknown field not allowed" })
+                            }
+                            ki += 1u64
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+}
+
+pub fn Schema.validate_value_with(s: Schema, val: std.json.Value, components: [NamedSchema]) -> Vec<ValidationIssue> {
+    let issues: Vec<ValidationIssue> = []
+    validate_rec(s, val, "", components, 0u64, mut issues)
+    issues
+}
+
+pub fn Schema.validate_value(s: Schema, val: std.json.Value) -> Vec<ValidationIssue> {
+    let empty: Vec<NamedSchema> = []
+    s.validate_value_with(val, empty.view_of())
+}
+
+pub fn Schema.validate_bytes_with(s: Schema, raw: [u8], components: [NamedSchema]) -> Vec<ValidationIssue> {
+    let val = match try std.json.Value.parse_bytes(raw) {
+        .Ok(v) => v
+        .Err(_) => {
+            let out: Vec<ValidationIssue> = []
+            out.push(ValidationIssue { path: "", message: "invalid JSON body" })
+            return out
+        }
+    }
+    s.validate_value_with(val, components)
+}
+
+pub fn Schema.validate_json(s: Schema, raw_json: str) -> Vec<ValidationIssue> {
+    let b: [u8] = raw_json
+    let empty: Vec<NamedSchema> = []
+    s.validate_bytes_with(b, empty.view_of())
+}
+
+pub fn validation_error_res(move issues: Vec<ValidationIssue>) -> Res {
+    json(ValidationErrorBody {
+        error: "validation_failed"
+        issues: move issues
+    }).with_status(422u16)
+}
+
+pub fn parse_validated_json<T: std.Json>(body: str, schema: Schema) -> Result<T, Res> {
+    let issues = schema.validate_json(body)
+    if !issues.is_empty() {
+        return .Err(validation_error_res(move issues))
+    }
+    match try std.json.decode<T>(body) {
+        .Ok(v) => .Ok(move v)
+        .Err(_) => .Err(bad_request("invalid JSON payload"))
+    }
+}
+
+priv fn write_type_field(mut w: std.json.Writer, base: str, nullable: bool) {
+    if nullable {
+        w.field_array("type") { mut a =>
+            a.str(base)
+            a.str("null")
+        }
+    } else {
+        w.field_str("type", base)
+    }
+}
+
+priv fn write_typed_examples(mut o: std.json.Writer, kind_tag: str, ex: str) {
+    if ex.is_empty() {
+        return
+    }
+    if kind_tag == "string" {
+        o.field_array("examples") { mut a =>
+            a.str(ex)
+        }
+    } else if kind_tag == "integer" {
+        if (try std.num.parse_i64(ex)).ok() is .Some(iv) {
+            o.field_array("examples") { mut a =>
+                a.i64(iv)
+            }
+        }
+    } else if kind_tag == "number" {
+        if (try std.num.parse_f64(ex)).ok() is .Some(fv) {
+            o.field_array("examples") { mut a =>
+                a.f64(fv)
+            }
+        }
+    } else if kind_tag == "boolean" {
+        if ex == "true" {
+            o.field_array("examples") { mut a =>
+                a.bool(true)
+            }
+        } else if ex == "false" {
+            o.field_array("examples") { mut a =>
+                a.bool(false)
+            }
+        }
+    } else {
+        if (try std.json.Value.parse(ex)).ok() is .Some(v) {
+            o.field_array("examples") { mut a =>
+                a.value(v)
+            }
+        }
+    }
+}
+
+pub fn Schema.write_json(s: Schema, mut w: std.json.Writer) {
+    w.object { mut o =>
+        match s.kind {
+            .Ref { name } => {
+                if s.nullable {
+                    o.field_array("anyOf") { mut a =>
+                        a.object { mut ro =>
+                            ro.field_str("$$ref", "#/components/schemas/$name")
+                        }
+                        a.object { mut no =>
+                            no.field_str("type", "null")
+                        }
+                    }
+                } else {
+                    o.field_str("$$ref", "#/components/schemas/$name")
+                }
+                if !s.description.is_empty() {
+                    o.field_str("description", s.description)
+                }
+                write_typed_examples(mut o, "raw", s.example)
+            }
+            .Any => {
+                if !s.description.is_empty() {
+                    o.field_str("description", s.description)
+                }
+                write_typed_examples(mut o, "raw", s.example)
+            }
+            .Boolean => {
+                write_type_field(mut o, "boolean", s.nullable)
+                if !s.description.is_empty() {
+                    o.field_str("description", s.description)
+                }
+                write_typed_examples(mut o, "boolean", s.example)
+            }
+            .String { min_len, max_len, format, allowed } => {
+                write_type_field(mut o, "string", s.nullable)
+                if min_len is .Some(lo) {
+                    o.field_u64("minLength", lo)
+                }
+                if max_len is .Some(hi) {
+                    o.field_u64("maxLength", hi)
+                }
+                if !format.is_empty() {
+                    o.field_str("format", format)
+                }
+                if !allowed.is_empty() {
+                    o.field_array("enum") { mut a =>
+                        let i: u64 = 0u64
+                        while i < allowed.len() {
+                            a.str(allowed[i])
+                            i += 1u64
+                        }
+                        if s.nullable {
+                            a.null()
+                        }
+                    }
+                }
+                if !s.description.is_empty() {
+                    o.field_str("description", s.description)
+                }
+                write_typed_examples(mut o, "string", s.example)
+            }
+            .Integer { min, max } => {
+                write_type_field(mut o, "integer", s.nullable)
+                if min is .Some(lo) {
+                    o.field_i64("minimum", lo)
+                }
+                if max is .Some(hi) {
+                    o.field_i64("maximum", hi)
+                }
+                if !s.description.is_empty() {
+                    o.field_str("description", s.description)
+                }
+                write_typed_examples(mut o, "integer", s.example)
+            }
+            .Number { min, max } => {
+                write_type_field(mut o, "number", s.nullable)
+                if min is .Some(lo) {
+                    o.field_f64("minimum", lo)
+                }
+                if max is .Some(hi) {
+                    o.field_f64("maximum", hi)
+                }
+                if !s.description.is_empty() {
+                    o.field_str("description", s.description)
+                }
+                write_typed_examples(mut o, "number", s.example)
+            }
+            .Array { item, min_items, max_items } => {
+                write_type_field(mut o, "array", s.nullable)
+                if !item.is_empty() {
+                    o.key("items")
+                    item[0u64].write_json(mut o)
+                }
+                if min_items is .Some(lo) {
+                    o.field_u64("minItems", lo)
+                }
+                if max_items is .Some(hi) {
+                    o.field_u64("maxItems", hi)
+                }
+                if !s.description.is_empty() {
+                    o.field_str("description", s.description)
+                }
+                write_typed_examples(mut o, "raw", s.example)
+            }
+            .Object { props, additional_properties } => {
+                write_type_field(mut o, "object", s.nullable)
+                if !props.is_empty() {
+                    o.field_object("properties") { mut po =>
+                        let i: u64 = 0u64
+                        while i < props.len() {
+                            po.key(props[i].name)
+                            props[i].schema.write_json(mut po)
+                            i += 1u64
+                        }
+                    }
+                    let req_count: u64 = 0u64
+                    let j: u64 = 0u64
+                    while j < props.len() {
+                        if props[j].required {
+                            req_count += 1u64
+                        }
+                        j += 1u64
+                    }
+                    if req_count > 0u64 {
+                        o.field_array("required") { mut ra =>
+                            let k: u64 = 0u64
+                            while k < props.len() {
+                                if props[k].required {
+                                    ra.str(props[k].name)
+                                }
+                                k += 1u64
+                            }
+                        }
+                    }
+                }
+                if !additional_properties {
+                    o.field_bool("additionalProperties", false)
+                }
+                if !s.description.is_empty() {
+                    o.field_str("description", s.description)
+                }
+                write_typed_examples(mut o, "raw", s.example)
+            }
+        }
+    }
+}
+
+pub fn Schema.to_json(s: Schema) -> str {
+    let w = std.json.Writer.with_capacity(256u64)
+    s.write_json(mut w)
+    w.finish()
+}
+
+test "schema validates objects, constraints, formats, arrays, refs, and emits OpenAPI 3.1 JSON Schema" {
+    let user_schema = Schema.object()
+        .prop("email", Schema.string().format("email"))
+        .prop("age", Schema.integer().min_i64(13i64).max_i64(120i64))
+        .prop("role", Schema.string().enum_values(["user", "admin"]))
+        .optional("website", Schema.string().format("uri").nullable())
+        .optional("tags", Schema.array(Schema.string().min_len(1u64)).max_items(3u64))
+        .strict()
+
+    let ok_issues = user_schema.validate_json(
+        r#"{"email":"dev@example.com","age":21,"role":"admin","website":"https://example.com","tags":["blood","http"]}"#,
+    )
+    assert ok_issues.is_empty()
+
+    let null_opt = user_schema.validate_json(
+        r#"{"email":"dev@example.com","age":21,"role":"user","website":null}"#,
+    )
+    assert null_opt.is_empty()
+
+    let bad_issues = user_schema.validate_json(
+        r#"{"email":"not-an-email","age":5,"role":"root","extra":1,"tags":[""]}"#,
+    )
+    assert bad_issues.len() == 5u64
+
+    let schema_json = user_schema.to_json()
+    assert schema_json.contains(r#""type":"object""#)
+    assert schema_json.contains(r#""format":"email""#)
+    assert schema_json.contains(r#""type":["string","null"]"#)
+    assert schema_json.contains(r#""additionalProperties":false"#)
+
+    let components: Vec<NamedSchema> = []
+    components.push(NamedSchema {
+        name: "Item"
+        schema: Schema.object().prop("id", Schema.string().format("uuid"))
+    })
+    let ref_schema = Schema.ref_name("Item")
+    let ref_ok = ref_schema.validate_bytes_with(r#"{"id":"550e8400-e29b-41d4-a716-446655440000"}"#, components.view_of())
+    assert ref_ok.is_empty()
+    let ref_bad = ref_schema.validate_bytes_with(r#"{"id":"bad"}"#, components.view_of())
+    assert ref_bad.len() == 1u64
+}
+
+test "schema interrogate regressions: duplicate keys, UTF-8 code points, JSON integers, nullable ref/enum, typed examples, strict formats" {
+    // F2: duplicate JSON keys rejected (prevents Cursor/decode parser differential)
+    let title_schema = Schema.object().prop("title", Schema.string().min_len(1u64))
+    let dup_issues = title_schema.validate_json(r#"{"title":"","title":"ok"}"#)
+    assert !dup_issues.is_empty() && dup_issues[0u64].message == "duplicate key not allowed"
+    assert !title_schema.validate_json(r#"{"title":123,"title":"ok"}"#).is_empty()
+
+    // F4: min_len / max_len measure Unicode code points, not UTF-8 bytes
+    assert Schema.string().max_len(1u64).validate_json("\"🚀\"").is_empty()
+    assert !Schema.string().min_len(4u64).validate_json("\"🚀\"").is_empty()
+    assert Schema.string().min_len(6u64).max_len(6u64).validate_json("\"สวัสดี\"").is_empty()
+
+    // F10: nullable $ref emits anyOf with null; nullable enum includes null
+    let ref_null = Schema.ref_name("User").nullable().to_json()
+    assert ref_null.contains(r#""anyOf""#) && ref_null.contains(r#""type":"null""#)
+    let enum_null = Schema.string().enum_values(["user", "admin"]).nullable().to_json()
+    assert enum_null.contains(r#""enum":["user","admin",null]"#)
+
+    // F11: OpenAPI 3.1 typed examples array across all kinds
+    assert Schema.integer().example("42").to_json().contains(r#""examples":[42]"#)
+    assert Schema.boolean().example("true").to_json().contains(r#""examples":[true]"#)
+    assert Schema.number().example("3.5").to_json().contains(r#""examples":[3.5]"#)
+    assert Schema.string().example("hi").to_json().contains(r#""examples":["hi"]"#)
+    assert Schema.object().prop("a", Schema.string()).example(r#"{"a":"x"}"#).to_json().contains(r#""examples":[{"a":"x"}]"#)
+
+    // F12: duplicate .prop() deduplicates in-place
+    let dedup = Schema.object().prop("x", Schema.string()).prop("x", Schema.integer()).to_json()
+    assert dedup.contains(r#""required":["x"]"#) && !dedup.contains(r#""x","x""#)
+
+    // F13: JSON Schema integers accept 1.0, 1e2, and u64 > i64::MAX; reject 1.5
+    let int_s = Schema.integer()
+    assert int_s.validate_json("1.0").is_empty()
+    assert int_s.validate_json("1e2").is_empty()
+    assert int_s.validate_json("9223372036854775808").is_empty()
+    assert !int_s.validate_json("1.5").is_empty()
+    assert !Schema.integer().max_i64(10i64).validate_json("1e2").is_empty()
+
+    // F13: strict email & URI formats block XSS/malformed inputs and allow valid URIs
+    let email_s = Schema.string().format("email")
+    assert email_s.validate_json("\"dev@example.com\"").is_empty()
+    assert !email_s.validate_json("\"<script>@x.com\"").is_empty()
+    assert !email_s.validate_json("\"a@b.c.\"").is_empty()
+    assert !email_s.validate_json("\"a@.b.c\"").is_empty()
+    assert !email_s.validate_json("\"a@b..c\"").is_empty()
+    assert !email_s.validate_json("\"a@b.c/evil\"").is_empty()
+
+    let uri_s = Schema.string().format("uri")
+    assert uri_s.validate_json("\"http://a\"").is_empty()
+    assert uri_s.validate_json("\"https://example.com/path?q=1\"").is_empty()
+    assert uri_s.validate_json("\"mailto:dev@example.com\"").is_empty()
+    assert uri_s.validate_json("\"urn:isbn:0451450523\"").is_empty()
+    assert !uri_s.validate_json("\"https:///\"").is_empty()
+    assert !uri_s.validate_json("\"http://???\"").is_empty()
+    assert !uri_s.validate_json("\"https://evil.com/<script>\"").is_empty()
+    assert !uri_s.validate_json("\"https://example.com/สวัสดี\"").is_empty()
+    assert !uri_s.validate_json("\"javascript:alert(1)\"").is_empty()
+}

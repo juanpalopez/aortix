@@ -1,0 +1,536 @@
+namespace aortix
+
+pub struct KeyVal {
+    pub key: str
+    pub value: str
+}
+
+pub struct LogEntry {
+    pub method: Method
+    pub path: str
+    pub status: u16
+    pub elapsed_ns: u64
+}
+
+pub shareable service AccessLogger default AccessLogger.None {
+    fn log(entry: LogEntry)
+}
+
+pub layer AccessLogger.None: AccessLogger {
+    fn log(_entry: LogEntry) {}
+}
+
+pub layer AccessLogger.Stderr: AccessLogger needs { std.sys.Stdio } {
+    fn log(entry: LogEntry) {
+        let us = entry.elapsed_ns / 1000u64
+        let ms_whole = us / 1000u64
+        let centi = (us % 1000u64) / 10u64
+        let d1 = centi / 10u64
+        let d2 = centi % 10u64
+        std.sys.Stdio.eprintln("${entry.method.as_str()} ${entry.path} ${entry.status} ${ms_whole}.${d1}${d2}ms")
+    }
+}
+
+pub struct Ctx<S> {
+    pub method: Method
+    pub path: str
+    priv query_raw: std.bytes.Bytes
+    priv headers_raw: std.bytes.Bytes
+    priv body_raw: std.bytes.Bytes
+    priv params: Vec<KeyVal>
+    priv locals: Vec<KeyVal>
+    pub now_sec: i64
+    pub started_ns: u64
+    pub state: S
+}
+
+pub struct HostCtx {
+    pub method: Method
+    pub path: str
+    priv query_raw: std.bytes.Bytes
+    priv headers_raw: std.bytes.Bytes
+    priv body_raw: std.bytes.Bytes
+    priv params: Vec<KeyVal>
+    priv locals: Vec<KeyVal>
+    pub now_sec: i64
+    pub started_ns: u64
+}
+
+pub struct CtxScratch {
+    pub query_buf: std.bytes.Bytes
+    pub headers_buf: std.bytes.Bytes
+    pub body_buf: std.bytes.Bytes
+    pub params: Vec<KeyVal>
+}
+
+pub fn CtxScratch.new() -> CtxScratch {
+    CtxScratch {
+        query_buf: std.bytes.Bytes.with_capacity(256u64)
+        headers_buf: std.bytes.Bytes.with_capacity(512u64)
+        body_buf: std.bytes.Bytes.with_capacity(512u64)
+        params: Vec.with_capacity<KeyVal>(8u64)
+    }
+}
+
+pub shareable service HostHandler default HostHandler.None {
+    fn handle(tag: u64, ctx: HostCtx) -> Res fails { HttpError }
+}
+
+pub layer HostHandler.None: HostHandler {
+    fn handle(_tag: u64, _ctx: HostCtx) -> Res fails { HttpError } {
+        fail .NotFound { msg: "Not Found" }
+    }
+}
+
+priv fn lookup_kv(list: [KeyVal], key: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].key == key {
+            return .Some(list[i].value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn upsert_kv(mut list: Vec<KeyVal>, key: str, value: str) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].key == key {
+            list[i].value = value.clone()
+            return
+        }
+        i += 1u64
+    }
+    list.push(KeyVal { key: key.clone(), value: value.clone() })
+}
+
+priv fn lookup_query_in(query_raw: std.bytes.Bytes, key: str) -> Option<str> {
+    if query_raw.is_empty() {
+        return .None
+    }
+    let qb = query_raw.view_of()
+    let kb: [u8] = key
+    if find_query_span(qb, Span { start: 0u64, end: qb.len() }, kb) is .Some(sp) {
+        return (try std.text.from_utf8_slice(qb[sp.start..sp.end])).ok()
+    }
+    .None
+}
+
+priv fn lookup_form_in(body_raw: std.bytes.Bytes, key: str) -> Option<str> {
+    if body_raw.is_empty() {
+        return .None
+    }
+    let bb = body_raw.view_of()
+    let kb: [u8] = key
+    if find_query_span(bb, Span { start: 0u64, end: bb.len() }, kb) is .Some(sp) {
+        let raw_val = (try std.text.from_utf8_slice(bb[sp.start..sp.end])).ok()
+        if raw_val is .Some(s) {
+            return .Some(url_decode_query(s))
+        }
+    }
+    .None
+}
+
+priv fn lookup_header_in(headers_raw: std.bytes.Bytes, name_lower: str) -> Option<str> {
+    if headers_raw.is_empty() {
+        return .None
+    }
+    let hb = headers_raw.view_of()
+    let nb: [u8] = name_lower
+    if find_header_span(hb, Span { start: 0u64, end: hb.len() }, nb) is .Some(sp) {
+        return (try std.text.from_utf8_slice(hb[sp.start..sp.end])).ok()
+    }
+    .None
+}
+
+priv fn lookup_headers_all_in(headers_raw: std.bytes.Bytes, name_lower: str) -> Vec<str> {
+    if headers_raw.is_empty() {
+        return []
+    }
+    let hb = headers_raw.view_of()
+    let nb: [u8] = name_lower
+    find_all_headers(hb, Span { start: 0u64, end: hb.len() }, nb)
+}
+
+pub fn Ctx.param<S>(c: Ctx<S>, name: str) -> Option<str> {
+    lookup_kv(c.params.view_of(), name)
+}
+
+pub fn Ctx.param_or<S>(c: Ctx<S>, name: str, fallback: str) -> str {
+    lookup_kv(c.params.view_of(), name) ?? fallback.clone()
+}
+
+pub fn Ctx.param_u64<S>(c: Ctx<S>, name: str) -> Option<u64> {
+    let .Some(v) = lookup_kv(c.params.view_of(), name) else {
+        return .None
+    }
+    (try std.num.parse_u64(v)).ok()
+}
+
+pub fn Ctx.param_decoded<S>(c: Ctx<S>, name: str) -> Option<str> {
+    let .Some(v) = lookup_kv(c.params.view_of(), name) else {
+        return .None
+    }
+    .Some(url_decode_path(v))
+}
+
+pub fn Ctx.query<S>(c: Ctx<S>, key: str) -> Option<str> {
+    lookup_query_in(c.query_raw, key)
+}
+
+pub fn Ctx.query_or<S>(c: Ctx<S>, key: str, fallback: str) -> str {
+    lookup_query_in(c.query_raw, key) ?? fallback.clone()
+}
+
+pub fn Ctx.query_decoded<S>(c: Ctx<S>, key: str) -> Option<str> {
+    let .Some(v) = lookup_query_in(c.query_raw, key) else {
+        return .None
+    }
+    .Some(url_decode_query(v))
+}
+
+pub fn Ctx.query_u64<S>(c: Ctx<S>, key: str) -> Option<u64> {
+    let .Some(v) = lookup_query_in(c.query_raw, key) else {
+        return .None
+    }
+    (try std.num.parse_u64(v)).ok()
+}
+
+pub fn Ctx.header<S>(c: Ctx<S>, name_lower: str) -> Option<str> {
+    lookup_header_in(c.headers_raw, name_lower)
+}
+
+pub fn Ctx.headers_all<S>(c: Ctx<S>, name_lower: str) -> Vec<str> {
+    lookup_headers_all_in(c.headers_raw, name_lower)
+}
+
+pub fn Ctx.cookie<S>(c: Ctx<S>, name: str) -> Option<str> {
+    find_cookie_in_header_bytes(c.headers_raw.view_of(), name)
+}
+
+pub fn Ctx.form<S>(c: Ctx<S>, key: str) -> Option<str> {
+    lookup_form_in(c.body_raw, key)
+}
+
+pub fn Ctx.form_or<S>(c: Ctx<S>, key: str, fallback: str) -> str {
+    lookup_form_in(c.body_raw, key) ?? fallback.clone()
+}
+
+pub fn Ctx.body_bytes<S>(c: Ctx<S>) -> std.bytes.Bytes {
+    c.body_raw.clone()
+}
+
+pub fn Ctx.body_str<S>(c: Ctx<S>) -> str {
+    c.body_raw.to_str() ?? ""
+}
+
+pub fn Ctx.body_utf8<S>(c: Ctx<S>) -> Option<str> {
+    (try c.body_raw.to_str()).ok()
+}
+
+pub fn Ctx.body_len<S>(c: Ctx<S>) -> u64 {
+    c.body_raw.len()
+}
+
+pub fn Ctx.elapsed_ns<S>(c: Ctx<S>) -> u64 {
+    if c.started_ns == 0u64 {
+        return 0u64
+    }
+    let now = std.perf.now_ns()
+    if now >= c.started_ns {
+        now - c.started_ns
+    } else {
+        0u64
+    }
+}
+
+pub fn parse_json<T: std.Json>(body: str) -> Result<T, std.json.Bad> {
+    try std.json.decode<T>(body)
+}
+
+pub fn Ctx.local<S>(c: Ctx<S>, key: str) -> Option<str> {
+    lookup_kv(c.locals.view_of(), key)
+}
+
+pub fn Ctx.set_local<S>(mut c: Ctx<S>, key: str, value: str) {
+    upsert_kv(mut c.locals, key, value)
+}
+
+pub fn HostCtx.param(c: HostCtx, name: str) -> Option<str> {
+    lookup_kv(c.params.view_of(), name)
+}
+
+pub fn HostCtx.param_or(c: HostCtx, name: str, fallback: str) -> str {
+    lookup_kv(c.params.view_of(), name) ?? fallback.clone()
+}
+
+pub fn HostCtx.param_u64(c: HostCtx, name: str) -> Option<u64> {
+    let .Some(v) = lookup_kv(c.params.view_of(), name) else {
+        return .None
+    }
+    (try std.num.parse_u64(v)).ok()
+}
+
+pub fn HostCtx.param_decoded(c: HostCtx, name: str) -> Option<str> {
+    let .Some(v) = lookup_kv(c.params.view_of(), name) else {
+        return .None
+    }
+    .Some(url_decode_path(v))
+}
+
+pub fn HostCtx.query(c: HostCtx, key: str) -> Option<str> {
+    lookup_query_in(c.query_raw, key)
+}
+
+pub fn HostCtx.query_or(c: HostCtx, key: str, fallback: str) -> str {
+    lookup_query_in(c.query_raw, key) ?? fallback.clone()
+}
+
+pub fn HostCtx.query_decoded(c: HostCtx, key: str) -> Option<str> {
+    let .Some(v) = lookup_query_in(c.query_raw, key) else {
+        return .None
+    }
+    .Some(url_decode_query(v))
+}
+
+pub fn HostCtx.query_u64(c: HostCtx, key: str) -> Option<u64> {
+    let .Some(v) = lookup_query_in(c.query_raw, key) else {
+        return .None
+    }
+    (try std.num.parse_u64(v)).ok()
+}
+
+pub fn HostCtx.header(c: HostCtx, name_lower: str) -> Option<str> {
+    lookup_header_in(c.headers_raw, name_lower)
+}
+
+pub fn HostCtx.headers_all(c: HostCtx, name_lower: str) -> Vec<str> {
+    lookup_headers_all_in(c.headers_raw, name_lower)
+}
+
+pub fn HostCtx.cookie(c: HostCtx, name: str) -> Option<str> {
+    find_cookie_in_header_bytes(c.headers_raw.view_of(), name)
+}
+
+pub fn HostCtx.form(c: HostCtx, key: str) -> Option<str> {
+    lookup_form_in(c.body_raw, key)
+}
+
+pub fn HostCtx.form_or(c: HostCtx, key: str, fallback: str) -> str {
+    lookup_form_in(c.body_raw, key) ?? fallback.clone()
+}
+
+pub fn HostCtx.body_bytes(c: HostCtx) -> std.bytes.Bytes {
+    c.body_raw.clone()
+}
+
+pub fn HostCtx.body_str(c: HostCtx) -> str {
+    c.body_raw.to_str() ?? ""
+}
+
+pub fn HostCtx.body_utf8(c: HostCtx) -> Option<str> {
+    (try c.body_raw.to_str()).ok()
+}
+
+pub fn HostCtx.body_len(c: HostCtx) -> u64 {
+    c.body_raw.len()
+}
+
+pub fn HostCtx.json<T: std.Json>(c: HostCtx) -> Result<T, std.json.Bad> {
+    try std.json.decode<T>(c.body_str())
+}
+
+pub fn HostCtx.local(c: HostCtx, key: str) -> Option<str> {
+    lookup_kv(c.locals.view_of(), key)
+}
+
+pub fn HostCtx.elapsed_ns(c: HostCtx) -> u64 {
+    if c.started_ns == 0u64 {
+        return 0u64
+    }
+    let now = std.perf.now_ns()
+    if now >= c.started_ns {
+        now - c.started_ns
+    } else {
+        0u64
+    }
+}
+
+pub fn build_host_ctx(
+    req: WireRequest,
+    raw: [u8],
+    param_spans: [ParamSpan],
+    now_sec: i64,
+    started_ns: u64,
+) -> HostCtx from {} {
+    let path = std.text.from_utf8_slice(raw[req.path.start..req.path.end]) ?? ""
+    let query_raw = if req.query.len() > 0u64 {
+        let q = std.bytes.Bytes.with_capacity(req.query.len())
+        q.push_bytes(raw[req.query.start..req.query.end])
+        q
+    } else {
+        std.bytes.Bytes.new()
+    }
+    let headers_raw = if req.headers.len() > 0u64 {
+        let h = std.bytes.Bytes.with_capacity(req.headers.len())
+        h.push_bytes(raw[req.headers.start..req.headers.end])
+        h
+    } else {
+        std.bytes.Bytes.new()
+    }
+    let body_raw = if req.body.len() > 0u64 {
+        let b = std.bytes.Bytes.with_capacity(req.body.len())
+        b.push_bytes(raw[req.body.start..req.body.end])
+        b
+    } else {
+        std.bytes.Bytes.new()
+    }
+    let params: Vec<KeyVal> = []
+    let i: u64 = 0u64
+    while i < param_spans.len() {
+        let ps = param_spans[i]
+        let pv = std.text.from_utf8_slice(raw[ps.start..ps.end]) ?? ""
+        params.push(KeyVal { key: ps.name.clone(), value: pv })
+        i += 1u64
+    }
+    HostCtx {
+        method: req.method
+        path: path
+        query_raw: query_raw
+        headers_raw: headers_raw
+        body_raw: body_raw
+        params: params
+        locals: []
+        now_sec: now_sec
+        started_ns: started_ns
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn build_ctx_reused<S>(
+    req: WireRequest,
+    raw: [u8],
+    param_spans: [ParamSpan],
+    exact_path: str,
+    now_sec: i64,
+    started_ns: u64,
+    mut scratch: CtxScratch,
+    move state: S,
+) -> Ctx<S> {
+    let path = if !exact_path.is_empty() {
+        exact_path.clone()
+    } else {
+        std.text.from_utf8_slice(raw[req.path.start..req.path.end]) ?? ""
+    }
+    let query_raw = if req.query.len() > 0u64 {
+        scratch.query_buf.clear()
+        scratch.query_buf.push_bytes(raw[req.query.start..req.query.end])
+        std.mem.replace(mut scratch.query_buf, std.bytes.Bytes.new())
+    } else {
+        std.bytes.Bytes.new()
+    }
+    let headers_raw = if req.headers.len() > 0u64 {
+        scratch.headers_buf.clear()
+        scratch.headers_buf.push_bytes(raw[req.headers.start..req.headers.end])
+        std.mem.replace(mut scratch.headers_buf, std.bytes.Bytes.new())
+    } else {
+        std.bytes.Bytes.new()
+    }
+    let body_raw = if req.body.len() > 0u64 {
+        scratch.body_buf.clear()
+        scratch.body_buf.push_bytes(raw[req.body.start..req.body.end])
+        std.mem.replace(mut scratch.body_buf, std.bytes.Bytes.new())
+    } else {
+        std.bytes.Bytes.new()
+    }
+    let params: Vec<KeyVal> = if !param_spans.is_empty() {
+        scratch.params.clear()
+        let i: u64 = 0u64
+        while i < param_spans.len() {
+            let ps = param_spans[i]
+            let pv = std.text.from_utf8_slice(raw[ps.start..ps.end]) ?? ""
+            scratch.params.push(KeyVal { key: ps.name.clone(), value: pv })
+            i += 1u64
+        }
+        std.mem.replace(mut scratch.params, [])
+    } else {
+        []
+    }
+    Ctx {
+        method: req.method
+        path: path
+        query_raw: query_raw
+        headers_raw: headers_raw
+        body_raw: body_raw
+        params: params
+        locals: []
+        now_sec: now_sec
+        started_ns: started_ns
+        state: move state
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn reclaim_ctx_scratch<S>(mut ctx: Ctx<S>, mut scratch: CtxScratch) {
+    if ctx.headers_raw.cap() > 0u64 {
+        let h = std.mem.replace(mut ctx.headers_raw, std.bytes.Bytes.new())
+        if h.cap() > 8192u64 {
+            scratch.headers_buf = std.bytes.Bytes.with_capacity(512u64)
+        } else {
+            scratch.headers_buf = move h
+        }
+    }
+    if ctx.query_raw.cap() > 0u64 {
+        let q = std.mem.replace(mut ctx.query_raw, std.bytes.Bytes.new())
+        if q.cap() > 8192u64 {
+            scratch.query_buf = std.bytes.Bytes.with_capacity(256u64)
+        } else {
+            scratch.query_buf = move q
+        }
+    }
+    if ctx.body_raw.cap() > 0u64 {
+        let b = std.mem.replace(mut ctx.body_raw, std.bytes.Bytes.new())
+        if b.cap() > 8192u64 {
+            scratch.body_buf = std.bytes.Bytes.with_capacity(512u64)
+        } else {
+            scratch.body_buf = move b
+        }
+    }
+    if !ctx.params.is_empty() {
+        let p = std.mem.replace(mut ctx.params, [])
+        p.clear()
+        scratch.params = move p
+    }
+}
+
+pub fn ctx_from_host<S>(move hc: HostCtx, move state: S) -> Ctx<S> {
+    Ctx {
+        method: hc.method
+        path: move hc.path
+        query_raw: move hc.query_raw
+        headers_raw: move hc.headers_raw
+        body_raw: move hc.body_raw
+        params: move hc.params
+        locals: move hc.locals
+        now_sec: hc.now_sec
+        started_ns: hc.started_ns
+        state: move state
+    }
+}
+
+pub fn to_host_ctx<S>(c: Ctx<S>) -> HostCtx {
+    HostCtx {
+        method: c.method
+        path: c.path.clone()
+        query_raw: c.query_raw.clone()
+        headers_raw: c.headers_raw.clone()
+        body_raw: c.body_raw.clone()
+        params: c.params.clone()
+        locals: c.locals.clone()
+        now_sec: c.now_sec
+        started_ns: c.started_ns
+    }
+}

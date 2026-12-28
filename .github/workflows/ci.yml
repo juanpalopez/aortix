@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            archive: blood-0.0.26-macos-arm64.tar.gz
+            sha_cmd: shasum -a 256 -c
+          - os: ubuntu-latest
+            archive: blood-0.0.26-linux-x86_64.tar.gz
+            sha_cmd: sha256sum -c
+    runs-on: ${{ matrix.os }}
+    env:
+      BLOOD_VERSION: "0.0.26"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          archive="${{ matrix.archive }}"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          tmp="$(mktemp -d)"
+          curl -fsSL "$base/$archive" -o "$tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+          (cd "$tmp" && grep "  $archive\$" SHA256SUMS.txt > archive.sha256 && ${{ matrix.sha_cmd }} archive.sha256)
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$tmp/$archive" -C "$HOME/.local/blood"
+          rm -rf "$tmp"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          "$HOME/.local/blood/blood" --version
+
+      - name: Unit tests, type check, and lint
+        run: |
+          blood test
+          blood check
+          blood lint
+
+      - name: Build CLI and showcase examples
+        run: |
+          BLOOD_CPU=native blood build aortix_cli.main --opt 3 --lto thin -o aortix
+          blood build aortix_url_shortener.main --opt 2 -o /tmp/aortix_url_shortener
+          blood build aortix_tasks_api.main --opt 2 -o /tmp/aortix_tasks_api
+          ./aortix --self-check
+
+      - name: Release hygiene and README benchmark parity
+        run: ./scripts/check_release_hygiene.sh
+
+      - name: Live HTTP/1.1 compliance and hardening suite
+        run: python3 verify_aortix.py
+
+      - name: External blood pkg consumer smoke check
+        run: ./scripts/check_pkg_consumer.sh

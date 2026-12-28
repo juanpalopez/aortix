@@ -1,0 +1,717 @@
+namespace aortix
+
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+pub enum BodyKind {
+    Text { text: str }
+    Raw { bytes: std.bytes.Bytes }
+    File { path: str, root: str }
+}
+
+pub struct Res {
+    pub status: u16
+    pub content_type: str
+    pub body: BodyKind
+    pub headers: Vec<Header>
+}
+
+pub enum HttpError {
+    BadRequest { msg: str }
+    Unauthorized { msg: str }
+    Forbidden { msg: str }
+    NotFound { msg: str }
+    Internal { msg: str }
+    Custom { status: u16, msg: str }
+}
+
+pub fn HttpError.into_res(e: HttpError) -> Res {
+    match e {
+        .BadRequest { msg } => bad_request(msg)
+        .Unauthorized { msg } => unauthorized(msg)
+        .Forbidden { msg } => forbidden(msg)
+        .NotFound { msg } => not_found(msg)
+        .Internal { msg } => internal_error(msg)
+        .Custom { status, msg } => status_text(status, msg)
+    }
+}
+
+@inline
+pub fn Res.is_file(res: Res) -> bool {
+    match res.body {
+        .File { .. } => true
+        _ => false
+    }
+}
+
+@inline
+pub fn text(body: str) -> Res {
+    Res {
+        status: 200u16
+        content_type: "text/plain"
+        body: .Text { text: body.clone() }
+        headers: []
+    }
+}
+
+pub fn html(body: str) -> Res {
+    Res {
+        status: 200u16
+        content_type: "text/html; charset=utf-8"
+        body: .Text { text: body.clone() }
+        headers: []
+    }
+}
+
+pub fn json_raw(body: str) -> Res {
+    Res {
+        status: 200u16
+        content_type: "application/json"
+        body: .Text { text: body.clone() }
+        headers: []
+    }
+}
+
+pub fn json<T: std.Json>(value: T) -> Res {
+    Res {
+        status: 200u16
+        content_type: "application/json"
+        body: .Text { text: std.json.encode(value) }
+        headers: []
+    }
+}
+
+pub fn raw_bytes(move data: std.bytes.Bytes, content_type: str) -> Res {
+    Res {
+        status: 200u16
+        content_type: content_type.clone()
+        body: .Raw { bytes: move data }
+        headers: []
+    }
+}
+
+pub fn file(path: str, content_type: str) -> Res {
+    Res {
+        status: 200u16
+        content_type: content_type.clone()
+        body: .File { path: path.clone(), root: "" }
+        headers: []
+    }
+}
+
+pub fn file_in(root: str, path: str, content_type: str) -> Res {
+    Res {
+        status: 200u16
+        content_type: content_type.clone()
+        body: .File { path: path.clone(), root: root.clone() }
+        headers: []
+    }
+}
+
+pub fn status_text(code: u16, body: str) -> Res {
+    Res {
+        status: code
+        content_type: "text/plain"
+        body: .Text { text: body.clone() }
+        headers: []
+    }
+}
+
+pub fn no_content() -> Res {
+    Res {
+        status: 204u16
+        content_type: ""
+        body: .Text { text: "" }
+        headers: []
+    }
+}
+
+pub fn not_modified(etag: str) -> Res {
+    let r = Res {
+        status: 304u16
+        content_type: ""
+        body: .Text { text: "" }
+        headers: []
+    }
+    if is_safe_header_part(etag) {
+        r.headers.push(Header { name: "ETag", value: etag.clone() })
+    }
+    r
+}
+
+pub fn redirect(location: str, code: u16) -> Res {
+    if !is_safe_header_part(location) {
+        return bad_request("Invalid redirect location")
+    }
+    let hdrs: Vec<Header> = []
+    hdrs.push(Header { name: "Location", value: location.clone() })
+    Res {
+        status: code
+        content_type: "text/plain"
+        body: .Text { text: "" }
+        headers: hdrs
+    }
+}
+
+pub fn bad_request(msg: str) -> Res {
+    status_text(400u16, msg)
+}
+
+pub fn unauthorized(msg: str) -> Res {
+    status_text(401u16, msg)
+}
+
+pub fn forbidden(msg: str) -> Res {
+    status_text(403u16, msg)
+}
+
+pub fn not_found(msg: str) -> Res {
+    status_text(404u16, msg)
+}
+
+pub fn internal_error(msg: str) -> Res {
+    status_text(500u16, msg)
+}
+
+pub fn Res.with_status(move r: Res, code: u16) -> Res {
+    r.status = code
+    r
+}
+
+pub fn is_safe_header_name(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        if !is_tchar(b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn is_safe_header_part(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 13u8 || b[i] == 10u8 || b[i] == 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    !s.is_empty()
+}
+
+pub fn sanitize_header_value(s: str, fallback: str) -> str {
+    if is_safe_header_part(s) {
+        return s.clone()
+    }
+    fallback.clone()
+}
+
+pub fn Res.with_header(move r: Res, name: str, value: str) -> Res {
+    if is_safe_header_name(name) && is_safe_header_part(value) {
+        r.headers.push(Header { name: name.clone(), value: value.clone() })
+    }
+    r
+}
+
+pub fn Res.with_content_type(move r: Res, ct: str) -> Res {
+    if is_safe_header_part(ct) {
+        r.content_type = ct.clone()
+    }
+    r
+}
+
+pub fn Res.add_header(mut r: Res, name: str, value: str) {
+    if is_safe_header_name(name) && is_safe_header_part(value) {
+        r.headers.push(Header { name: name.clone(), value: value.clone() })
+    }
+}
+
+pub fn Res.with_cookie(move r: Res, set_cookie: str) -> Res {
+    r.with_header("Set-Cookie", set_cookie)
+}
+
+pub fn mime_from_path(path: str) -> str {
+    let b: [u8] = path
+    let len = b.len()
+    let dot = len
+    let i = len
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == 47u8 || b[i] == 92u8 {
+            break
+        }
+        if b[i] == 46u8 {
+            dot = i
+            break
+        }
+    }
+    if dot >= len || dot + 1u64 >= len {
+        return "application/octet-stream"
+    }
+    let ext_start = dot + 1u64
+    if eq_ignore_ascii_case(b, ext_start, len, "html") || eq_ignore_ascii_case(b, ext_start, len, "htm") {
+        return "text/html; charset=utf-8"
+    }
+    if eq_ignore_ascii_case(b, ext_start, len, "css") {
+        return "text/css; charset=utf-8"
+    }
+    if eq_ignore_ascii_case(b, ext_start, len, "js") || eq_ignore_ascii_case(b, ext_start, len, "mjs") {
+        return "text/javascript; charset=utf-8"
+    }
+    if eq_ignore_ascii_case(b, ext_start, len, "json") {
+        return "application/json"
+    }
+    if eq_ignore_ascii_case(b, ext_start, len, "txt") || eq_ignore_ascii_case(b, ext_start, len, "md") {
+        return "text/plain; charset=utf-8"
+    }
+    if eq_ignore_ascii_case(b, ext_start, len, "svg") {
+        return "image/svg+xml"
+    }
+    if eq_ignore_ascii_case(b, ext_start, len, "png") {
+        return "image/png"
+    }
+    if eq_ignore_ascii_case(b, ext_start, len, "jpg") || eq_ignore_ascii_case(b, ext_start, len, "jpeg") {
+        return "image/jpeg"
+    }
+    if eq_ignore_ascii_case(b, ext_start, len, "webp") {
+        return "image/webp"
+    }
+    if eq_ignore_ascii_case(b, ext_start, len, "ico") {
+        return "image/x-icon"
+    }
+    if eq_ignore_ascii_case(b, ext_start, len, "wasm") {
+        return "application/wasm"
+    }
+    if eq_ignore_ascii_case(b, ext_start, len, "xml") {
+        return "application/xml"
+    }
+    if eq_ignore_ascii_case(b, ext_start, len, "pdf") {
+        return "application/pdf"
+    }
+    "application/octet-stream"
+}
+
+pub fn is_safe_file_path(path: str) -> bool {
+    if path.is_empty() {
+        return false
+    }
+    let b: [u8] = path
+    if b[0u64] == 47u8 || b[0u64] == 92u8 {
+        return false
+    }
+    let i: u64 = 0u64
+    let len = b.len()
+    while i < len {
+        let seg_start = i
+        while i < len && b[i] != 47u8 && b[i] != 92u8 {
+            if b[i] == 0u8 {
+                return false
+            }
+            i += 1u64
+        }
+        let seg_len = i - seg_start
+        if seg_len == 1u64 && b[seg_start] == 46u8 {
+            return false
+        }
+        if seg_len == 2u64 && b[seg_start] == 46u8 && b[seg_start + 1u64] == 46u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_within_root(target: str, root: str) -> bool {
+    let rb: [u8] = root
+    let r_end = rb.len()
+    while r_end > 1u64 && rb[r_end - 1u64] == 47u8 {
+        r_end -= 1u64
+    }
+    if r_end == 0u64 || (r_end == 1u64 && rb[0u64] == 46u8) {
+        return is_safe_file_path(target)
+    }
+    let tb: [u8] = target
+    if r_end == 1u64 && rb[0u64] == 47u8 {
+        return tb.len() >= 1u64 && tb[0u64] == 47u8
+    }
+    if tb.len() < r_end {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < r_end {
+        if tb[i] != rb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    tb.len() == r_end || tb[r_end] == 47u8
+}
+
+priv fn set_file_err(mut res: Res, code: u16, msg: str) {
+    res.status = code
+    res.content_type = "text/plain"
+    res.body = .Text { text: msg.clone() }
+    res.headers.clear()
+}
+
+priv fn set_io_err(mut res: Res, kind: std.sys.IoKind) {
+    if kind == .NotFound || kind == .NotDir {
+        set_file_err(mut res, 404u16, "Not Found")
+    } else if kind == .Denied {
+        set_file_err(mut res, 403u16, "Forbidden")
+    } else {
+        set_file_err(mut res, 500u16, "Internal Server Error")
+    }
+}
+
+priv fn etag_matches(if_none_match: str, etag: str) -> bool {
+    let b: [u8] = if_none_match
+    let target: [u8] = etag
+    let len = b.len()
+    let i: u64 = 0u64
+    while i < len {
+        while i < len && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 44u8) {
+            i += 1u64
+        }
+        let tok_start = i
+        while i < len && b[i] != 44u8 {
+            i += 1u64
+        }
+        let tok_end = i
+        while tok_end > tok_start && (b[tok_end - 1u64] == 32u8 || b[tok_end - 1u64] == 9u8) {
+            tok_end -= 1u64
+        }
+        if tok_end - tok_start == 1u64 && b[tok_start] == 42u8 {
+            return true
+        }
+        let cmp_start = tok_start
+        if tok_end - cmp_start >= 2u64 && b[cmp_start] == 87u8 && b[cmp_start + 1u64] == 47u8 {
+            cmp_start += 2u64
+        }
+        if eq_bytes(b, cmp_start, tok_end, target) {
+            return true
+        }
+        if i < len && b[i] == 44u8 {
+            i += 1u64
+        }
+    }
+    false
+}
+
+priv fn read_checked_regular_file(
+    mut res: Res,
+    target_real: str,
+    root_real: str,
+    max_file_bytes: u64,
+    override_ct: Option<str>,
+    req_method: Method,
+    if_none_match: Option<str>,
+) needs { std.sys.Fs } {
+    if !is_within_root(target_real, root_real) {
+        set_file_err(mut res, 403u16, "Forbidden")
+        return
+    }
+    let st = match try std.sys.Fs.stat(target_real) {
+        .Ok(s) => s
+        .Err(err) => {
+            set_io_err(mut res, err.kind)
+            return
+        }
+    }
+    if st.kind != .File {
+        if st.kind == .Dir {
+            set_file_err(mut res, 404u16, "Not Found")
+        } else {
+            set_file_err(mut res, 403u16, "Forbidden")
+        }
+        return
+    }
+    if max_file_bytes > 0u64 && st.len > max_file_bytes {
+        set_file_err(mut res, 413u16, "Payload Too Large")
+        return
+    }
+    let etag = "\"${st.inode}-${st.modified.ns}-${st.len}\""
+    if (req_method == .Get || req_method == .Head) {
+        if if_none_match is .Some(inm) {
+            if etag_matches(inm, etag) {
+                res.status = 304u16
+                res.content_type = ""
+                res.body = .Text { text: "" }
+                res.add_header("ETag", etag)
+                return
+            }
+        }
+    }
+    match try std.sys.Fs.read(target_real) {
+        .Ok(vec) => {
+            if override_ct is .Some(ct) {
+                res.content_type = ct.clone()
+            }
+            res.add_header("ETag", etag)
+            res.body = .Raw { bytes: std.bytes.Bytes.from_vec(move vec) }
+        }
+        .Err(err) => {
+            set_io_err(mut res, err.kind)
+        }
+    }
+}
+
+pub fn resolve_file_body_conditional(
+    mut res: Res,
+    max_file_bytes: u64,
+    req_method: Method,
+    if_none_match: Option<str>,
+) needs { std.sys.Fs } {
+    let target_info: Option<(str, str)> = match res.body {
+        .File { path, root } => .Some((path.clone(), root.clone()))
+        _ => .None
+    }
+    let .Some((path, root)) = target_info else {
+        return
+    }
+    if !is_safe_file_path(path) {
+        set_file_err(mut res, 403u16, "Forbidden")
+        return
+    }
+    let base_root = if root.is_empty() {
+        "."
+    } else {
+        if !is_safe_file_path(root) {
+            set_file_err(mut res, 403u16, "Forbidden")
+            return
+        }
+        root
+    }
+    let root_real = match try std.sys.Fs.resolve(base_root) {
+        .Ok(r) => r
+        .Err(err) => {
+            set_io_err(mut res, err.kind)
+            return
+        }
+    }
+    let target_real = match try std.sys.Fs.resolve(path) {
+        .Ok(t) => t
+        .Err(err) => {
+            set_io_err(mut res, err.kind)
+            return
+        }
+    }
+    if !is_within_root(target_real, root_real) {
+        set_file_err(mut res, 403u16, "Forbidden")
+        return
+    }
+    let st = match try std.sys.Fs.stat(target_real) {
+        .Ok(s) => s
+        .Err(err) => {
+            set_io_err(mut res, err.kind)
+            return
+        }
+    }
+    if st.kind == .Dir {
+        let idx_path = target_real.clone()
+        if !idx_path.ends_with("/") {
+            idx_path.push("/")
+        }
+        idx_path.push("index.html")
+        let idx_real = match try std.sys.Fs.resolve(idx_path) {
+            .Ok(t) => t
+            .Err(err) => {
+                set_io_err(mut res, err.kind)
+                return
+            }
+        }
+        read_checked_regular_file(
+            mut res,
+            idx_real,
+            root_real,
+            max_file_bytes,
+            .Some("text/html; charset=utf-8"),
+            req_method,
+            if_none_match,
+        )
+        return
+    }
+    read_checked_regular_file(mut res, target_real, root_real, max_file_bytes, .None, req_method, if_none_match)
+}
+
+pub fn resolve_file_body(mut res: Res, max_file_bytes: u64) needs { std.sys.Fs } {
+    resolve_file_body_conditional(mut res, max_file_bytes, .Get, .None)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn push_small_u64(mut out: std.bytes.Bytes, n: u64) {
+    if n < 10u64 {
+        out.push_byte(48u8 + n.to_u8())
+    } else if n < 100u64 {
+        out.push_byte(48u8 + (n / 10u64).to_u8())
+        out.push_byte(48u8 + (n % 10u64).to_u8())
+    } else {
+        out.push_u64(n)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn write_res_wire_fast(
+    mut out: std.bytes.Bytes,
+    res: Res,
+    ok_text_prefix: [u8],
+    ok_json_prefix: [u8],
+    server_name: str,
+    date29: [u8],
+    keep_alive: bool,
+    is_head: bool,
+) {
+    if res.status == 200u16 && !is_head && keep_alive && res.headers.is_empty() && !ok_text_prefix.is_empty() {
+        if res.body is .Text { text } {
+            let tb: [u8] = text
+            if res.content_type == "text/plain" {
+                out.push_bytes(ok_text_prefix)
+                push_small_u64(mut out, tb.len())
+                out.push_str("\r\n\r\n")
+                out.push_bytes(tb)
+                return
+            }
+            if res.content_type == "application/json" {
+                out.push_bytes(ok_json_prefix)
+                push_small_u64(mut out, tb.len())
+                out.push_str("\r\n\r\n")
+                out.push_bytes(tb)
+                return
+            }
+        }
+    }
+    write_res_wire(mut out, res, server_name, date29, keep_alive, is_head)
+}
+
+@inline(never)
+priv fn write_res_wire(
+    mut out: std.bytes.Bytes,
+    res: Res,
+    server_name: str,
+    date29: [u8],
+    keep_alive: bool,
+    is_head: bool,
+) {
+    let body_len: u64 = match res.body {
+        .Text { text } => text.len()
+        .Raw { bytes } => bytes.len()
+        .File { .. } => 0u64
+    }
+
+    let omit_body = is_head || res.status == 204u16 || res.status == 304u16 || (res.status >= 100u16 && res.status < 200u16)
+    let omit_cl = res.status == 204u16 || res.status == 304u16 || (res.status >= 100u16 && res.status < 200u16)
+
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(res.status.to_u64())
+    out.push_byte(32u8)
+    out.push_str(reason_phrase(res.status))
+    out.push_str("\r\nServer: ")
+    out.push_str(server_name)
+    out.push_str("\r\nDate: ")
+    out.push_bytes(date29)
+    if !omit_cl {
+        out.push_str("\r\nContent-Length: ")
+        out.push_u64(body_len)
+    }
+    if !res.content_type.is_empty() {
+        out.push_str("\r\nContent-Type: ")
+        out.push_str(res.content_type)
+    }
+    let i: u64 = 0u64
+    while i < res.headers.len() {
+        out.push_str("\r\n")
+        out.push_str(res.headers[i].name)
+        out.push_str(": ")
+        out.push_str(res.headers[i].value)
+        i += 1u64
+    }
+    if !keep_alive {
+        out.push_str("\r\nConnection: close")
+    }
+    out.push_str("\r\n\r\n")
+
+    if !omit_body {
+        match res.body {
+            .Text { text } => {
+                let tb: [u8] = text
+                out.push_bytes(tb)
+            }
+            .Raw { bytes } => {
+                out.push_bytes(bytes.view_of())
+            }
+            .File { .. } => ()
+        }
+    }
+}
+
+@derive(Copy, std.Json, std.Eq)
+struct SamplePayload {
+    pub id: u64
+    pub ok: bool
+}
+
+test "response builders serialize text, json, custom headers, and HEAD" {
+    let dc = DateCache.new()
+    let _ = dc.refresh(784111777i64)
+    let out = std.bytes.Bytes.with_capacity(512u64)
+
+    let r1 = text("Hello, World!")
+    write_res_wire(mut out, r1, "Aortix", dc.bytes.view_of(), true, false)
+    let s1 = out.to_str() ?? ""
+    assert s1.starts_with("HTTP/1.1 200 OK\r\nServer: Aortix\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nContent-Length: 13\r\nContent-Type: text/plain\r\n\r\nHello, World!")
+
+    out.clear()
+    let r2 = json(SamplePayload { id: 7u64, ok: true }).with_status(201u16).with_header("X-Test", "yes")
+    write_res_wire(mut out, r2, "Aortix", dc.bytes.view_of(), false, false)
+    let s2 = out.to_str() ?? ""
+    assert s2.contains("HTTP/1.1 201 Created\r\n")
+    assert s2.contains("X-Test: yes\r\n")
+    assert s2.contains("Connection: close\r\n")
+    assert s2.ends_with("\r\n\r\n{\"id\":7,\"ok\":true}")
+
+    out.clear()
+    write_res_wire(mut out, text("Hello, World!"), "Aortix", dc.bytes.view_of(), true, true)
+    let s3 = out.to_str() ?? ""
+    assert s3.contains("Content-Length: 13\r\n")
+    assert s3.ends_with("\r\n\r\n")
+
+    out.clear()
+    let r_html = html("<h1>hi</h1>").with_cookie("sid=abc; HttpOnly; Path=/")
+    write_res_wire(mut out, r_html, "Aortix", dc.bytes.view_of(), true, false)
+    let s_html = out.to_str() ?? ""
+    assert s_html.contains("Content-Type: text/html; charset=utf-8\r\n")
+    assert s_html.contains("Set-Cookie: sid=abc; HttpOnly; Path=/\r\n")
+    assert s_html.ends_with("\r\n\r\n<h1>hi</h1>")
+
+    out.clear()
+    let raw_b = std.bytes.Bytes.with_capacity(4u64)
+    raw_b.push_str("BIN!")
+    let r_raw = raw_bytes(move raw_b, "application/octet-stream").with_content_type("application/x-bin")
+    write_res_wire(mut out, r_raw, "Aortix", dc.bytes.view_of(), true, false)
+    let s_raw = out.to_str() ?? ""
+    assert s_raw.contains("Content-Type: application/x-bin\r\n")
+    assert s_raw.ends_with("\r\n\r\nBIN!")
+
+    out.clear()
+    let r_redir = redirect("/login", 302u16)
+    write_res_wire(mut out, r_redir, "Aortix", dc.bytes.view_of(), true, false)
+    let s_redir = out.to_str() ?? ""
+    assert s_redir.starts_with("HTTP/1.1 302 Found\r\n")
+    assert s_redir.contains("Location: /login\r\n")
+
+    assert mime_from_path("index.html") == "text/html; charset=utf-8"
+    assert mime_from_path("assets/app.JS") == "text/javascript; charset=utf-8"
+    assert mime_from_path("img/logo.svg") == "image/svg+xml"
+    assert mime_from_path("bin/app.wasm") == "application/wasm"
+    assert mime_from_path("Makefile") == "application/octet-stream"
+}

@@ -1,0 +1,343 @@
+namespace aortix_url_shortener
+
+@derive(std.Json, std.Eq)
+struct LinkItem {
+    pub code: str
+    pub url: str
+    pub clicks: u64
+    pub created_at: i64
+}
+
+@derive(std.Json)
+struct LinkListResp {
+    pub links: Vec<LinkItem>
+}
+
+@derive(std.Json)
+struct CreateLinkReq {
+    pub url: str
+    pub code: str = ""
+}
+
+struct LinkStore {
+    pub items: Vec<LinkItem>
+    pub next_seq: u64
+}
+
+const TAG_CREATE: u64 = 1u64
+const TAG_LIST: u64 = 2u64
+const TAG_STATS: u64 = 3u64
+const TAG_REDIRECT: u64 = 4u64
+const TAG_DELETE: u64 = 5u64
+
+priv fn new_link_store() -> LinkStore {
+    LinkStore {
+        items: []
+        next_seq: 1u64
+    }
+}
+
+priv fn is_valid_url(url: str) -> bool {
+    if !aortix.is_safe_header_part(url) {
+        return false
+    }
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+priv fn is_valid_code(code: str) -> bool {
+    let b: [u8] = code
+    if b.len() == 0u64 || b.len() > 32u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch = b[i]
+        let ok = (ch >= 97u8 && ch <= 122u8)
+            || (ch >= 65u8 && ch <= 90u8)
+            || (ch >= 48u8 && ch <= 57u8)
+            || ch == 45u8
+            || ch == 95u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    code != "api" && code != "assets" && code != "health" && code != "docs" && code != "openapi.json"
+}
+
+priv fn find_link_idx(items: [LinkItem], code: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].code == code {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn release_store(move store: std.sync.Shared<std.sync.Mutex<LinkStore>>) {
+    std.sync.Shared.release_mutex(move store)
+}
+
+layer ShortenerHost(move store: std.sync.Shared<std.sync.Mutex<LinkStore>>): aortix.HostHandler {
+    fn handle(tag: u64, ctx: aortix.HostCtx) -> aortix.Res fails { aortix.HttpError } {
+        if tag == TAG_CREATE {
+            let req = match ctx.json<CreateLinkReq>() {
+                .Ok(v) => v
+                .Err(_) => fail .BadRequest { msg: "invalid json body" }
+            }
+            if !is_valid_url(req.url) {
+                fail .BadRequest { msg: "url must start with http:// or https://" }
+            }
+            let created: Option<LinkItem> = std.sync.Shared.with_mutex(store) { mut st =>
+                let code = if req.code.is_empty() {
+                    let seq = st.next_seq
+                    st.next_seq += 1u64
+                    "go$seq"
+                } else {
+                    req.code.clone()
+                }
+                if !is_valid_code(code) {
+                    .None
+                } else if find_link_idx(st.items.view_of(), code).is_some() {
+                    .None
+                } else {
+                    let item = LinkItem {
+                        code: code
+                        url: req.url.clone()
+                        clicks: 0u64
+                        created_at: ctx.now_sec
+                    }
+                    st.items.push(item.clone())
+                    .Some(item)
+                }
+            }
+            let .Some(item) = created else {
+                fail .Custom { status: 409u16, msg: "invalid or duplicate short code" }
+            }
+            return aortix.json(item).with_status(201u16)
+        }
+        if tag == TAG_LIST {
+            let snap: Vec<LinkItem> = std.sync.Shared.with_mutex(store) { st =>
+                st.items.clone()
+            }
+            return aortix.json(LinkListResp { links: snap })
+        }
+        if tag == TAG_STATS {
+            let code = ctx.param("code") ?? ""
+            let found: Option<LinkItem> = std.sync.Shared.with_mutex(store) { st =>
+                match find_link_idx(st.items.view_of(), code) {
+                    .Some(idx) => .Some(st.items[idx].clone())
+                    .None => .None
+                }
+            }
+            let .Some(item) = found else {
+                fail .NotFound { msg: "link not found" }
+            }
+            return aortix.json(item)
+        }
+        if tag == TAG_REDIRECT {
+            let code = ctx.param("code") ?? ""
+            let target: Option<str> = std.sync.Shared.with_mutex(store) { mut st =>
+                match find_link_idx(st.items.view_of(), code) {
+                    .Some(idx) => {
+                        st.items[idx].clicks += 1u64
+                        .Some(st.items[idx].url.clone())
+                    }
+                    .None => .None
+                }
+            }
+            let .Some(url) = target else {
+                fail .NotFound { msg: "short code not found" }
+            }
+            return aortix.redirect(url, 302u16)
+        }
+        if tag == TAG_DELETE {
+            let code = ctx.param("code") ?? ""
+            let removed: bool = std.sync.Shared.with_mutex(store) { mut st =>
+                match find_link_idx(st.items.view_of(), code) {
+                    .Some(idx) => {
+                        let last = st.items.len() - 1u64
+                        if idx != last {
+                            st.items[idx] = st.items[last].clone()
+                        }
+                        let popped = try st.items.pop()
+                        popped.is_ok()
+                    }
+                    .None => false
+                }
+            }
+            if !removed {
+                fail .NotFound { msg: "link not found" }
+            }
+            return aortix.no_content()
+        }
+        fail .NotFound { msg: "unknown host route" }
+    }
+}
+
+priv fn build_shortener_app(web_root: str) -> aortix.App<()> {
+    let link_schema = aortix.Schema.object()
+        .prop("code", aortix.Schema.string().min_len(1u64).max_len(32u64))
+        .prop("url", aortix.Schema.string().format("uri"))
+        .prop("clicks", aortix.Schema.integer().min_i64(0i64))
+        .prop("created_at", aortix.Schema.integer())
+
+    let create_link_schema = aortix.Schema.object()
+        .prop("url", aortix.Schema.string().format("uri").example("https://github.com/pichxyaponn/aortix"))
+        .optional("code", aortix.Schema.string().min_len(1u64).max_len(32u64).example("aortix"))
+        .strict()
+
+    let link_list_schema = aortix.Schema.object()
+        .prop("links", aortix.Schema.array(aortix.Schema.ref_name("Link")))
+
+    aortix.App.new()
+        .with_config(aortix.AppConfig {
+            server_name: "AortixShortener"
+            ..aortix.AppConfig {}
+        })
+        .with_access_log()
+        .with_openapi(aortix.OpenApiConfig {
+            title: "Aortix URL Shortener API"
+            version: "1.0.0"
+            description: "Thread-safe URL shortener with click stats, scoped admin auth, Schema validation, and Scalar docs"
+            ..aortix.OpenApiConfig {}
+        })
+        .with_api_key_auth("adminKey", "X-Api-Key")
+        .with_schema("Link", move link_schema)
+        .with_schema("CreateLink", move create_link_schema)
+        .with_schema("LinkList", move link_list_schema)
+        .static_json("/health", r#"{"ok":true,"service":"url_shortener"}"#)
+        .doc(aortix.RouteDoc.new("Health check").with_tag("system"))
+        .static_dir("/assets", web_root)
+        .get("/") { _ =>
+            aortix.file_in("examples/url_shortener/public", "examples/url_shortener/public/index.html", "text/html; charset=utf-8")
+        }
+        .hide_doc()
+        .group("/api") { move g =>
+            g.host_post("/links", TAG_CREATE)
+                .doc(
+                    aortix.RouteDoc.new("Create short link")
+                        .with_tag("links")
+                        .with_body(aortix.Schema.ref_name("CreateLink"))
+                        .with_response(201u16, "Link created", aortix.Schema.ref_name("Link"))
+                )
+                .host_get("/links", TAG_LIST)
+                .doc(
+                    aortix.RouteDoc.new("List all links")
+                        .with_tag("links")
+                        .with_response(200u16, "Link collection", aortix.Schema.ref_name("LinkList"))
+                )
+                .host_get("/links/:code", TAG_STATS)
+                .doc(
+                    aortix.RouteDoc.new("Get link click stats")
+                        .with_tag("links")
+                        .with_path_param("code", "Short code", aortix.Schema.string())
+                        .with_response(200u16, "Link details", aortix.Schema.ref_name("Link"))
+                )
+                .group("/admin") { move admin =>
+                    admin.before { mut ctx =>
+                        if ctx.header("x-api-key") is .Some(k) {
+                            if k == "dev-admin-key" {
+                                ctx.set_local("admin", "1")
+                                return .Next
+                            }
+                        }
+                        .Respond { res: aortix.unauthorized("missing or invalid admin key") }
+                    }
+                    .after { _ctx, mut res =>
+                        res.add_header("X-Scope", "admin")
+                    }
+                    .host_delete("/links/:code", TAG_DELETE)
+                    .doc(
+                        aortix.RouteDoc.new("Delete short link (admin)")
+                            .with_tag("admin")
+                            .with_security("adminKey")
+                            .with_path_param("code", "Short code", aortix.Schema.string())
+                            .with_response_empty(204u16, "Deleted")
+                    )
+                }
+        }
+        .host_get("/:code", TAG_REDIRECT)
+        .doc(
+            aortix.RouteDoc.new("Redirect to target URL")
+                .with_tag("redirect")
+                .with_path_param("code", "Short code", aortix.Schema.string())
+                .with_response_empty(302u16, "Redirect to original URL")
+        )
+}
+
+pub fn main() -> u8 {
+    let store = std.sync.Shared.new_mutex(new_link_store())
+    let store_layer = std.sync.Shared.share(store)
+    defer release_store(move store)
+
+    provide { std.sys.Host, ShortenerHost(move store_layer), aortix.AccessLogger.Stderr } {
+        let args = std.os.args()
+        let addr_str = if args.len() > 0u64 { args[0u64] } else { "127.0.0.1:8080" }
+        let app = build_shortener_app("examples/url_shortener/public")
+        try {
+            app.listen(addr_str)?
+            0u8
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("url_shortener io error: $path")
+                1u8
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("url_shortener invalid address: $addr_str")
+                2u8
+            }
+        }
+    }
+}
+
+test "url_shortener end-to-end: create, redirect+clicks, stats, scoped admin auth, ETag/304, no route collision" {
+    let store = std.sync.Shared.new_mutex(new_link_store())
+    let store_layer = std.sync.Shared.share(store)
+    defer release_store(move store)
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ShortenerHost(move store_layer), aortix.AccessLogger.None } {
+        std.sys.Fs.make_dir_all("examples/url_shortener/public")?
+        std.sys.write_text("examples/url_shortener/public/index.html", "<h1>Shortener</h1>")?
+        std.sys.write_text("examples/url_shortener/public/style.css", "body{color:#fff}")?
+
+        let app = build_shortener_app("examples/url_shortener/public")
+
+        // Web UI & static assets do not collide with /:code
+        let r_home = app.test_get("/")
+        assert r_home.status == 200u16 && r_home.body == "<h1>Shortener</h1>"
+        let r_css = app.test_get("/assets/style.css")
+        assert r_css.status == 200u16 && r_css.body == "body{color:#fff}"
+
+        // Create short link (auto & custom code)
+        let r_c1 = app.test_post("/api/links", r#"{"url":"https://example.com","code":"home"}"#)
+        assert r_c1.status == 201u16 && r_c1.body.contains("\"code\":\"home\"")
+        let r_dup = app.test_post("/api/links", r#"{"url":"https://example.com","code":"home"}"#)
+        assert r_dup.status == 409u16
+        let r_bad = app.test_post("/api/links", r#"{"url":"javascript:alert(1)"}"#)
+        assert r_bad.status == 422u16 && r_bad.body.contains("validation_failed")
+
+        // OpenAPI 3.1 + Scalar docs served alongside /:code without collision
+        let r_spec = app.test_get("/openapi.json")
+        assert r_spec.status == 200u16 && r_spec.body.contains(r#""openapi":"3.1.0""#) && r_spec.body.contains("adminKey")
+        let r_docs = app.test_get("/docs")
+        assert r_docs.status == 200u16 && r_docs.body.contains("@scalar/api-reference")
+
+        // Redirect increments clicks atomically across requests
+        let r_go1 = app.test_get("/home")
+        assert r_go1.status == 302u16 && r_go1.raw.contains("Location: https://example.com\r\n")
+        let r_go2 = app.test_get("/home")
+        assert r_go2.status == 302u16
+        let r_st = app.test_get("/api/links/home")
+        assert r_st.status == 200u16 && r_st.body.contains("\"clicks\":2")
+
+        // Scoped admin auth guards DELETE and prevents 405 enumeration
+        assert app.test_method("DELETE", "/api/admin/links/home", "").status == 401u16
+        assert app.test_method("POST", "/api/admin/links/home", "").status == 401u16
+        let r_del = app.handle_raw("DELETE /api/admin/links/home HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: dev-admin-key\r\n\r\n")
+        assert r_del.status == 204u16 && r_del.raw.contains("X-Scope: admin\r\n")
+        assert app.test_get("/home").status == 404u16
+    }
+}

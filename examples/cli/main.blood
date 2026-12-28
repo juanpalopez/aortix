@@ -1,0 +1,299 @@
+namespace aortix_cli
+
+@derive(std.Json)
+struct UserDto {
+    pub id: u64
+    pub page: str
+    pub framework: str
+}
+
+@derive(std.Json)
+struct EchoReq {
+    pub message: str
+}
+
+@derive(std.Json)
+struct EchoResp {
+    pub echoed: str
+    pub at: i64
+}
+
+const HOST_TAG_TIME: u64 = 1u64
+const HOST_TAG_FILE: u64 = 2u64
+
+layer DemoHostHandler: aortix.HostHandler needs { std.sys.Fs, std.sys.Clock } {
+    fn handle(tag: u64, ctx: aortix.HostCtx) -> aortix.Res fails { aortix.HttpError } {
+        if tag == HOST_TAG_TIME {
+            let now_ns = std.time.wall_ns()
+            return aortix.json_raw("{\"unix_ns\":$now_ns}")
+        }
+        if tag == HOST_TAG_FILE {
+            let rel = ctx.param("path") ?? ""
+            if rel.is_empty() || rel.contains("..") {
+                fail .Forbidden { msg: "invalid path" }
+            }
+            let content = std.sys.Fs.read_text(rel) catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind == .NotFound {
+                        fail .NotFound { msg: "file not found" }
+                    }
+                    fail .Internal { msg: "io error" }
+                }
+                std.Malformed { .. } => {
+                    fail .BadRequest { msg: "invalid utf-8" }
+                }
+            }
+            return aortix.text(content)
+        }
+        fail .NotFound { msg: "unknown host route" }
+    }
+}
+
+priv fn api_plugin(move app: aortix.App<()>) -> aortix.App<()> {
+    app.group("/api/v1") { move g =>
+        g.get("/files/*path") { ctx => aortix.text(ctx.param_or("path", "")) }
+            .get("/greet/:name") { ctx =>
+                let name = ctx.param_decoded("name") ?? ""
+                let msg = ctx.query_decoded("msg") ?? ""
+                aortix.text("$name:$msg")
+            }
+            .host_get("/time", HOST_TAG_TIME)
+            .host_get("/read/*path", HOST_TAG_FILE)
+    }
+}
+
+priv fn build_static_app() -> aortix.App<()> {
+    aortix.App.new()
+        .static_text("/plaintext", "Hello, World!")
+        .static_json("/health", r#"{"ok":true,"framework":"aortix"}"#)
+        .with_config(aortix.AppConfig { server_name: "A", ..aortix.AppConfig {} })
+        .get("/users/:id") { ctx =>
+            let .Some(id) = ctx.param_u64("id") else {
+                return aortix.bad_request("invalid id")
+            }
+            let page = ctx.query_or("page", "1")
+            aortix.json(UserDto { id: id, page: page, framework: "aortix" })
+        }
+        .post("/echo") { ctx =>
+            match aortix.parse_json<EchoReq>(ctx.body_str()) {
+                .Ok(v) => aortix.json(EchoResp { echoed: v.message, at: ctx.now_sec })
+                .Err(_) => aortix.bad_request("invalid json")
+            }
+        }
+        .plugin(api_plugin)
+}
+
+priv fn build_dynamic_app() -> aortix.App<()> {
+    aortix.App.new()
+        .with_config(aortix.AppConfig { server_name: "A", ..aortix.AppConfig {} })
+        .get("/plaintext") { _ => aortix.text("Hello, World!") }
+        .static_json("/health", r#"{"ok":true,"framework":"aortix"}"#)
+}
+
+priv fn build_demo_app() -> aortix.App<()> {
+    aortix.App.new()
+        .with_config(aortix.AppConfig {
+            server_name: "Aortix"
+            max_static_file_bytes: 16384u64
+            idle_timeout_sec: 2i64
+            header_timeout_sec: 2i64
+            ..aortix.AppConfig {}
+        })
+        .with_cors(aortix.CorsConfig {
+            allow_origin: "https://example.com"
+            allow_credentials: true
+            ..aortix.CorsConfig {}
+        })
+        .with_openapi(aortix.OpenApiConfig {
+            title: "Aortix Demo API"
+            version: "0.1.0"
+            ..aortix.OpenApiConfig {}
+        })
+        .with_schema(
+            "ValidatedInput",
+            aortix.Schema.object()
+                .prop("name", aortix.Schema.string().min_len(1u64))
+                .prop("score", aortix.Schema.integer().min_i64(0i64).max_i64(100i64))
+                .strict(),
+        )
+        .before { mut ctx =>
+            if ctx.path.starts_with("/private") {
+                if ctx.header("x-api-key") is .Some(k) {
+                    if k == "secret" {
+                        ctx.set_local("role", "admin")
+                        return .Next
+                    }
+                }
+                return .Respond { res: aortix.unauthorized("missing api key") }
+            }
+            .Next
+        }
+        .after { _ctx, mut res =>
+            res.add_header("X-Powered-By", "aortix")
+        }
+        .static_text("/plaintext", "Hello, World!")
+        .static_dir("/static", "packages/aortix")
+        .static_dir("/tmp-static", ".tmp_verify_static")
+        .get("/redirect") { ctx =>
+            let to = ctx.query_decoded("to") ?? "/"
+            aortix.redirect(to, 302u16)
+        }
+        .get("/private/me") { ctx =>
+            let role = ctx.local("role") ?? "guest"
+            let sid = ctx.cookie("sid") ?? "none"
+            aortix.text("role=$role sid=$sid")
+                .with_status(200u16)
+                .with_header("X-Auth-Checked", "1")
+                .with_cookie("checked=1; Path=/")
+        }
+        .post("/echo") { ctx =>
+            aortix.text(ctx.body_str())
+        }
+        .post("/echo-bytes") { ctx =>
+            aortix.raw_bytes(ctx.body_bytes(), "application/octet-stream")
+        }
+        .post("/validated") { ctx =>
+            aortix.json_raw(ctx.body_str()).with_status(201u16)
+        }
+        .doc(
+            aortix.RouteDoc.new("Schema validated endpoint")
+                .with_tag("demo")
+                .with_body(aortix.Schema.ref_name("ValidatedInput"))
+                .with_response(201u16, "Accepted", aortix.Schema.ref_name("ValidatedInput"))
+        )
+        .get("/no-content") { _ => aortix.no_content() }
+        .get("/pkg-file") { _ => aortix.file("workspace.blood", "text/plain") }
+        .on_not_found { _ => aortix.not_found("route not found") }
+}
+
+priv fn build_cap_app() -> aortix.App<()> {
+    aortix.App.new()
+        .with_config(aortix.AppConfig {
+            server_name: "AortixCap"
+            max_connections: 2u64
+            idle_timeout_sec: 5i64
+            header_timeout_sec: 5i64
+            ..aortix.AppConfig {}
+        })
+        .static_text("/plaintext", "Hello, World!")
+}
+
+layer StaticFactory: aortix.AppFactory {
+    fn build() -> aortix.App<()> {
+        build_static_app()
+    }
+}
+
+layer DynamicFactory: aortix.AppFactory {
+    fn build() -> aortix.App<()> {
+        build_dynamic_app()
+    }
+}
+
+layer DemoFactory: aortix.AppFactory {
+    fn build() -> aortix.App<()> {
+        build_demo_app()
+    }
+}
+
+layer CapFactory: aortix.AppFactory {
+    fn build() -> aortix.App<()> {
+        build_cap_app()
+    }
+}
+
+priv fn run_self_check() -> u8 needs { aortix.HostHandler, aortix.AccessLogger, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let app = build_demo_app()
+    let r1 = app.test_get("/plaintext")
+    let r2 = app.test_post("/echo", "ping")
+    if r1.status == 200u16 && r1.body == "Hello, World!" && r2.status == 200u16 && r2.body == "ping" {
+        std.sys.Stdio.eprintln("aortix self-check ok")
+        return 0u8
+    }
+    std.sys.Stdio.eprintln("aortix self-check failed")
+    1u8
+}
+
+pub fn main() -> u8 {
+    let exit_code: u8 = 0u8
+    provide { std.sys.Host, std.tasks.PoolTasks, DemoHostHandler, aortix.AccessLogger.None } {
+        let args = std.os.args()
+        if args.len() > 0u64 && args[0u64] == "--self-check" {
+            return run_self_check()
+        }
+        let addr_str = if args.len() > 0u64 { args[0u64] } else { "127.0.0.1:8080" }
+        let workers: u64 = if args.len() > 1u64 {
+            std.num.parse_u64(args[1u64]) ?? 1u64
+        } else {
+            1u64
+        }
+        let mode = if args.len() > 2u64 { args[2u64] } else { "static" }
+
+        exit_code = if mode == "dynamic" {
+            provide { DynamicFactory } {
+                try {
+                    aortix.serve(addr_str, workers)?
+                    0u8
+                } catch {
+                    std.sys.IoError { path, .. } => {
+                        std.sys.Stdio.eprintln("aortix io error: $path")
+                        1u8
+                    }
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("aortix invalid address: $addr_str")
+                        2u8
+                    }
+                }
+            }
+        } else if mode == "demo" {
+            provide { DemoFactory } {
+                try {
+                    aortix.serve(addr_str, workers)?
+                    0u8
+                } catch {
+                    std.sys.IoError { path, .. } => {
+                        std.sys.Stdio.eprintln("aortix io error: $path")
+                        1u8
+                    }
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("aortix invalid address: $addr_str")
+                        2u8
+                    }
+                }
+            }
+        } else if mode == "cap" {
+            provide { CapFactory } {
+                try {
+                    aortix.serve(addr_str, workers)?
+                    0u8
+                } catch {
+                    std.sys.IoError { path, .. } => {
+                        std.sys.Stdio.eprintln("aortix io error: $path")
+                        1u8
+                    }
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("aortix invalid address: $addr_str")
+                        2u8
+                    }
+                }
+            }
+        } else {
+            provide { StaticFactory } {
+                try {
+                    aortix.serve(addr_str, workers)?
+                    0u8
+                } catch {
+                    std.sys.IoError { path, .. } => {
+                        std.sys.Stdio.eprintln("aortix io error: $path")
+                        1u8
+                    }
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("aortix invalid address: $addr_str")
+                        2u8
+                    }
+                }
+            }
+        }
+    }
+    exit_code
+}

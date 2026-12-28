@@ -1,0 +1,744 @@
+namespace aortix
+
+const DEFAULT_SCALAR_CDN: str = "https://cdn.jsdelivr.net/npm/@scalar/api-reference"
+
+pub struct OpenApiConfig {
+    pub title: str = "Aortix API"
+    pub version: str = "0.1.0"
+    pub description: str = ""
+    pub spec_path: str = "/openapi.json"
+    pub docs_path: str = "/docs"
+    pub server_url: str = ""
+    pub scalar_theme: str = "kepler"
+    pub scalar_cdn_url: str = "https://cdn.jsdelivr.net/npm/@scalar/api-reference"
+    pub enable_docs: bool = true
+}
+
+pub struct SecurityScheme {
+    pub name: str
+    pub kind: str
+    pub header_name: str
+    pub scheme: str
+    pub bearer_format: str
+}
+
+pub struct ParamDoc {
+    pub name: str
+    pub location: str
+    pub description: str
+    pub required: bool
+    pub schema: Schema
+}
+
+pub struct ResponseDoc {
+    pub status: u16
+    pub description: str
+    pub content_type: str
+    pub schema: Option<Schema>
+}
+
+pub struct RouteDoc {
+    pub summary: str = ""
+    pub description: str = ""
+    pub operation_id: str = ""
+    pub tags: Vec<str> = []
+    pub deprecated: bool = false
+    pub params: Vec<ParamDoc> = []
+    pub request_body: Option<Schema> = .None
+    pub request_content_type: str = "application/json"
+    pub request_required: bool = true
+    pub validate_body: bool = true
+    pub responses: Vec<ResponseDoc> = []
+    pub security_scheme: str = ""
+}
+
+pub struct RouteMeta {
+    pub route_id: u64
+    pub method: Method
+    pub path: str
+    pub doc: Option<RouteDoc>
+    pub hidden: bool
+}
+
+pub fn RouteDoc.new(summary: str) -> RouteDoc {
+    RouteDoc { summary: summary.clone(), ..RouteDoc {} }
+}
+
+pub fn RouteDoc.with_description(move d: RouteDoc, desc: str) -> RouteDoc {
+    d.description = desc.clone()
+    d
+}
+
+pub fn RouteDoc.with_operation_id(move d: RouteDoc, op_id: str) -> RouteDoc {
+    d.operation_id = op_id.clone()
+    d
+}
+
+pub fn RouteDoc.with_tag(move d: RouteDoc, tag: str) -> RouteDoc {
+    if !d.tags.contains(tag) {
+        d.tags.push(tag.clone())
+    }
+    d
+}
+
+pub fn RouteDoc.with_deprecated(move d: RouteDoc) -> RouteDoc {
+    d.deprecated = true
+    d
+}
+
+priv fn upsert_param_doc(mut params: Vec<ParamDoc>, move p: ParamDoc) {
+    let i: u64 = 0u64
+    while i < params.len() {
+        if params[i].name == p.name && params[i].location == p.location {
+            params[i] = move p
+            return
+        }
+        i += 1u64
+    }
+    params.push(move p)
+}
+
+pub fn RouteDoc.with_path_param(move d: RouteDoc, name: str, desc: str, move schema: Schema) -> RouteDoc {
+    upsert_param_doc(mut d.params, ParamDoc {
+        name: name.clone()
+        location: "path"
+        description: desc.clone()
+        required: true
+        schema: move schema
+    })
+    d
+}
+
+pub fn RouteDoc.with_query_param(move d: RouteDoc, name: str, desc: str, required: bool, move schema: Schema) -> RouteDoc {
+    upsert_param_doc(mut d.params, ParamDoc {
+        name: name.clone()
+        location: "query"
+        description: desc.clone()
+        required: required
+        schema: move schema
+    })
+    d
+}
+
+pub fn RouteDoc.with_header_param(move d: RouteDoc, name: str, desc: str, required: bool, move schema: Schema) -> RouteDoc {
+    upsert_param_doc(mut d.params, ParamDoc {
+        name: name.clone()
+        location: "header"
+        description: desc.clone()
+        required: required
+        schema: move schema
+    })
+    d
+}
+
+pub fn RouteDoc.with_body(move d: RouteDoc, move schema: Schema) -> RouteDoc {
+    d.request_body = .Some(move schema)
+    d.validate_body = true
+    d
+}
+
+pub fn RouteDoc.with_body_doc_only(move d: RouteDoc, move schema: Schema) -> RouteDoc {
+    d.request_body = .Some(move schema)
+    d.validate_body = false
+    d
+}
+
+priv fn upsert_response_doc(mut responses: Vec<ResponseDoc>, move r: ResponseDoc) {
+    let i: u64 = 0u64
+    while i < responses.len() {
+        if responses[i].status == r.status {
+            responses[i] = move r
+            return
+        }
+        i += 1u64
+    }
+    responses.push(move r)
+}
+
+pub fn RouteDoc.with_response(move d: RouteDoc, status: u16, desc: str, move schema: Schema) -> RouteDoc {
+    upsert_response_doc(mut d.responses, ResponseDoc {
+        status: status
+        description: desc.clone()
+        content_type: "application/json"
+        schema: .Some(move schema)
+    })
+    d
+}
+
+pub fn RouteDoc.with_response_text(move d: RouteDoc, status: u16, desc: str) -> RouteDoc {
+    upsert_response_doc(mut d.responses, ResponseDoc {
+        status: status
+        description: desc.clone()
+        content_type: "text/plain"
+        schema: .Some(Schema.string())
+    })
+    d
+}
+
+pub fn RouteDoc.with_response_empty(move d: RouteDoc, status: u16, desc: str) -> RouteDoc {
+    upsert_response_doc(mut d.responses, ResponseDoc {
+        status: status
+        description: desc.clone()
+        content_type: ""
+        schema: .None
+    })
+    d
+}
+
+pub fn RouteDoc.with_security(move d: RouteDoc, scheme: str) -> RouteDoc {
+    d.security_scheme = scheme.clone()
+    d
+}
+
+priv fn method_openapi_key(m: Method) -> Option<str> {
+    match m {
+        .Get => .Some("get")
+        .Post => .Some("post")
+        .Put => .Some("put")
+        .Patch => .Some("patch")
+        .Delete => .Some("delete")
+        .Head => .Some("head")
+        .Options => .Some("options")
+        .Other => .None
+    }
+}
+
+pub fn route_path_to_openapi(path: str) -> str {
+    let b: [u8] = path
+    let len = b.len()
+    let out = std.bytes.Bytes.with_capacity(len + 8u64)
+    let i: u64 = 0u64
+    while i < len {
+        let at_seg_start = i == 0u64 || b[i - 1u64] == 47u8
+        if at_seg_start && b[i] == 58u8 {
+            let start = i + 1u64
+            let j = start
+            while j < len && b[j] != 47u8 {
+                j += 1u64
+            }
+            // Align with Router.parse_segments: bare ':' is literal, ':name' is param
+            if j > start {
+                out.push_byte(123u8)
+                out.push_bytes(b[start..j])
+                out.push_byte(125u8)
+            } else {
+                out.push_byte(58u8)
+            }
+            i = j
+        } else if at_seg_start && b[i] == 42u8 {
+            let start = i + 1u64
+            let j = start
+            while j < len && b[j] != 47u8 {
+                j += 1u64
+            }
+            out.push_byte(123u8)
+            if j > start {
+                out.push_bytes(b[start..j])
+            } else {
+                out.push_str("wildcard")
+            }
+            out.push_byte(125u8)
+            i = j
+        } else {
+            out.push_byte(b[i])
+            i += 1u64
+        }
+    }
+    out.to_str() ?? path.clone()
+}
+
+// Structural signature replacing every `{param}` with `{}` so `/users/{id}` and `/users/{user_id}`
+// collapse into one canonical OpenAPI Path Item per OpenAPI 3.1.0 §4.7.9.
+priv fn canonical_path_sig(openapi_path: str) -> str {
+    let b: [u8] = openapi_path
+    let len = b.len()
+    let out = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        if b[i] == 123u8 {
+            out.push_str("{}")
+            i += 1u64
+            while i < len && b[i] != 125u8 {
+                i += 1u64
+            }
+            if i < len {
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b[i])
+            i += 1u64
+        }
+    }
+    out.to_str() ?? openapi_path.clone()
+}
+
+priv fn extract_openapi_param_names(openapi_path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = openapi_path
+    let len = b.len()
+    let i: u64 = 0u64
+    while i < len {
+        if b[i] == 123u8 {
+            let start = i + 1u64
+            let j = start
+            while j < len && b[j] != 125u8 {
+                j += 1u64
+            }
+            if j > start {
+                if (try std.text.from_utf8_slice(b[start..j])).ok() is .Some(name) {
+                    out.push(name)
+                }
+            }
+            i = if j < len { j + 1u64 } else { j }
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn has_param_doc(params: [ParamDoc], name: str, loc: str) -> bool {
+    let i: u64 = 0u64
+    while i < params.len() {
+        if params[i].name == name && params[i].location == loc {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn write_operation(mut w: std.json.Writer, meta: RouteMeta, canonical_path: str) {
+    let auto_params = extract_openapi_param_names(canonical_path)
+    w.object { mut op =>
+        let explicit_params: Vec<ParamDoc> = []
+        let has_responses = false
+        if meta.doc is .Some(doc) {
+            if !doc.summary.is_empty() {
+                op.field_str("summary", doc.summary)
+            }
+            if !doc.description.is_empty() {
+                op.field_str("description", doc.description)
+            }
+            if !doc.operation_id.is_empty() {
+                op.field_str("operationId", doc.operation_id)
+            }
+            if !doc.tags.is_empty() {
+                op.field_array("tags") { mut ta =>
+                    let ti: u64 = 0u64
+                    while ti < doc.tags.len() {
+                        ta.str(doc.tags[ti])
+                        ti += 1u64
+                    }
+                }
+            }
+            if doc.deprecated {
+                op.field_bool("deprecated", true)
+            }
+            if !doc.security_scheme.is_empty() {
+                op.field_array("security") { mut sa =>
+                    sa.object { mut so =>
+                        so.field_array(doc.security_scheme) { _ => () }
+                    }
+                }
+            }
+            let pi: u64 = 0u64
+            while pi < doc.params.len() {
+                explicit_params.push(doc.params[pi].clone())
+                pi += 1u64
+            }
+            if doc.request_body is .Some(rb) {
+                op.field_object("requestBody") { mut rbo =>
+                    rbo.field_bool("required", doc.request_required)
+                    rbo.field_object("content") { mut co =>
+                        let ct = if doc.request_content_type.is_empty() { "application/json" } else { doc.request_content_type }
+                        co.field_object(ct) { mut mto =>
+                            mto.key("schema")
+                            rb.write_json(mut mto)
+                        }
+                    }
+                }
+            }
+            if !doc.responses.is_empty() {
+                has_responses = true
+                op.field_object("responses") { mut ro =>
+                    let ri: u64 = 0u64
+                    while ri < doc.responses.len() {
+                        let resp = doc.responses[ri]
+                        ro.field_object("${resp.status}") { mut rdo =>
+                            rdo.field_str("description", resp.description)
+                            if resp.schema is .Some(rs) {
+                                if !resp.content_type.is_empty() {
+                                    rdo.field_object("content") { mut rco =>
+                                        rco.field_object(resp.content_type) { mut rmto =>
+                                            rmto.key("schema")
+                                            rs.write_json(mut rmto)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ri += 1u64
+                    }
+                }
+            }
+        }
+
+        let need_params = !explicit_params.is_empty() || !auto_params.is_empty()
+        if need_params {
+            op.field_array("parameters") { mut pa =>
+                let ei: u64 = 0u64
+                while ei < explicit_params.len() {
+                    let pd = explicit_params[ei]
+                    // If explicit path param name differs from canonical template, skip here and let auto_params emit canonical
+                    if pd.location != "path" || auto_params.contains(pd.name) {
+                        pa.object { mut po =>
+                            po.field_str("name", pd.name)
+                            po.field_str("in", pd.location)
+                            po.field_bool("required", pd.required || pd.location == "path")
+                            if !pd.description.is_empty() {
+                                po.field_str("description", pd.description)
+                            }
+                            po.key("schema")
+                            pd.schema.write_json(mut po)
+                        }
+                    }
+                    ei += 1u64
+                }
+                let ai: u64 = 0u64
+                while ai < auto_params.len() {
+                    let pname = auto_params[ai]
+                    if !has_param_doc(explicit_params.view_of(), pname, "path") {
+                        pa.object { mut po =>
+                            po.field_str("name", pname)
+                            po.field_str("in", "path")
+                            po.field_bool("required", true)
+                            po.key("schema")
+                            Schema.string().write_json(mut po)
+                        }
+                    }
+                    ai += 1u64
+                }
+            }
+        }
+
+        if !has_responses {
+            op.field_object("responses") { mut ro =>
+                ro.field_object("200") { mut rdo =>
+                    rdo.field_str("description", "OK")
+                }
+            }
+        }
+    }
+}
+
+pub fn normalize_openapi_path(p: str, fallback: str) -> str {
+    if p.is_empty() || !is_safe_scalar_url(p, true) {
+        return fallback.clone()
+    }
+    let b: [u8] = p
+    if b[0u64] != 47u8 {
+        return fallback.clone()
+    }
+    p.clone()
+}
+
+pub fn build_openapi_json(
+    cfg: OpenApiConfig,
+    metas: [RouteMeta],
+    schemas: [NamedSchema],
+    sec_schemes: [SecurityScheme],
+) -> str {
+    let spec_path = normalize_openapi_path(cfg.spec_path, "/openapi.json")
+    let docs_path = normalize_openapi_path(cfg.docs_path, "/docs")
+
+    let unique_sigs: Vec<str> = []
+    let unique_paths: Vec<str> = []
+    let i: u64 = 0u64
+    while i < metas.len() {
+        let m = metas[i]
+        if !m.hidden && m.path != spec_path && m.path != docs_path && method_openapi_key(m.method).is_some() {
+            let opath = route_path_to_openapi(m.path)
+            let sig = canonical_path_sig(opath)
+            if !unique_sigs.contains(sig) {
+                unique_sigs.push(sig)
+                unique_paths.push(opath)
+            }
+        }
+        i += 1u64
+    }
+
+    let w = std.json.Writer.with_capacity(2048u64)
+    w.object { mut root =>
+        root.field_str("openapi", "3.1.0")
+        root.field_object("info") { mut info =>
+            info.field_str("title", cfg.title)
+            info.field_str("version", cfg.version)
+            if !cfg.description.is_empty() {
+                info.field_str("description", cfg.description)
+            }
+        }
+        if !cfg.server_url.is_empty() {
+            root.field_array("servers") { mut sa =>
+                sa.object { mut so =>
+                    so.field_str("url", cfg.server_url)
+                }
+            }
+        }
+        root.field_object("paths") { mut paths_obj =>
+            let pi: u64 = 0u64
+            while pi < unique_paths.len() {
+                let target_sig = unique_sigs[pi]
+                let target_path = unique_paths[pi]
+                paths_obj.field_object(target_path) { mut item_obj =>
+                    let seen_methods: u8 = 0u8
+                    let mi: u64 = 0u64
+                    while mi < metas.len() {
+                        let m = metas[mi]
+                        if !m.hidden && m.path != spec_path && m.path != docs_path {
+                            if method_openapi_key(m.method) is .Some(mkey) {
+                                let msig = canonical_path_sig(route_path_to_openapi(m.path))
+                                if msig == target_sig {
+                                    let mbit = m.method.bit()
+                                    if (seen_methods & mbit) == 0u8 {
+                                        seen_methods = seen_methods | mbit
+                                        item_obj.key(mkey)
+                                        write_operation(mut item_obj, m, target_path)
+                                    }
+                                }
+                            }
+                        }
+                        mi += 1u64
+                    }
+                }
+                pi += 1u64
+            }
+        }
+        if !schemas.is_empty() || !sec_schemes.is_empty() {
+            root.field_object("components") { mut comp =>
+                if !schemas.is_empty() {
+                    comp.field_object("schemas") { mut so =>
+                        let si: u64 = 0u64
+                        while si < schemas.len() {
+                            so.key(schemas[si].name)
+                            schemas[si].schema.write_json(mut so)
+                            si += 1u64
+                        }
+                    }
+                }
+                if !sec_schemes.is_empty() {
+                    comp.field_object("securitySchemes") { mut sso =>
+                        let ki: u64 = 0u64
+                        while ki < sec_schemes.len() {
+                            let sc = sec_schemes[ki]
+                            sso.field_object(sc.name) { mut sco =>
+                                sco.field_str("type", sc.kind)
+                                if sc.kind == "apiKey" {
+                                    sco.field_str("in", "header")
+                                    sco.field_str("name", sc.header_name)
+                                } else if sc.kind == "http" {
+                                    sco.field_str("scheme", sc.scheme)
+                                    if !sc.bearer_format.is_empty() {
+                                        sco.field_str("bearerFormat", sc.bearer_format)
+                                    }
+                                }
+                            }
+                            ki += 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+pub fn is_safe_scalar_url(url: str, allow_relative: bool) -> bool {
+    if url.is_empty() {
+        return false
+    }
+    let b: [u8] = url
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c <= 32u8 || c >= 127u8 || c == 60u8 || c == 62u8 || c == 34u8 || c == 39u8 || c == 92u8 {
+            return false
+        }
+        i += 1u64
+    }
+    if url.starts_with("https://") || url.starts_with("http://") {
+        return b.len() > 8u64
+    }
+    if allow_relative && b[0u64] == 47u8 {
+        // Reject protocol-relative URLs like //evil.com
+        return b.len() == 1u64 || b[1u64] != 47u8
+    }
+    false
+}
+
+priv fn escape_html_attr(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len() + 16u64)
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 38u8 {
+            out.push_str("&amp;")
+        } else if c == 60u8 {
+            out.push_str("&lt;")
+        } else if c == 62u8 {
+            out.push_str("&gt;")
+        } else if c == 34u8 {
+            out.push_str("&quot;")
+        } else if c == 39u8 {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn escape_inline_script_json(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len() + 16u64)
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 60u8 {
+            out.push_str("\\u003c")
+        } else if c == 62u8 {
+            out.push_str("\\u003e")
+        } else if c == 38u8 {
+            out.push_str("\\u0026")
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? "{}"
+}
+
+pub fn build_scalar_html(cfg: OpenApiConfig) -> str {
+    let safe_title = escape_html_attr(cfg.title)
+    let raw_spec = if cfg.spec_path.is_empty() || !is_safe_scalar_url(cfg.spec_path, true) {
+        "/openapi.json"
+    } else {
+        cfg.spec_path
+    }
+    let raw_cdn = if cfg.scalar_cdn_url.is_empty() || !is_safe_scalar_url(cfg.scalar_cdn_url, true) {
+        DEFAULT_SCALAR_CDN
+    } else {
+        cfg.scalar_cdn_url
+    }
+    let safe_cdn = escape_html_attr(raw_cdn)
+    let w = std.json.Writer.with_capacity(192u64)
+    w.object { mut o =>
+        o.field_str("url", raw_spec)
+        o.field_str("theme", if cfg.scalar_theme.is_empty() { "kepler" } else { cfg.scalar_theme })
+        o.field_bool("darkMode", true)
+    }
+    let safe_cfg = escape_inline_script_json(w.finish())
+    "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>$safe_title — API Reference</title>\n</head>\n<body>\n  <div id=\"app\"></div>\n  <script src=\"$safe_cdn\"></script>\n  <script>\n    Scalar.createApiReference('#app', $safe_cfg);\n  </script>\n</body>\n</html>\n"
+}
+
+test "openapi 3.1 generator emits valid JSON spec and safe modern Scalar HTML" {
+    let metas: Vec<RouteMeta> = []
+    metas.push(RouteMeta {
+        route_id: 0u64
+        method: .Get
+        path: "/users/:id"
+        doc: .Some(
+            RouteDoc.new("Get user by ID")
+                .with_tag("users")
+                .with_path_param("id", "User identifier", Schema.integer().min_i64(1i64))
+                .with_response(200u16, "First", Schema.string())
+                .with_response(200u16, "User found", Schema.ref_name("User"))
+        )
+        hidden: false
+    })
+    metas.push(RouteMeta {
+        route_id: 1u64
+        method: .Post
+        path: "/users/:user_id"
+        doc: .Some(
+            RouteDoc.new("Update user")
+                .with_tag("users")
+                .with_security("apiKey")
+                .with_body(Schema.ref_name("User"))
+                .with_response(200u16, "Updated", Schema.ref_name("User"))
+        )
+        hidden: false
+    })
+    metas.push(RouteMeta {
+        route_id: 2u64
+        method: .Other
+        path: "/other"
+        doc: .None
+        hidden: false
+    })
+    metas.push(RouteMeta {
+        route_id: 3u64
+        method: .Get
+        path: "/colon/:"
+        doc: .None
+        hidden: false
+    })
+    let schemas: Vec<NamedSchema> = []
+    schemas.push(NamedSchema {
+        name: "User"
+        schema: Schema.object().prop("email", Schema.string().format("email"))
+    })
+    let secs: Vec<SecurityScheme> = []
+    secs.push(SecurityScheme {
+        name: "apiKey"
+        kind: "apiKey"
+        header_name: "X-Api-Key"
+        scheme: ""
+        bearer_format: ""
+    })
+    let cfg = OpenApiConfig {
+        title: "Demo <API>"
+        version: "1.0.0"
+        description: "Test spec"
+        ..OpenApiConfig {}
+    }
+    let spec = build_openapi_json(cfg, metas.view_of(), schemas.view_of(), secs.view_of())
+    let parsed = std.json.Value.parse(spec) catch {
+        _ => {
+            assert false
+            std.json.Value.Null
+        }
+    }
+    assert parsed.is_object()
+    assert spec.contains(r#""openapi":"3.1.0""#)
+    assert spec.contains(r#""/users/{id}""#)
+    assert !spec.contains(r#""/users/{user_id}""#)
+    assert !spec.contains(r#""First""#)
+    assert !spec.contains(r#""/other""#)
+    assert spec.contains(r#""/colon/:""#) && !spec.contains(r#""/colon/{wildcard}""#)
+    assert spec.contains(r##""$ref":"#/components/schemas/User""##)
+    assert spec.contains(r#""securitySchemes":{"apiKey""#)
+
+    let html = build_scalar_html(cfg)
+    assert html.contains("Demo &lt;API&gt;")
+    assert html.contains("Scalar.createApiReference('#app'")
+    assert html.contains(r#""url":"/openapi.json""#)
+    assert html.contains("@scalar/api-reference")
+
+    // F3: unsafe URLs fall back cleanly and empty spec_path defaults to /openapi.json
+    let xss_html = build_scalar_html(OpenApiConfig {
+        spec_path: "javascript:alert(1)"
+        scalar_cdn_url: "data:text/javascript,alert(1)"
+        scalar_theme: "</script><script>alert(1)</script>"
+        ..OpenApiConfig {}
+    })
+    assert !xss_html.contains("javascript:") && !xss_html.contains("data:text/javascript")
+    assert !xss_html.contains("</script><script>")
+    assert xss_html.contains(r#""url":"/openapi.json""#)
+    assert xss_html.contains(DEFAULT_SCALAR_CDN)
+
+    let empty_html = build_scalar_html(OpenApiConfig { spec_path: "", ..OpenApiConfig {} })
+    assert empty_html.contains(r#""url":"/openapi.json""#)
+}

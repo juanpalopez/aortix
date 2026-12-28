@@ -1,0 +1,1152 @@
+namespace aortix
+
+const SPECIAL_TOKEN_RAW: u64 = 0u64
+const SIGNAL_TOKEN_RAW: u64 = 1u64
+const CONN_TOKEN_BASE: u64 = 2u64
+const SHUTDOWN_FD_SENTINEL: i32 = -1i32
+const BUF_CAP: u64 = 32768u64
+
+pub shareable service AppFactory {
+    fn build() -> App<()>
+}
+
+struct ConnSlot {
+    fd_raw: i32
+    read_buf: std.bytes.Bytes
+    write_buf: std.bytes.Bytes
+    write_pos: u64
+    want_read: bool
+    want_write: bool
+    peer_eof: bool
+    close_after_write: bool
+    last_active_sec: i64
+    req_start_sec: i64
+}
+
+priv fn new_conn_slot(fd_raw: i32, now_sec: i64) -> ConnSlot {
+    ConnSlot {
+        fd_raw: fd_raw
+        read_buf: std.bytes.Bytes.new()
+        write_buf: std.bytes.Bytes.new()
+        write_pos: 0u64
+        want_read: true
+        want_write: false
+        peer_eof: false
+        close_after_write: false
+        last_active_sec: now_sec
+        req_start_sec: 0i64
+    }
+}
+
+priv fn close_poller_quiet(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    let r = try std.sys.Poll.close(mut poller)
+    let _ = r.is_ok()
+}
+
+priv fn deregister_quiet(mut poller: std.sys.Poller, fd_raw: i32) needs { std.sys.Poll } {
+    let r = try std.sys.Poll.deregister(mut poller, fd_raw)
+    let _ = r.is_ok()
+}
+
+priv fn close_slot(
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ConnSlot>,
+    mut free_slots: Vec<u64>,
+    slot_idx: u64,
+    mut scratch_read: std.bytes.Bytes,
+) needs { std.sys.Poll, std.sys.Net } {
+    let raw = conns[slot_idx].fd_raw
+    if raw < 0i32 {
+        return
+    }
+    let dereg = try std.sys.Poll.deregister(mut poller, raw)
+    let _ = dereg.is_ok()
+    let fd = std.os.from_raw(raw)
+    if conns[slot_idx].close_after_write {
+        let sh = try std.sys.Net.shutdown_write(fd)
+        let _ = sh.is_ok()
+        let drain_rounds: u64 = 0u64
+        while drain_rounds < 4u64 {
+            scratch_read.clear()
+            let r = try std.sys.Net.recv_upto(fd, mut scratch_read, 8192u64)
+            match r {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        break
+                    }
+                }
+                .Err(_) => {
+                    break
+                }
+            }
+            drain_rounds += 1u64
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    conns[slot_idx].fd_raw = -1i32
+    if conns[slot_idx].read_buf.cap() > 0u64 {
+        conns[slot_idx].read_buf = std.bytes.Bytes.new()
+    }
+    if conns[slot_idx].write_buf.cap() > 0u64 {
+        conns[slot_idx].write_buf = std.bytes.Bytes.new()
+    }
+    conns[slot_idx].write_pos = 0u64
+    conns[slot_idx].want_read = false
+    conns[slot_idx].want_write = false
+    conns[slot_idx].peer_eof = false
+    conns[slot_idx].close_after_write = false
+    conns[slot_idx].last_active_sec = 0i64
+    conns[slot_idx].req_start_sec = 0i64
+    free_slots.push(slot_idx)
+}
+
+priv fn begin_graceful_drain(
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ConnSlot>,
+    mut free_slots: Vec<u64>,
+    mut scratch_read: std.bytes.Bytes,
+) needs { std.sys.Poll, std.sys.Net } {
+    let i: u64 = 0u64
+    let n = conns.len()
+    while i < n {
+        if conns[i].fd_raw >= 0i32 {
+            if conns[i].write_buf.len() <= conns[i].write_pos && conns[i].read_buf.is_empty() {
+                close_slot(mut poller, mut conns, mut free_slots, i, mut scratch_read)
+            } else {
+                conns[i].close_after_write = true
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn close_all_slots(
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ConnSlot>,
+    mut free_slots: Vec<u64>,
+    mut scratch_read: std.bytes.Bytes,
+) needs { std.sys.Poll, std.sys.Net } {
+    let i: u64 = 0u64
+    let n = conns.len()
+    while i < n {
+        if conns[i].fd_raw >= 0i32 {
+            close_slot(mut poller, mut conns, mut free_slots, i, mut scratch_read)
+        }
+        i += 1u64
+    }
+}
+
+priv fn sweep_timeouts<S>(
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ConnSlot>,
+    mut free_slots: Vec<u64>,
+    app: App<S>,
+    now_sec: i64,
+    mut scratch_read: std.bytes.Bytes,
+) needs { std.sys.Poll, std.sys.Net } {
+    let idle_timeout_sec = app.config.idle_timeout_sec
+    let header_timeout_sec = app.config.header_timeout_sec
+    if idle_timeout_sec <= 0i64 && header_timeout_sec <= 0i64 {
+        return
+    }
+    let max_write = app.config.max_write_buf
+    let i: u64 = 0u64
+    let n = conns.len()
+    while i < n {
+        if conns[i].fd_raw >= 0i32 {
+            if header_timeout_sec > 0i64
+                && conns[i].req_start_sec > 0i64
+                && !conns[i].read_buf.is_empty()
+                && !conns[i].close_after_write
+                && (now_sec - conns[i].req_start_sec) >= header_timeout_sec
+            {
+                conns[i].write_buf.push_bytes(app.errors.request_timeout.close_bytes.view_of())
+                conns[i].close_after_write = true
+                conns[i].read_buf = std.bytes.Bytes.new()
+                conns[i].req_start_sec = 0i64
+                flush_slot(mut poller, mut conns, mut free_slots, i, max_write, now_sec, mut scratch_read)
+            } else if idle_timeout_sec > 0i64 && (now_sec - conns[i].last_active_sec) >= idle_timeout_sec {
+                close_slot(mut poller, mut conns, mut free_slots, i, mut scratch_read)
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn update_interest(
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ConnSlot>,
+    mut free_slots: Vec<u64>,
+    slot_idx: u64,
+    need_read: bool,
+    need_write: bool,
+    mut scratch_read: std.bytes.Bytes,
+) needs { std.sys.Poll, std.sys.Net } {
+    let raw = conns[slot_idx].fd_raw
+    if raw < 0i32 {
+        return
+    }
+    if !need_read && !need_write {
+        close_slot(mut poller, mut conns, mut free_slots, slot_idx, mut scratch_read)
+        return
+    }
+    if conns[slot_idx].want_read == need_read && conns[slot_idx].want_write == need_write {
+        return
+    }
+    let interest = if need_read && need_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if need_read {
+        std.sys.Interest.of(.Readable)
+    } else {
+        std.sys.Interest.of(.Writable)
+    }
+    let token = std.sys.Token { raw: slot_idx + CONN_TOKEN_BASE }
+    let ok = try {
+        std.sys.Poll.modify(mut poller, raw, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        close_slot(mut poller, mut conns, mut free_slots, slot_idx, mut scratch_read)
+        return
+    }
+    conns[slot_idx].want_read = need_read
+    conns[slot_idx].want_write = need_write
+}
+
+priv fn register_new_fd(
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ConnSlot>,
+    mut free_slots: Vec<u64>,
+    fd_raw: i32,
+    now_sec: i64,
+    max_conns: u64,
+) needs { std.sys.Poll, std.sys.Net } {
+    if max_conns > 0u64 && (conns.len() - free_slots.len()) >= max_conns {
+        std.sys.Net.close_quiet(std.os.from_raw(fd_raw))
+        return
+    }
+    let slot_idx: u64 = if !free_slots.is_empty() {
+        let idx = free_slots.pop() ?? 0u64
+        conns[idx].fd_raw = fd_raw
+        conns[idx].read_buf.clear()
+        conns[idx].write_buf.clear()
+        conns[idx].write_pos = 0u64
+        conns[idx].want_read = true
+        conns[idx].want_write = false
+        conns[idx].peer_eof = false
+        conns[idx].close_after_write = false
+        conns[idx].last_active_sec = now_sec
+        conns[idx].req_start_sec = 0i64
+        idx
+    } else {
+        let idx = conns.len()
+        conns.push(new_conn_slot(fd_raw, now_sec))
+        idx
+    }
+    let token = std.sys.Token { raw: slot_idx + CONN_TOKEN_BASE }
+    let ok = try {
+        std.sys.Poll.register(mut poller, fd_raw, token, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        std.sys.Net.close_quiet(std.os.from_raw(fd_raw))
+        conns[slot_idx].fd_raw = -1i32
+        free_slots.push(slot_idx)
+    }
+}
+
+priv fn try_send_slot(
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ConnSlot>,
+    mut free_slots: Vec<u64>,
+    slot_idx: u64,
+    now_sec: i64,
+    mut scratch_read: std.bytes.Bytes,
+) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let raw = conns[slot_idx].fd_raw
+    if raw < 0i32 {
+        return false
+    }
+    let fd = std.os.from_raw(raw)
+    let failed = false
+    let sent_any = false
+    while conns[slot_idx].write_pos < conns[slot_idx].write_buf.len() {
+        let res = try std.sys.Net.send_from(fd, conns[slot_idx].write_buf, conns[slot_idx].write_pos)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    failed = true
+                    break
+                }
+                conns[slot_idx].write_pos += n
+                sent_any = true
+            }
+            .Err(err) => {
+                if err.kind == .WouldBlock {
+                    break
+                }
+                failed = true
+                break
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+
+    if failed {
+        close_slot(mut poller, mut conns, mut free_slots, slot_idx, mut scratch_read)
+        return false
+    }
+
+    if sent_any {
+        conns[slot_idx].last_active_sec = now_sec
+    }
+
+    if conns[slot_idx].write_pos >= conns[slot_idx].write_buf.len() {
+        conns[slot_idx].write_buf = std.bytes.Bytes.new()
+        conns[slot_idx].write_pos = 0u64
+    }
+    true
+}
+
+priv fn flush_slot(
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ConnSlot>,
+    mut free_slots: Vec<u64>,
+    slot_idx: u64,
+    max_write_buf: u64,
+    now_sec: i64,
+    mut scratch_read: std.bytes.Bytes,
+) needs { std.sys.Poll, std.sys.Net } {
+    if !try_send_slot(mut poller, mut conns, mut free_slots, slot_idx, now_sec, mut scratch_read) {
+        return
+    }
+    if conns[slot_idx].write_pos >= conns[slot_idx].write_buf.len() {
+        if conns[slot_idx].close_after_write {
+            close_slot(mut poller, mut conns, mut free_slots, slot_idx, mut scratch_read)
+            return
+        }
+        if conns[slot_idx].peer_eof && !conns[slot_idx].read_buf.is_empty() {
+            return
+        }
+    }
+
+    let need_write = conns[slot_idx].write_pos < conns[slot_idx].write_buf.len()
+    let need_read = !conns[slot_idx].peer_eof
+        && !conns[slot_idx].close_after_write
+        && conns[slot_idx].write_buf.len() < max_write_buf
+    update_interest(mut poller, mut conns, mut free_slots, slot_idx, need_read, need_write, mut scratch_read)
+}
+
+priv fn process_read_buf<S: std.Clone + std.Storable>(
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ConnSlot>,
+    mut free_slots: Vec<u64>,
+    slot_idx: u64,
+    app: App<S>,
+    mut param_buf: Vec<ParamSpan>,
+    mut ctx_scratch: CtxScratch,
+    now_sec: i64,
+    mut scratch_read: std.bytes.Bytes,
+) needs { std.sys.Poll, std.sys.Net, HostHandler, AccessLogger, std.sys.Fs } {
+    let max_read = app.config.max_read_buf
+    let max_write = app.config.max_write_buf
+    let max_body = app.config.max_body_bytes
+
+    while conns[slot_idx].fd_raw >= 0i32 {
+        let pos: u64 = 0u64
+        let hit_incomplete = false
+        let hit_write_cap = false
+
+        while !conns[slot_idx].close_after_write {
+            if conns[slot_idx].write_buf.len() >= max_write {
+                hit_write_cap = true
+                break
+            }
+            match parse_wire_request(conns[slot_idx].read_buf.view_of(), pos, max_body) {
+                .Ready { req } => {
+                    if !try_write_fast_static(app, req, conns[slot_idx].read_buf.view_of(), mut conns[slot_idx].write_buf) {
+                        app.dispatch_slow(req, conns[slot_idx].read_buf.view_of(), mut param_buf, mut ctx_scratch, mut conns[slot_idx].write_buf)
+                    }
+                    pos = req.next_pos
+                    if !req.keep_alive {
+                        conns[slot_idx].close_after_write = true
+                        break
+                    }
+                }
+                .Incomplete => {
+                    hit_incomplete = true
+                    break
+                }
+                .BadRequest => {
+                    conns[slot_idx].write_buf.push_bytes(app.errors.bad_request.close_bytes.view_of())
+                    conns[slot_idx].close_after_write = true
+                    pos = conns[slot_idx].read_buf.len()
+                    break
+                }
+                .PayloadTooLarge => {
+                    conns[slot_idx].write_buf.push_bytes(app.errors.payload_too_large.close_bytes.view_of())
+                    conns[slot_idx].close_after_write = true
+                    pos = conns[slot_idx].read_buf.len()
+                    break
+                }
+                .HeaderFieldsTooLarge => {
+                    conns[slot_idx].write_buf.push_bytes(app.errors.headers_too_large.close_bytes.view_of())
+                    conns[slot_idx].close_after_write = true
+                    pos = conns[slot_idx].read_buf.len()
+                    break
+                }
+            }
+        }
+
+        if pos > 0u64 {
+            if pos >= conns[slot_idx].read_buf.len() {
+                conns[slot_idx].read_buf = std.bytes.Bytes.new()
+                conns[slot_idx].req_start_sec = 0i64
+            } else {
+                conns[slot_idx].read_buf.consume(pos)
+                conns[slot_idx].req_start_sec = now_sec
+            }
+        } else if conns[slot_idx].read_buf.is_empty() {
+            if conns[slot_idx].read_buf.cap() > 0u64 {
+                conns[slot_idx].read_buf = std.bytes.Bytes.new()
+            }
+            conns[slot_idx].req_start_sec = 0i64
+        }
+
+        if hit_incomplete && !conns[slot_idx].close_after_write && conns[slot_idx].read_buf.len() >= max_read {
+            conns[slot_idx].write_buf.push_bytes(app.errors.headers_too_large.close_bytes.view_of())
+            conns[slot_idx].close_after_write = true
+            conns[slot_idx].read_buf = std.bytes.Bytes.new()
+        }
+
+        if conns[slot_idx].peer_eof && !hit_write_cap {
+            conns[slot_idx].close_after_write = true
+            conns[slot_idx].read_buf = std.bytes.Bytes.new()
+        }
+
+        if conns[slot_idx].write_buf.len() > conns[slot_idx].write_pos {
+            if !try_send_slot(mut poller, mut conns, mut free_slots, slot_idx, now_sec, mut scratch_read) {
+                return
+            }
+            if conns[slot_idx].write_pos >= conns[slot_idx].write_buf.len() {
+                if conns[slot_idx].close_after_write {
+                    close_slot(mut poller, mut conns, mut free_slots, slot_idx, mut scratch_read)
+                    return
+                }
+                if hit_write_cap && (!conns[slot_idx].read_buf.is_empty() || conns[slot_idx].peer_eof) {
+                    continue
+                }
+            }
+        } else if conns[slot_idx].close_after_write {
+            close_slot(mut poller, mut conns, mut free_slots, slot_idx, mut scratch_read)
+            return
+        }
+
+        let need_write = conns[slot_idx].write_pos < conns[slot_idx].write_buf.len()
+        let need_read = !conns[slot_idx].peer_eof
+            && !conns[slot_idx].close_after_write
+            && conns[slot_idx].write_buf.len() < max_write
+        update_interest(mut poller, mut conns, mut free_slots, slot_idx, need_read, need_write, mut scratch_read)
+        return
+    }
+}
+
+@inline(never)
+priv fn handle_readable_slow<S: std.Clone + std.Storable>(
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ConnSlot>,
+    mut free_slots: Vec<u64>,
+    slot_idx: u64,
+    app: App<S>,
+    mut param_buf: Vec<ParamSpan>,
+    mut ctx_scratch: CtxScratch,
+    now_sec: i64,
+    mut scratch_read: std.bytes.Bytes,
+) needs { std.sys.Poll, std.sys.Net, HostHandler, AccessLogger, std.sys.Fs } {
+    let raw = conns[slot_idx].fd_raw
+    let max_read = app.config.max_read_buf
+    let fd = std.os.from_raw(raw)
+    let fatal_err = false
+    let budget = if max_read > conns[slot_idx].read_buf.len() {
+        max_read - conns[slot_idx].read_buf.len()
+    } else {
+        0u64
+    }
+    if budget > 0u64 && !conns[slot_idx].peer_eof && !conns[slot_idx].close_after_write {
+        let chunk = if budget > BUF_CAP { BUF_CAP } else { budget }
+        let res = try std.sys.Net.recv_upto(fd, mut conns[slot_idx].read_buf, chunk)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    conns[slot_idx].peer_eof = true
+                } else {
+                    conns[slot_idx].last_active_sec = now_sec
+                    if conns[slot_idx].req_start_sec == 0i64 {
+                        conns[slot_idx].req_start_sec = now_sec
+                    }
+                }
+            }
+            .Err(err) => {
+                if err.kind != .WouldBlock {
+                    fatal_err = true
+                }
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+
+    if fatal_err {
+        close_slot(mut poller, mut conns, mut free_slots, slot_idx, mut scratch_read)
+        return
+    }
+
+    process_read_buf(mut poller, mut conns, mut free_slots, slot_idx, app, mut param_buf, mut ctx_scratch, now_sec, mut scratch_read)
+}
+
+@inline(never)
+priv fn handle_fast_spill_write(
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ConnSlot>,
+    mut free_slots: Vec<u64>,
+    slot_idx: u64,
+    max_write: u64,
+    sent_pos: u64,
+    mut scratch_read: std.bytes.Bytes,
+    mut scratch_write: std.bytes.Bytes,
+) needs { std.sys.Poll, std.sys.Net } {
+    let unsent = scratch_write.len() - sent_pos
+    let wbuf = std.bytes.Bytes.with_capacity(unsent)
+    wbuf.push_bytes(scratch_write.view_of()[sent_pos..scratch_write.len()])
+    conns[slot_idx].write_buf = move wbuf
+    conns[slot_idx].write_pos = 0u64
+    if scratch_write.cap() > BUF_CAP * 2u64 {
+        scratch_write = std.bytes.Bytes.with_capacity(BUF_CAP)
+    }
+    let need_read = !conns[slot_idx].peer_eof
+        && !conns[slot_idx].close_after_write
+        && conns[slot_idx].write_buf.len() < max_write
+    update_interest(mut poller, mut conns, mut free_slots, slot_idx, need_read, true, mut scratch_read)
+}
+
+priv fn handle_readable<S: std.Clone + std.Storable>(
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ConnSlot>,
+    mut free_slots: Vec<u64>,
+    slot_idx: u64,
+    app: App<S>,
+    mut param_buf: Vec<ParamSpan>,
+    mut ctx_scratch: CtxScratch,
+    now_sec: i64,
+    mut scratch_read: std.bytes.Bytes,
+    mut scratch_write: std.bytes.Bytes,
+) needs { std.sys.Poll, std.sys.Net, HostHandler, AccessLogger, std.sys.Fs } {
+    let raw = conns[slot_idx].fd_raw
+    if raw < 0i32 {
+        return
+    }
+
+    if !conns[slot_idx].read_buf.is_empty() || !conns[slot_idx].write_buf.is_empty() {
+        handle_readable_slow(mut poller, mut conns, mut free_slots, slot_idx, app, mut param_buf, mut ctx_scratch, now_sec, mut scratch_read)
+        return
+    }
+
+    let max_read = app.config.max_read_buf
+    let max_write = app.config.max_write_buf
+    let peer_eof = conns[slot_idx].peer_eof
+    let close_after = conns[slot_idx].close_after_write
+
+    scratch_read.clear()
+    let fd = std.os.from_raw(raw)
+    let fatal_err = false
+    if !peer_eof && !close_after {
+        let chunk = if max_read > BUF_CAP { BUF_CAP } else { max_read }
+        let res = try std.sys.Net.recv_upto(fd, mut scratch_read, chunk)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    peer_eof = true
+                    conns[slot_idx].peer_eof = true
+                } else {
+                    conns[slot_idx].last_active_sec = now_sec
+                }
+            }
+            .Err(err) => {
+                if err.kind != .WouldBlock {
+                    fatal_err = true
+                }
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+
+    if fatal_err {
+        close_slot(mut poller, mut conns, mut free_slots, slot_idx, mut scratch_read)
+        return
+    }
+
+    scratch_write.clear()
+    let max_body = app.config.max_body_bytes
+    let pos: u64 = 0u64
+    let hit_incomplete = false
+    let hit_write_cap = false
+    let rlen = scratch_read.len()
+
+    if rlen > 0u64 {
+        while !close_after {
+            if scratch_write.len() >= max_write {
+                hit_write_cap = true
+                break
+            }
+            let rview = scratch_read.view_of()
+            match parse_wire_request(rview, pos, max_body) {
+                .Ready { req } => {
+                    if !try_write_fast_static(app, req, rview, mut scratch_write) {
+                        app.dispatch_slow(req, rview, mut param_buf, mut ctx_scratch, mut scratch_write)
+                    }
+                    pos = req.next_pos
+                    if !req.keep_alive {
+                        close_after = true
+                        break
+                    }
+                }
+                .Incomplete => {
+                    hit_incomplete = true
+                    break
+                }
+                .BadRequest => {
+                    scratch_write.push_bytes(app.errors.bad_request.close_bytes.view_of())
+                    close_after = true
+                    pos = rlen
+                    break
+                }
+                .PayloadTooLarge => {
+                    scratch_write.push_bytes(app.errors.payload_too_large.close_bytes.view_of())
+                    close_after = true
+                    pos = rlen
+                    break
+                }
+                .HeaderFieldsTooLarge => {
+                    scratch_write.push_bytes(app.errors.headers_too_large.close_bytes.view_of())
+                    close_after = true
+                    pos = rlen
+                    break
+                }
+            }
+        }
+
+        if pos < rlen && !close_after {
+            let rem = rlen - pos
+            if hit_incomplete && rem >= max_read {
+                scratch_write.push_bytes(app.errors.headers_too_large.close_bytes.view_of())
+                close_after = true
+            } else if !peer_eof || hit_write_cap {
+                let spilled = std.bytes.Bytes.with_capacity(rem)
+                spilled.push_bytes(scratch_read.view_of()[pos..rlen])
+                conns[slot_idx].read_buf = move spilled
+                conns[slot_idx].req_start_sec = now_sec
+            }
+        } else if conns[slot_idx].req_start_sec != 0i64 {
+            conns[slot_idx].req_start_sec = 0i64
+        }
+    }
+
+    if peer_eof && !hit_write_cap {
+        close_after = true
+        if conns[slot_idx].read_buf.cap() > 0u64 {
+            conns[slot_idx].read_buf = std.bytes.Bytes.new()
+        }
+    }
+    if close_after {
+        conns[slot_idx].close_after_write = true
+    }
+
+    let wlen = scratch_write.len()
+    if wlen > 0u64 {
+        let sfd = std.os.from_raw(raw)
+        let sent_pos: u64 = 0u64
+        let send_failed = false
+        while sent_pos < wlen {
+            let sres = try std.sys.Net.send_from(sfd, scratch_write, sent_pos)
+            match sres {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        send_failed = true
+                        break
+                    }
+                    sent_pos += n
+                }
+                .Err(err) => {
+                    if err.kind == .WouldBlock {
+                        break
+                    }
+                    send_failed = true
+                    break
+                }
+            }
+        }
+        let _ = std.os.into_raw(move sfd)
+
+        if send_failed {
+            if scratch_write.cap() > BUF_CAP * 2u64 {
+                scratch_write = std.bytes.Bytes.with_capacity(BUF_CAP)
+            }
+            close_slot(mut poller, mut conns, mut free_slots, slot_idx, mut scratch_read)
+            return
+        }
+        if sent_pos > 0u64 {
+            conns[slot_idx].last_active_sec = now_sec
+        }
+        if sent_pos < wlen {
+            handle_fast_spill_write(mut poller, mut conns, mut free_slots, slot_idx, max_write, sent_pos, mut scratch_read, mut scratch_write)
+            return
+        }
+        if scratch_write.cap() > BUF_CAP * 2u64 {
+            scratch_write = std.bytes.Bytes.with_capacity(BUF_CAP)
+        }
+    }
+
+    if close_after {
+        close_slot(mut poller, mut conns, mut free_slots, slot_idx, mut scratch_read)
+        return
+    }
+    if hit_write_cap && (!conns[slot_idx].read_buf.is_empty() || peer_eof) {
+        process_read_buf(mut poller, mut conns, mut free_slots, slot_idx, app, mut param_buf, mut ctx_scratch, now_sec, mut scratch_read)
+        return
+    }
+    if peer_eof || !conns[slot_idx].want_read || conns[slot_idx].want_write {
+        update_interest(mut poller, mut conns, mut free_slots, slot_idx, !peer_eof, false, mut scratch_read)
+    }
+}
+
+priv fn handle_conn_event<S: std.Clone + std.Storable>(
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ConnSlot>,
+    mut free_slots: Vec<u64>,
+    slot_idx: u64,
+    ev: std.sys.PollEvent,
+    app: App<S>,
+    mut param_buf: Vec<ParamSpan>,
+    mut ctx_scratch: CtxScratch,
+    now_sec: i64,
+    mut scratch_read: std.bytes.Bytes,
+    mut scratch_write: std.bytes.Bytes,
+) needs { std.sys.Poll, std.sys.Net, HostHandler, AccessLogger, std.sys.Fs } {
+    if slot_idx >= conns.len() || conns[slot_idx].fd_raw < 0i32 {
+        return
+    }
+    if ev.error {
+        close_slot(mut poller, mut conns, mut free_slots, slot_idx, mut scratch_read)
+        return
+    }
+    let max_write = app.config.max_write_buf
+    if ev.writable && conns[slot_idx].write_buf.len() > conns[slot_idx].write_pos {
+        flush_slot(mut poller, mut conns, mut free_slots, slot_idx, max_write, now_sec, mut scratch_read)
+        if conns[slot_idx].fd_raw >= 0i32
+            && !conns[slot_idx].close_after_write
+            && conns[slot_idx].write_buf.len() < max_write
+            && (!conns[slot_idx].read_buf.is_empty() || conns[slot_idx].peer_eof)
+        {
+            process_read_buf(mut poller, mut conns, mut free_slots, slot_idx, app, mut param_buf, mut ctx_scratch, now_sec, mut scratch_read)
+        }
+    }
+    if ev.readable && conns[slot_idx].fd_raw >= 0i32 && !conns[slot_idx].close_after_write {
+        handle_readable(mut poller, mut conns, mut free_slots, slot_idx, app, mut param_buf, mut ctx_scratch, now_sec, mut scratch_read, mut scratch_write)
+    } else if ev.hangup && conns[slot_idx].fd_raw >= 0i32 {
+        conns[slot_idx].peer_eof = true
+        process_read_buf(mut poller, mut conns, mut free_slots, slot_idx, app, mut param_buf, mut ctx_scratch, now_sec, mut scratch_read)
+    }
+}
+
+pub fn App.listen<S: std.Clone + std.Storable>(
+    move app: App<S>,
+    addr_str: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Signals, HostHandler, AccessLogger } fails { std.sys.IoError, std.Malformed } {
+    app.compile()
+    let addr = std.sys.SocketAddr.parse(addr_str)?
+    let listener = std.sys.Net.listen(
+        addr,
+        std.sys.ListenOptions {
+            reuse_addr: true
+            reuse_port: false
+            backlog: app.config.backlog
+            v6_only: .None
+        },
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+
+    let poller = std.sys.Poll.open()?
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    let list_raw = listener.borrow().raw_fd()
+    std.sys.Poll.register(mut poller, list_raw, std.sys.Token { raw: SPECIAL_TOKEN_RAW }, std.sys.Interest.of(.Readable))?
+
+    let sig_watcher = std.sys.Signals.open([.Int, .Term])?
+    defer {
+        let _ = try std.sys.Signals.close(move sig_watcher)
+    }
+    if std.sys.Signals.poll_fd(sig_watcher) is .Some(bfd) {
+        std.sys.Poll.register(mut poller, bfd.raw_fd(), std.sys.Token { raw: SIGNAL_TOKEN_RAW }, std.sys.Interest.of(.Readable))?
+    }
+
+    let conns: Vec<ConnSlot> = Vec.with_capacity<ConnSlot>(256u64)
+    let free_slots: Vec<u64> = Vec.with_capacity<u64>(256u64)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(256u64)
+    let param_buf: Vec<ParamSpan> = Vec.with_capacity<ParamSpan>(8u64)
+    let ctx_scratch = CtxScratch.new()
+    let scratch_read = std.bytes.Bytes.with_capacity(BUF_CAP)
+    let scratch_write = std.bytes.Bytes.with_capacity(BUF_CAP)
+
+    let now_sec = std.time.wall_ns() / 1_000_000_000i64
+    let last_sweep_sec = now_sec
+    app.refresh_date(now_sec)
+    let idle_timeout = app.config.idle_timeout_sec
+    let header_timeout = app.config.header_timeout_sec
+    let shutdown_timeout = if app.config.shutdown_timeout_sec > 0i64 { app.config.shutdown_timeout_sec } else { 5i64 }
+    let has_timeouts = idle_timeout > 0i64 || header_timeout > 0i64
+    let wait_timeout: Option<u64> = if has_timeouts { .Some(1_000_000_000u64) } else { .None }
+    let max_conns = app.config.max_connections
+    let shutting_down = false
+    let shutdown_deadline_sec: i64 = 0i64
+    std.sys.Stdio.eprintln("aortix listening on $addr_str (1 worker)")
+
+    while true {
+        let active_timeout: Option<u64> = if shutting_down { .Some(100_000_000u64) } else { wait_timeout }
+        let count = std.sys.Poll.wait(mut poller, mut events, active_timeout) catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        now_sec = std.time.wall_ns() / 1_000_000_000i64
+        if count > 0u64 {
+            app.refresh_date(now_sec)
+            let i: u64 = 0u64
+            while i < count {
+                let ev = events[i]
+                if ev.token.raw >= CONN_TOKEN_BASE {
+                    handle_conn_event(mut poller, mut conns, mut free_slots, ev.token.raw - CONN_TOKEN_BASE, ev, app, mut param_buf, mut ctx_scratch, now_sec, mut scratch_read, mut scratch_write)
+                } else if ev.token.raw == SPECIAL_TOKEN_RAW {
+                    if !shutting_down {
+                        while true {
+                            let res = try std.sys.Net.accept_nonblocking(listener)
+                            match res {
+                                .Ok(conn_fd) => {
+                                    let raw = std.os.into_raw(move conn_fd)
+                                    register_new_fd(mut poller, mut conns, mut free_slots, raw, now_sec, max_conns)
+                                }
+                                .Err(err) => {
+                                    if err.kind != .WouldBlock {
+                                        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 })
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                    }
+                } else if ev.token.raw == SIGNAL_TOKEN_RAW {
+                    let got_sig = match try std.sys.Signals.try_recv(sig_watcher) {
+                        .Ok(s) => s.is_some()
+                        .Err(_) => false
+                    }
+                    if got_sig && !shutting_down {
+                        shutting_down = true
+                        shutdown_deadline_sec = now_sec + shutdown_timeout
+                        deregister_quiet(mut poller, list_raw)
+                        begin_graceful_drain(mut poller, mut conns, mut free_slots, mut scratch_read)
+                    }
+                }
+                i += 1u64
+            }
+        }
+        if shutting_down {
+            if (conns.len() - free_slots.len()) == 0u64 || now_sec >= shutdown_deadline_sec {
+                break
+            }
+        } else if has_timeouts && now_sec > last_sweep_sec {
+            last_sweep_sec = now_sec
+            app.refresh_date(now_sec)
+            sweep_timeouts(mut poller, mut conns, mut free_slots, app, now_sec, mut scratch_read)
+        }
+    }
+    close_all_slots(mut poller, mut conns, mut free_slots, mut scratch_read)
+}
+
+linear struct WorkerStart {
+    poller: std.sys.Poller
+    inbox: std.sync.Shared<std.sync.Mutex<Vec<i32>>>
+    max_conns: u64
+}
+
+priv fn drop_worker_start(move ws: WorkerStart) {
+    let WorkerStart { poller: _, inbox, max_conns: _ } = ws
+    std.sync.Shared.release_mutex(move inbox)
+}
+
+priv fn worker_loop(
+    move poller: std.sys.Poller,
+    move inbox: std.sync.Shared<std.sync.Mutex<Vec<i32>>>,
+    max_conns: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, HostHandler, AccessLogger, AppFactory } {
+    let app = AppFactory.build()
+    app.compile()
+    let now_sec = std.time.wall_ns() / 1_000_000_000i64
+    let last_sweep_sec = now_sec
+    app.refresh_date(now_sec)
+    let idle_timeout = app.config.idle_timeout_sec
+    let header_timeout = app.config.header_timeout_sec
+    let shutdown_timeout = if app.config.shutdown_timeout_sec > 0i64 { app.config.shutdown_timeout_sec } else { 5i64 }
+    let has_timeouts = idle_timeout > 0i64 || header_timeout > 0i64
+    let wait_timeout: Option<u64> = if has_timeouts { .Some(1_000_000_000u64) } else { .None }
+
+    let conns: Vec<ConnSlot> = Vec.with_capacity<ConnSlot>(256u64)
+    let free_slots: Vec<u64> = Vec.with_capacity<u64>(256u64)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(256u64)
+    let incoming: Vec<i32> = Vec.with_capacity<i32>(64u64)
+    let param_buf: Vec<ParamSpan> = Vec.with_capacity<ParamSpan>(8u64)
+    let ctx_scratch = CtxScratch.new()
+    let scratch_read = std.bytes.Bytes.with_capacity(BUF_CAP)
+    let scratch_write = std.bytes.Bytes.with_capacity(BUF_CAP)
+    let shutting_down = false
+    let shutdown_deadline_sec: i64 = 0i64
+
+    while true {
+        let active_timeout: Option<u64> = if shutting_down { .Some(100_000_000u64) } else { wait_timeout }
+        let count = std.sys.Poll.wait(mut poller, mut events, active_timeout) catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        now_sec = std.time.wall_ns() / 1_000_000_000i64
+        if count > 0u64 {
+            app.refresh_date(now_sec)
+            let i: u64 = 0u64
+            while i < count {
+                let ev = events[i]
+                if ev.token.raw >= CONN_TOKEN_BASE {
+                    handle_conn_event(mut poller, mut conns, mut free_slots, ev.token.raw - CONN_TOKEN_BASE, ev, app, mut param_buf, mut ctx_scratch, now_sec, mut scratch_read, mut scratch_write)
+                } else if ev.token.raw == SPECIAL_TOKEN_RAW {
+                    std.sync.Shared.with_mutex(inbox) { mut q =>
+                        let j: u64 = 0u64
+                        while j < q.len() {
+                            incoming.push(q[j])
+                            j += 1u64
+                        }
+                        q.clear()
+                    }
+                    let k: u64 = 0u64
+                    while k < incoming.len() {
+                        let fd_raw = incoming[k]
+                        if fd_raw == SHUTDOWN_FD_SENTINEL {
+                            if !shutting_down {
+                                shutting_down = true
+                                shutdown_deadline_sec = now_sec + shutdown_timeout
+                                begin_graceful_drain(mut poller, mut conns, mut free_slots, mut scratch_read)
+                            }
+                        } else if shutting_down {
+                            std.sys.Net.close_quiet(std.os.from_raw(fd_raw))
+                        } else {
+                            register_new_fd(mut poller, mut conns, mut free_slots, fd_raw, now_sec, max_conns)
+                        }
+                        k += 1u64
+                    }
+                    incoming.clear()
+                }
+                i += 1u64
+            }
+        }
+        if shutting_down {
+            if (conns.len() - free_slots.len()) == 0u64 || now_sec >= shutdown_deadline_sec {
+                break
+            }
+        } else if has_timeouts && now_sec > last_sweep_sec {
+            last_sweep_sec = now_sec
+            app.refresh_date(now_sec)
+            sweep_timeouts(mut poller, mut conns, mut free_slots, app, now_sec, mut scratch_read)
+        }
+    }
+    close_all_slots(mut poller, mut conns, mut free_slots, mut scratch_read)
+    close_poller_quiet(mut poller)
+    std.sync.Shared.release_mutex(move inbox)
+}
+
+priv fn run_worker_start(move ws: WorkerStart) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, HostHandler, AccessLogger, AppFactory } {
+    let WorkerStart { poller, inbox, max_conns } = ws
+    worker_loop(move poller, move inbox, max_conns)
+}
+
+pub fn serve(
+    addr_str: str,
+    num_workers: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Signals, std.tasks.Tasks, HostHandler, AccessLogger, AppFactory } fails { std.sys.IoError, std.Malformed } {
+    let workers = if num_workers == 0u64 { 1u64 } else { num_workers }
+    let probe_app = AppFactory.build()
+    if workers == 1u64 {
+        probe_app.listen(addr_str)?
+        return
+    }
+    let listen_backlog = probe_app.config.backlog
+    let total_max_conns = probe_app.config.max_connections
+    let per_worker_max = if total_max_conns == 0u64 {
+        0u64
+    } else {
+        let q = (total_max_conns + workers - 1u64) / workers
+        if q == 0u64 { 1u64 } else { q }
+    }
+
+    let addr = std.sys.SocketAddr.parse(addr_str)?
+    let sig_watcher = std.sys.Signals.open([.Int, .Term])?
+    defer {
+        let _ = try std.sys.Signals.close(move sig_watcher)
+    }
+
+    let wakers = Vec.new_linear<std.sys.Waker>()
+    errdefer {
+        Vec.drain_with(move wakers) { move w =>
+            std.sys.Waker.release(move w)
+        }
+    }
+    let inboxes = Vec.new_linear<std.sync.Shared<std.sync.Mutex<Vec<i32>>>>()
+    errdefer {
+        Vec.drain_with(move inboxes) { move q =>
+            std.sync.Shared.release_mutex(move q)
+        }
+    }
+    let starts = Vec.new_linear<WorkerStart>()
+    errdefer {
+        Vec.drain_with(move starts) { move ws =>
+            drop_worker_start(move ws)
+        }
+    }
+
+    for _ in 0u64..workers {
+        let p = std.sys.Poll.open()?
+        let w = p.waker(std.sys.Token { raw: SPECIAL_TOKEN_RAW })?
+        let q = std.sync.Shared.new_mutex(Vec.with_capacity<i32>(256u64))
+        let q_worker = std.sync.Shared.share(q)
+        Vec.push_linear(mut wakers, move w)
+        Vec.push_linear(mut inboxes, move q)
+        Vec.push_linear(mut starts, WorkerStart { poller: move p, inbox: move q_worker, max_conns: per_worker_max })
+    }
+
+    let listener = std.sys.Net.listen(
+        addr,
+        std.sys.ListenOptions {
+            reuse_addr: true
+            reuse_port: false
+            backlog: listen_backlog
+            v6_only: .None
+        },
+    )?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+
+    let accept_poller = std.sys.Poll.open()?
+    errdefer {
+        let _ = try std.sys.Poll.close(mut accept_poller)
+    }
+    let list_raw = listener.borrow().raw_fd()
+    std.sys.Poll.register(mut accept_poller, list_raw, std.sys.Token { raw: SPECIAL_TOKEN_RAW }, std.sys.Interest.of(.Readable))?
+    if std.sys.Signals.poll_fd(sig_watcher) is .Some(bfd) {
+        std.sys.Poll.register(mut accept_poller, bfd.raw_fd(), std.sys.Token { raw: SIGNAL_TOKEN_RAW }, std.sys.Interest.of(.Readable))?
+    }
+
+    let handoff = std.sync.Shared.new_mutex(move starts)
+    std.sys.Stdio.eprintln("aortix listening on $addr_str ($workers workers)")
+
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..workers {
+            let t = fork {
+                let my_h = std.sync.Shared.share(handoff)
+                let popped = std.sync.Shared.with_mutex(my_h) { mut s =>
+                    try Vec.pop_linear(mut s)
+                }
+                std.sync.Shared.release_mutex_with(move my_h) { move s =>
+                    Vec.drain_with(move s) { move ws =>
+                        drop_worker_start(move ws)
+                    }
+                }
+                match popped {
+                    .Ok(ws) => {
+                        run_worker_start(move ws)
+                    }
+                    .Err(_) => ()
+                }
+            }
+            Vec.push_linear(mut tasks, move t)
+        }
+
+        let accept_events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(64u64)
+        let rr: u64 = 0u64
+        let stop_accept = false
+        while !stop_accept {
+            let nev = std.sys.Poll.wait(mut accept_poller, mut accept_events, .Some(1_000_000_000u64)) catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            let ei: u64 = 0u64
+            while ei < nev {
+                let ev = accept_events[ei]
+                if ev.token.raw == SIGNAL_TOKEN_RAW {
+                    let got_sig = match try std.sys.Signals.try_recv(sig_watcher) {
+                        .Ok(s) => s.is_some()
+                        .Err(_) => false
+                    }
+                    if got_sig {
+                        stop_accept = true
+                        break
+                    }
+                } else if ev.token.raw == SPECIAL_TOKEN_RAW {
+                    while true {
+                        let res = try std.sys.Net.accept_nonblocking(listener)
+                        match res {
+                            .Ok(conn_fd) => {
+                                let raw = std.os.into_raw(move conn_fd)
+                                let idx = rr % workers
+                                rr += 1u64
+                                std.sync.Shared.with_mutex(Vec.view_linear(inboxes)[idx]) { mut q =>
+                                    q.push(raw)
+                                }
+                                Vec.view_linear(wakers)[idx].wake()
+                            }
+                            .Err(err) => {
+                                if err.kind != .WouldBlock {
+                                    std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 })
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
+                ei += 1u64
+            }
+        }
+
+        close_poller_quiet(mut accept_poller)
+        std.sys.Net.close_quiet(move listener)
+        let wi: u64 = 0u64
+        while wi < workers {
+            std.sync.Shared.with_mutex(Vec.view_linear(inboxes)[wi]) { mut q =>
+                q.push(SHUTDOWN_FD_SENTINEL)
+            }
+            Vec.view_linear(wakers)[wi].wake()
+            wi += 1u64
+        }
+
+        Vec.drain_with(move tasks) { move t =>
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+
+    std.sync.Shared.release_mutex_with(move handoff) { move s =>
+        Vec.drain_with(move s) { move ws =>
+            drop_worker_start(move ws)
+        }
+    }
+    Vec.drain_with(move wakers) { move w =>
+        std.sys.Waker.release(move w)
+    }
+    Vec.drain_with(move inboxes) { move q =>
+        std.sync.Shared.release_mutex(move q)
+    }
+}

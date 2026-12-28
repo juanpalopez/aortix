@@ -1,0 +1,22 @@
+# Blood toolchain & compiled outputs
+.blood/
+/aortix
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+
+# Python tooling caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# OS, editor & local scratch/audit logs
+.DS_Store
+*.swp
+*.swo
+*~
+decisions.tsv

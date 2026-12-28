@@ -1,0 +1,959 @@
+namespace aortix
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Method {
+    Get
+    Post
+    Put
+    Patch
+    Delete
+    Head
+    Options
+    Other
+}
+
+@inline
+pub fn Method.bit(m: Method) -> u8 {
+    match m {
+        .Get => 1u8
+        .Post => 2u8
+        .Put => 4u8
+        .Patch => 8u8
+        .Delete => 16u8
+        .Head => 32u8
+        .Options => 64u8
+        .Other => 128u8
+    }
+}
+
+pub fn Method.as_str(m: Method) -> str {
+    match m {
+        .Get => "GET"
+        .Post => "POST"
+        .Put => "PUT"
+        .Patch => "PATCH"
+        .Delete => "DELETE"
+        .Head => "HEAD"
+        .Options => "OPTIONS"
+        .Other => "OTHER"
+    }
+}
+
+@derive(Copy, std.Eq)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+@inline
+pub fn Span.empty() -> Span {
+    Span { start: 0u64, end: 0u64 }
+}
+
+@inline
+pub fn Span.len(s: Span) -> u64 {
+    s.end - s.start
+}
+
+@derive(std.Eq)
+pub struct WireRequest {
+    pub method: Method
+    pub path: Span
+    pub query: Span
+    pub headers: Span
+    pub body: Span
+    pub next_pos: u64
+    pub keep_alive: bool
+}
+
+@derive(std.Eq)
+pub enum WireParse {
+    Incomplete
+    BadRequest
+    PayloadTooLarge
+    HeaderFieldsTooLarge
+    Ready { req: WireRequest }
+}
+
+const TCHAR_LO: u64 = 0x03ff6cfa00000000u64
+const TCHAR_HI: u64 = 0x57ffffffc7fffffeu64
+
+@inline(always)
+@overflow(wrap)
+pub fn lower_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn is_tchar(b: u8) -> bool {
+    if b < 64u8 {
+        ((TCHAR_LO >> b.to_u64()) & 1u64) != 0u64
+    } else if b < 128u8 {
+        ((TCHAR_HI >> (b - 64u8).to_u64()) & 1u64) != 0u64
+    } else {
+        false
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn eq_ignore_ascii_case(data: [u8], start: u64, end: u64, target: [u8]) -> bool {
+    let n = end - start
+    if n != target.len() {
+        return false
+    }
+    let s = data[start..end]
+    let i: u64 = 0u64
+    while i < n {
+        if lower_ascii(s[i]) != target[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn eq_bytes(data: [u8], start: u64, end: u64, target: [u8]) -> bool {
+    let n = end - start
+    if n != target.len() {
+        return false
+    }
+    let s = data[start..end]
+    let i: u64 = 0u64
+    while i < n {
+        if s[i] != target[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline(never)
+priv fn decode_method(data: [u8], start: u64, end: u64) -> Method {
+    let n = end - start
+    if n == 3u64 {
+        if data[start] == 71u8 && data[start + 1u64] == 69u8 && data[start + 2u64] == 84u8 {
+            return .Get
+        }
+        if data[start] == 80u8 && data[start + 1u64] == 85u8 && data[start + 2u64] == 84u8 {
+            return .Put
+        }
+    } else if n == 4u64 {
+        if data[start] == 80u8 && data[start + 1u64] == 79u8 && data[start + 2u64] == 83u8 && data[start + 3u64] == 84u8 {
+            return .Post
+        }
+        if data[start] == 72u8 && data[start + 1u64] == 69u8 && data[start + 2u64] == 65u8 && data[start + 3u64] == 68u8 {
+            return .Head
+        }
+    } else if n == 5u64 {
+        if eq_bytes(data, start, end, "PATCH") {
+            return .Patch
+        }
+    } else if n == 6u64 {
+        if eq_bytes(data, start, end, "DELETE") {
+            return .Delete
+        }
+    } else if n == 7u64 {
+        if eq_bytes(data, start, end, "OPTIONS") {
+            return .Options
+        }
+    }
+    .Other
+}
+
+@inline(never)
+priv fn parse_decimal_u64(data: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i = start
+    while i < end {
+        let b = data[i]
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        if acc > 1_000_000_000u64 {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+@inline(never)
+priv fn scan_connection_tokens(data: [u8], start: u64, end: u64, current_ka: bool) -> bool {
+    let close_val: [u8] = "close"
+    let ka_val: [u8] = "keep-alive"
+    let ka = current_ka
+    let i = start
+    while i < end {
+        while i < end && (data[i] == 32u8 || data[i] == 9u8 || data[i] == 44u8) {
+            i += 1u64
+        }
+        let tok_start = i
+        while i < end && data[i] != 44u8 {
+            i += 1u64
+        }
+        let tok_end = i
+        while tok_end > tok_start && (data[tok_end - 1u64] == 32u8 || data[tok_end - 1u64] == 9u8) {
+            tok_end -= 1u64
+        }
+        if eq_ignore_ascii_case(data, tok_start, tok_end, close_val) {
+            return false
+        }
+        if eq_ignore_ascii_case(data, tok_start, tok_end, ka_val) {
+            ka = true
+        }
+        if i < end && data[i] == 44u8 {
+            i += 1u64
+        }
+    }
+    ka
+}
+
+@overflow(wrap)
+pub fn parse_wire_request(data: [u8], start: u64, max_body: u64) -> WireParse {
+    let len = data.len()
+    if start >= len {
+        return .Incomplete
+    }
+
+    let i = start
+    let method: Method = .Other
+    if i + 4u64 <= len
+        && data[i] == 71u8
+        && data[i + 1u64] == 69u8
+        && data[i + 2u64] == 84u8
+        && data[i + 3u64] == 32u8
+    {
+        method = .Get
+        i += 4u64
+    } else if i + 5u64 <= len
+        && data[i] == 80u8
+        && data[i + 1u64] == 79u8
+        && data[i + 2u64] == 83u8
+        && data[i + 3u64] == 84u8
+        && data[i + 4u64] == 32u8
+    {
+        method = .Post
+        i += 5u64
+    } else {
+        while i < len && data[i] != 32u8 {
+            if !is_tchar(data[i]) {
+                return .BadRequest
+            }
+            i += 1u64
+        }
+        if i >= len {
+            return .Incomplete
+        }
+        if i == start {
+            return .BadRequest
+        }
+        method = decode_method(data, start, i)
+        i += 1u64
+    }
+
+    let target_start = i
+    let qmark: u64 = len
+    while i < len && data[i] != 32u8 {
+        let b = data[i]
+        if b < 33u8 || b > 126u8 {
+            return .BadRequest
+        }
+        if b == 63u8 && qmark == len {
+            qmark = i
+        }
+        i += 1u64
+    }
+    if i >= len {
+        return .Incomplete
+    }
+    if i == target_start {
+        return .BadRequest
+    }
+    let target_end = i
+    let path_span = if qmark < target_end {
+        Span { start: target_start, end: qmark }
+    } else {
+        Span { start: target_start, end: target_end }
+    }
+    let query_span = if qmark < target_end {
+        Span { start: qmark + 1u64, end: target_end }
+    } else {
+        Span.empty()
+    }
+    i += 1u64
+
+    if i + 10u64 > len {
+        return .Incomplete
+    }
+    if data[i] != 72u8
+        || data[i + 1u64] != 84u8
+        || data[i + 2u64] != 84u8
+        || data[i + 3u64] != 80u8
+        || data[i + 4u64] != 47u8
+        || data[i + 5u64] != 49u8
+        || data[i + 6u64] != 46u8
+        || data[i + 8u64] != 13u8
+        || data[i + 9u64] != 10u8
+    {
+        return .BadRequest
+    }
+    let minor = data[i + 7u64]
+    let is_http11 = if minor == 49u8 {
+        true
+    } else if minor == 48u8 {
+        false
+    } else {
+        return .BadRequest
+    }
+    let keep_alive = is_http11
+    i += 10u64
+
+    let headers_start = i
+    let has_host = false
+    let has_cl = false
+    let seen_close = false
+    let content_length: u64 = 0u64
+    let headers: u64 = 0u64
+
+    while true {
+        if i + 1u64 >= len {
+            return .Incomplete
+        }
+        if data[i] == 13u8 {
+            if data[i + 1u64] != 10u8 {
+                return .BadRequest
+            }
+            if is_http11 && !has_host {
+                return .BadRequest
+            }
+            let headers_end = i
+            let body_start = i + 2u64
+            if content_length > max_body {
+                return .PayloadTooLarge
+            }
+            if body_start + content_length > len {
+                return .Incomplete
+            }
+            return .Ready {
+                req: WireRequest {
+                    method: method
+                    path: path_span
+                    query: query_span
+                    headers: Span { start: headers_start, end: headers_end }
+                    body: Span { start: body_start, end: body_start + content_length }
+                    next_pos: body_start + content_length
+                    keep_alive: keep_alive
+                }
+            }
+        }
+        if headers >= 64u64 {
+            return .HeaderFieldsTooLarge
+        }
+        let name_start = i
+        while i < len && data[i] != 58u8 {
+            if !is_tchar(data[i]) {
+                return .BadRequest
+            }
+            i += 1u64
+        }
+        if i >= len {
+            return .Incomplete
+        }
+        let name_end = i
+        if name_end == name_start {
+            return .BadRequest
+        }
+        i += 1u64
+        while i < len && (data[i] == 32u8 || data[i] == 9u8) {
+            i += 1u64
+        }
+        let val_start = i
+        while i < len && data[i] != 13u8 {
+            let b = data[i]
+            if b == 10u8 || b == 0u8 {
+                return .BadRequest
+            }
+            i += 1u64
+        }
+        if i + 1u64 >= len {
+            return .Incomplete
+        }
+        if data[i + 1u64] != 10u8 {
+            return .BadRequest
+        }
+        let val_end = i
+        while val_end > val_start && (data[val_end - 1u64] == 32u8 || data[val_end - 1u64] == 9u8) {
+            val_end -= 1u64
+        }
+
+        let name_len = name_end - name_start
+        if name_len == 4u64
+            && (data[name_start] | 32u8) == 104u8
+            && (data[name_start + 1u64] | 32u8) == 111u8
+            && (data[name_start + 2u64] | 32u8) == 115u8
+            && (data[name_start + 3u64] | 32u8) == 116u8
+        {
+            if has_host || val_end <= val_start {
+                return .BadRequest
+            }
+            let hi = val_start
+            while hi < val_end {
+                let hb = data[hi]
+                if hb < 33u8 || hb > 126u8 {
+                    return .BadRequest
+                }
+                hi += 1u64
+            }
+            has_host = true
+        } else if name_len == 10u64 && eq_ignore_ascii_case(data, name_start, name_end, "connection") {
+            let next_ka = scan_connection_tokens(data, val_start, val_end, keep_alive)
+            if !next_ka {
+                seen_close = true
+                keep_alive = false
+            } else if !seen_close {
+                keep_alive = true
+            }
+        } else if name_len == 14u64 && eq_ignore_ascii_case(data, name_start, name_end, "content-length") {
+            match parse_decimal_u64(data, val_start, val_end) {
+                .Some(v) => {
+                    if has_cl && v != content_length {
+                        return .BadRequest
+                    }
+                    has_cl = true
+                    content_length = v
+                }
+                .None => {
+                    return .BadRequest
+                }
+            }
+        } else if name_len == 17u64 && eq_ignore_ascii_case(data, name_start, name_end, "transfer-encoding") {
+            return .BadRequest
+        }
+
+        i += 2u64
+        headers += 1u64
+    }
+    .BadRequest
+}
+
+pub fn find_header_span(data: [u8], headers: Span, target_lower: [u8]) -> Option<Span> {
+    let i = headers.start
+    while i < headers.end {
+        let name_start = i
+        while i < headers.end && data[i] != 58u8 {
+            i += 1u64
+        }
+        if i >= headers.end {
+            return .None
+        }
+        let name_end = i
+        i += 1u64
+        while i < headers.end && (data[i] == 32u8 || data[i] == 9u8) {
+            i += 1u64
+        }
+        let val_start = i
+        while i < headers.end && data[i] != 13u8 {
+            i += 1u64
+        }
+        let val_end = i
+        while val_end > val_start && (data[val_end - 1u64] == 32u8 || data[val_end - 1u64] == 9u8) {
+            val_end -= 1u64
+        }
+        if eq_ignore_ascii_case(data, name_start, name_end, target_lower) {
+            return .Some(Span { start: val_start, end: val_end })
+        }
+        if i + 2u64 <= headers.end {
+            i += 2u64
+        } else {
+            break
+        }
+    }
+    .None
+}
+
+pub fn find_all_headers(data: [u8], headers: Span, target_lower: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = headers.start
+    while i < headers.end {
+        let name_start = i
+        while i < headers.end && data[i] != 58u8 {
+            i += 1u64
+        }
+        if i >= headers.end {
+            return out
+        }
+        let name_end = i
+        i += 1u64
+        while i < headers.end && (data[i] == 32u8 || data[i] == 9u8) {
+            i += 1u64
+        }
+        let val_start = i
+        while i < headers.end && data[i] != 13u8 {
+            i += 1u64
+        }
+        let val_end = i
+        while val_end > val_start && (data[val_end - 1u64] == 32u8 || data[val_end - 1u64] == 9u8) {
+            val_end -= 1u64
+        }
+        if eq_ignore_ascii_case(data, name_start, name_end, target_lower) {
+            if (try std.text.from_utf8_slice(data[val_start..val_end])).ok() is .Some(v) {
+                out.push(v)
+            }
+        }
+        if i + 2u64 <= headers.end {
+            i += 2u64
+        } else {
+            break
+        }
+    }
+    out
+}
+
+pub fn find_query_span(data: [u8], query: Span, key: [u8]) -> Option<Span> {
+    let i = query.start
+    while i < query.end {
+        let pair_start = i
+        let eq_pos = query.end
+        while i < query.end && data[i] != 38u8 {
+            if data[i] == 61u8 && eq_pos == query.end {
+                eq_pos = i
+            }
+            i += 1u64
+        }
+        let pair_end = i
+        let k_end = if eq_pos < pair_end { eq_pos } else { pair_end }
+        if eq_bytes(data, pair_start, k_end, key) {
+            if eq_pos < pair_end {
+                return .Some(Span { start: eq_pos + 1u64, end: pair_end })
+            }
+            return .Some(Span { start: pair_end, end: pair_end })
+        }
+        if i < query.end && data[i] == 38u8 {
+            i += 1u64
+        }
+    }
+    .None
+}
+
+pub struct DateCache {
+    pub bytes: std.bytes.Bytes
+    pub cached_sec: i64
+}
+
+pub fn DateCache.new() -> DateCache {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    b.push_str("Thu, 01 Jan 1970 00:00:00 GMT")
+    DateCache { bytes: b, cached_sec: -1i64 }
+}
+
+priv fn put_2d(mut dst: std.bytes.Bytes, at: u64, v: u64) {
+    dst.set(at, 48u8 + (v / 10u64).to_u8())
+    dst.set(at + 1u64, 48u8 + (v % 10u64).to_u8())
+}
+
+priv fn put_4d(mut dst: std.bytes.Bytes, at: u64, v: u64) {
+    dst.set(at, 48u8 + ((v / 1000u64) % 10u64).to_u8())
+    dst.set(at + 1u64, 48u8 + ((v / 100u64) % 10u64).to_u8())
+    dst.set(at + 2u64, 48u8 + ((v / 10u64) % 10u64).to_u8())
+    dst.set(at + 3u64, 48u8 + (v % 10u64).to_u8())
+}
+
+@inline
+pub fn DateCache.refresh(mut dc: DateCache, unix_sec: i64) -> bool {
+    if dc.cached_sec == unix_sec {
+        return false
+    }
+    dc.cached_sec = unix_sec
+    let ts = std.time.Timestamp { ns: unix_sec * 1_000_000_000i64 }
+    let dt = std.time.utc(ts)
+    let wd = std.time.weekday_short(std.time.weekday(dt.date))
+    let mo = std.time.month_short(dt.date.month)
+    dc.bytes.copy_from_str(0u64, wd, 0u64, 3u64)
+    dc.bytes.set(3u64, 44u8)
+    dc.bytes.set(4u64, 32u8)
+    put_2d(mut dc.bytes, 5u64, dt.date.day.to_u64())
+    dc.bytes.set(7u64, 32u8)
+    dc.bytes.copy_from_str(8u64, mo, 0u64, 3u64)
+    dc.bytes.set(11u64, 32u8)
+    put_4d(mut dc.bytes, 12u64, dt.date.year.to_u64())
+    dc.bytes.set(16u64, 32u8)
+    put_2d(mut dc.bytes, 17u64, dt.time.hour.to_u64())
+    dc.bytes.set(19u64, 58u8)
+    put_2d(mut dc.bytes, 20u64, dt.time.minute.to_u64())
+    dc.bytes.set(22u64, 58u8)
+    put_2d(mut dc.bytes, 23u64, dt.time.second.to_u64())
+    dc.bytes.set(25u64, 32u8)
+    dc.bytes.set(26u64, 71u8)
+    dc.bytes.set(27u64, 77u8)
+    dc.bytes.set(28u64, 84u8)
+    true
+}
+
+pub fn reason_phrase(status: u16) -> str {
+    match status {
+        200u16 => "OK"
+        201u16 => "Created"
+        204u16 => "No Content"
+        301u16 => "Moved Permanently"
+        302u16 => "Found"
+        304u16 => "Not Modified"
+        307u16 => "Temporary Redirect"
+        308u16 => "Permanent Redirect"
+        400u16 => "Bad Request"
+        401u16 => "Unauthorized"
+        403u16 => "Forbidden"
+        404u16 => "Not Found"
+        405u16 => "Method Not Allowed"
+        408u16 => "Request Timeout"
+        413u16 => "Payload Too Large"
+        422u16 => "Unprocessable Entity"
+        429u16 => "Too Many Requests"
+        431u16 => "Request Header Fields Too Large"
+        500u16 => "Internal Server Error"
+        503u16 => "Service Unavailable"
+        _ => "OK"
+    }
+}
+
+pub struct StaticTemplate {
+    pub content_type: str
+    pub body_text: str
+    pub bytes: std.bytes.Bytes
+    pub close_bytes: std.bytes.Bytes
+    pub head_bytes: std.bytes.Bytes
+    pub head_close_bytes: std.bytes.Bytes
+    pub date_offset: u64
+}
+
+pub fn build_static_template(
+    status: u16,
+    server_name: str,
+    content_type: str,
+    body: [u8],
+) -> StaticTemplate {
+    let body_text = std.text.from_utf8_slice(body) ?? ""
+    let prefix = std.bytes.Bytes.with_capacity(96u64)
+    prefix.push_str("HTTP/1.1 ")
+    prefix.push_u64(status.to_u64())
+    prefix.push_byte(32u8)
+    prefix.push_str(reason_phrase(status))
+    prefix.push_str("\r\nServer: ")
+    prefix.push_str(server_name)
+    prefix.push_str("\r\nDate: ")
+    let date_offset = prefix.len()
+    prefix.push_str("Thu, 01 Jan 1970 00:00:00 GMT\r\nContent-Length: ")
+    prefix.push_u64(body.len())
+    prefix.push_str("\r\nContent-Type: ")
+    prefix.push_str(content_type)
+    prefix.push_str("\r\n")
+
+    let ka = std.bytes.Bytes.with_capacity(prefix.len() + 2u64 + body.len())
+    ka.push_bytes(prefix.view_of())
+    ka.push_str("\r\n")
+    ka.push_bytes(body)
+
+    let cl = std.bytes.Bytes.with_capacity(prefix.len() + 21u64 + body.len())
+    cl.push_bytes(prefix.view_of())
+    cl.push_str("Connection: close\r\n\r\n")
+    cl.push_bytes(body)
+
+    let h_ka = std.bytes.Bytes.with_capacity(prefix.len() + 2u64)
+    h_ka.push_bytes(prefix.view_of())
+    h_ka.push_str("\r\n")
+
+    let h_cl = std.bytes.Bytes.with_capacity(prefix.len() + 21u64)
+    h_cl.push_bytes(prefix.view_of())
+    h_cl.push_str("Connection: close\r\n\r\n")
+
+    StaticTemplate {
+        content_type: content_type.clone()
+        body_text: body_text
+        bytes: ka
+        close_bytes: cl
+        head_bytes: h_ka
+        head_close_bytes: h_cl
+        date_offset: date_offset
+    }
+}
+
+pub fn StaticTemplate.stamp_date(mut t: StaticTemplate, date29: [u8]) {
+    t.bytes.copy_from_slice(t.date_offset, date29, 0u64, 29u64)
+    t.close_bytes.copy_from_slice(t.date_offset, date29, 0u64, 29u64)
+    t.head_bytes.copy_from_slice(t.date_offset, date29, 0u64, 29u64)
+    t.head_close_bytes.copy_from_slice(t.date_offset, date29, 0u64, 29u64)
+}
+
+pub fn write_allow_header(mut out: std.bytes.Bytes, mask: u8) {
+    out.push_str("Allow: ")
+    let first = true
+    if (mask & 1u8) != 0u8 {
+        out.push_str("GET, HEAD")
+        first = false
+    } else if (mask & 32u8) != 0u8 {
+        out.push_str("HEAD")
+        first = false
+    }
+    if (mask & 2u8) != 0u8 {
+        if !first { out.push_str(", ") }
+        out.push_str("POST")
+        first = false
+    }
+    if (mask & 4u8) != 0u8 {
+        if !first { out.push_str(", ") }
+        out.push_str("PUT")
+        first = false
+    }
+    if (mask & 8u8) != 0u8 {
+        if !first { out.push_str(", ") }
+        out.push_str("PATCH")
+        first = false
+    }
+    if (mask & 16u8) != 0u8 {
+        if !first { out.push_str(", ") }
+        out.push_str("DELETE")
+        first = false
+    }
+    if (mask & 64u8) != 0u8 {
+        if !first { out.push_str(", ") }
+        out.push_str("OPTIONS")
+    }
+    out.push_str("\r\n")
+}
+
+@inline
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        return .Some(b - 48u8)
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return .Some(b - 55u8)
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return .Some(b - 87u8)
+    }
+    .None
+}
+
+priv fn url_decode_impl(s: str, plus_as_space: bool) -> str {
+    let b: [u8] = s
+    let len = b.len()
+    let out = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        let ch = b[i]
+        if plus_as_space && ch == 43u8 {
+            out.push_byte(32u8)
+            i += 1u64
+        } else if ch == 37u8 && i + 2u64 < len {
+            if hex_val(b[i + 1u64]) is .Some(hi) {
+                if hex_val(b[i + 2u64]) is .Some(lo) {
+                    out.push_byte((hi << 4u8) | lo)
+                    i += 3u64
+                    continue
+                }
+            }
+            out.push_byte(ch)
+            i += 1u64
+        } else {
+            out.push_byte(ch)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn url_decode_path(s: str) -> str {
+    url_decode_impl(s, false)
+}
+
+pub fn url_decode_query(s: str) -> str {
+    url_decode_impl(s, true)
+}
+
+pub fn find_cookie_value(cookie_header: str, name: str) -> Option<str> {
+    if cookie_header.is_empty() || name.is_empty() {
+        return .None
+    }
+    let b: [u8] = cookie_header
+    let target: [u8] = name
+    let len = b.len()
+    let i: u64 = 0u64
+    while i < len {
+        while i < len && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 59u8) {
+            i += 1u64
+        }
+        let pair_start = i
+        let eq_pos = len
+        while i < len && b[i] != 59u8 {
+            if b[i] == 61u8 && eq_pos == len {
+                eq_pos = i
+            }
+            i += 1u64
+        }
+        let pair_end = i
+        if eq_pos < pair_end {
+            let k_end = eq_pos
+            while k_end > pair_start && (b[k_end - 1u64] == 32u8 || b[k_end - 1u64] == 9u8) {
+                k_end -= 1u64
+            }
+            if eq_bytes(b, pair_start, k_end, target) {
+                let v_start = eq_pos + 1u64
+                while v_start < pair_end && (b[v_start] == 32u8 || b[v_start] == 9u8) {
+                    v_start += 1u64
+                }
+                let v_end = pair_end
+                while v_end > v_start && (b[v_end - 1u64] == 32u8 || b[v_end - 1u64] == 9u8) {
+                    v_end -= 1u64
+                }
+                return (try std.text.from_utf8_slice(b[v_start..v_end])).ok()
+            }
+        }
+        if i < len && b[i] == 59u8 {
+            i += 1u64
+        }
+    }
+    .None
+}
+
+pub fn find_cookie_in_header_bytes(hb: [u8], name: str) -> Option<str> {
+    if hb.is_empty() || name.is_empty() {
+        return .None
+    }
+    let len = hb.len()
+    let cookie_hdr: [u8] = "cookie"
+    let i: u64 = 0u64
+    while i < len {
+        let name_start = i
+        while i < len && hb[i] != 58u8 {
+            i += 1u64
+        }
+        if i >= len {
+            return .None
+        }
+        let name_end = i
+        i += 1u64
+        while i < len && (hb[i] == 32u8 || hb[i] == 9u8) {
+            i += 1u64
+        }
+        let val_start = i
+        while i < len && hb[i] != 13u8 {
+            i += 1u64
+        }
+        let val_end = i
+        while val_end > val_start && (hb[val_end - 1u64] == 32u8 || hb[val_end - 1u64] == 9u8) {
+            val_end -= 1u64
+        }
+        if name_end - name_start == 6u64 && eq_ignore_ascii_case(hb, name_start, name_end, cookie_hdr) {
+            let line = std.text.from_utf8_slice(hb[val_start..val_end]) ?? ""
+            if find_cookie_value(line, name) is .Some(v) {
+                return .Some(v)
+            }
+        }
+        if i + 2u64 <= len {
+            i += 2u64
+        } else {
+            break
+        }
+    }
+    .None
+}
+
+pub fn find_cookie_in_headers(headers_raw: str, name: str) -> Option<str> {
+    let hb: [u8] = headers_raw
+    find_cookie_in_header_bytes(hb, name)
+}
+
+test "wire parser splits query, extracts header, blocks smuggling" {
+    let raw: [u8] = "POST /users/42?page=2&sort=asc HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Auth: secret\r\nContent-Length: 5\r\n\r\nhello"
+    match parse_wire_request(raw, 0u64, 65536u64) {
+        .Ready { req } => {
+            assert req.method == .Post
+            assert eq_bytes(raw, req.path.start, req.path.end, "/users/42")
+            assert eq_bytes(raw, req.query.start, req.query.end, "page=2&sort=asc")
+            assert eq_bytes(raw, req.body.start, req.body.end, "hello")
+            assert req.next_pos == raw.len()
+            let .Some(hs) = find_header_span(raw, req.headers, "x-auth") else {
+                assert false
+                return
+            }
+            assert eq_bytes(raw, hs.start, hs.end, "secret")
+            let .Some(qs) = find_query_span(raw, req.query, "sort") else {
+                assert false
+                return
+            }
+            assert eq_bytes(raw, qs.start, qs.end, "asc")
+        }
+        _ => {
+            assert false
+        }
+    }
+}
+
+test "wire parser rejects missing host, duplicate host, space before colon, transfer-encoding" {
+    let no_host: [u8] = "GET /plaintext HTTP/1.1\r\n\r\n"
+    assert parse_wire_request(no_host, 0u64, 65536u64) == .BadRequest
+
+    let dup_host: [u8] = "GET /plaintext HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n"
+    assert parse_wire_request(dup_host, 0u64, 65536u64) == .BadRequest
+
+    let sp_colon: [u8] = "GET /plaintext HTTP/1.1\r\nHost : a\r\n\r\n"
+    assert parse_wire_request(sp_colon, 0u64, 65536u64) == .BadRequest
+
+    let te: [u8] = "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
+    assert parse_wire_request(te, 0u64, 65536u64) == .BadRequest
+
+    let empty_host: [u8] = "GET /plaintext HTTP/1.1\r\nHost:\r\n\r\n"
+    assert parse_wire_request(empty_host, 0u64, 65536u64) == .BadRequest
+
+    let space_host: [u8] = "GET /plaintext HTTP/1.1\r\nHost: evil host\r\n\r\n"
+    assert parse_wire_request(space_host, 0u64, 65536u64) == .BadRequest
+}
+
+test "date cache formats RFC 7231 exact 29 bytes" {
+    let dc = DateCache.new()
+    assert dc.refresh(784111777i64)
+    assert !dc.refresh(784111777i64)
+    assert (dc.bytes.to_str() ?? "") == "Sun, 06 Nov 1994 08:49:37 GMT"
+}
+
+test "url decode and cookie parsing handle percent-encoding, plus, utf8, and whitespace" {
+    assert url_decode_path("hello%20world%2B1") == "hello world+1"
+    assert url_decode_path("a+b") == "a+b"
+    assert url_decode_query("hello+world%21") == "hello world!"
+    assert url_decode_path("bad%ZZtail%2") == "bad%ZZtail%2"
+    assert url_decode_query("%E0%B8%AA%E0%B8%A7%E0%B8%B1%E0%B8%AA%E0%B8%94%E0%B8%B5") == "สวัสดี"
+
+    assert find_cookie_value("a=1; session=xyz_99; theme=dark", "session") == .Some("xyz_99")
+    assert find_cookie_value("a=1; session=xyz_99; theme=dark", "theme") == .Some("dark")
+    assert find_cookie_value("a=1; session=xyz_99", "missing") == .None
+    assert find_cookie_value("  tok = val=with=eq ; other=2", "tok") == .Some("val=with=eq")
+    assert find_cookie_in_headers("Cookie: a=1\r\nX-Foo: bar\r\nCookie: sid=tok99\r\n", "sid") == .Some("tok99")
+    assert find_cookie_in_headers("Cookie: a=1\r\nCookie: b=2\r\n", "missing") == .None
+
+    // Verify bitmask is_tchar matches RFC 9110 for all 256 byte values
+    let b: u64 = 0u64
+    while b < 256u64 {
+        let ch = b.to_u8()
+        let expected = (ch >= 97u8 && ch <= 122u8)
+            || (ch >= 65u8 && ch <= 90u8)
+            || (ch >= 48u8 && ch <= 57u8)
+            || ch == 33u8 || ch == 35u8 || ch == 36u8 || ch == 37u8 || ch == 38u8
+            || ch == 39u8 || ch == 42u8 || ch == 43u8 || ch == 45u8 || ch == 46u8
+            || ch == 94u8 || ch == 95u8 || ch == 96u8 || ch == 124u8 || ch == 126u8
+        assert is_tchar(ch) == expected
+        b += 1u64
+    }
+}

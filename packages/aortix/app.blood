@@ -1,0 +1,2104 @@
+namespace aortix
+
+pub struct AppConfig {
+    pub server_name: str = "Aortix"
+    pub backlog: i32 = 4096i32
+    pub max_read_buf: u64 = 131072u64
+    pub max_write_buf: u64 = 262144u64
+    pub max_body_bytes: u64 = 65536u64
+    pub max_static_file_bytes: u64 = 16777216u64
+    pub max_connections: u64 = 4096u64
+    pub idle_timeout_sec: i64 = 60i64
+    pub header_timeout_sec: i64 = 10i64
+    pub shutdown_timeout_sec: i64 = 5i64
+    pub access_log: bool = false
+}
+
+pub struct CorsConfig {
+    pub allow_origin: str = "*"
+    pub allow_methods: str = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+    pub allow_headers: str = "Content-Type, Authorization"
+    pub allow_credentials: bool = false
+    pub max_age_sec: u64 = 86400u64
+}
+
+pub enum BeforeAction {
+    Next
+    Respond { res: Res }
+}
+
+pub struct ScopedBefore<S> {
+    pub prefix: str
+    pub hook: fn(mut Ctx<S>) -> BeforeAction
+}
+
+pub struct ScopedAfter<S> {
+    pub prefix: str
+    pub hook: fn(Ctx<S>, mut Res) -> ()
+}
+
+pub enum RouteTarget<S> {
+    Static { template_idx: u64 }
+    Dynamic { handler: fn(Ctx<S>) -> Res }
+    Host { tag: u64 }
+    StaticDir { root_dir: str }
+}
+
+pub struct StaticSpec {
+    pub path: str
+    pub content_type: str
+    pub body: str
+}
+
+pub struct FastStaticEntry {
+    pub path_bytes: Vec<u8>
+    pub template_idx: u64
+}
+
+pub struct ErrorTemplates {
+    pub bad_request: StaticTemplate
+    pub not_found: StaticTemplate
+    pub request_timeout: StaticTemplate
+    pub payload_too_large: StaticTemplate
+    pub headers_too_large: StaticTemplate
+    pub internal_error: StaticTemplate
+}
+
+pub fn make_error_templates(server_name: str) -> ErrorTemplates {
+    let safe_name = sanitize_header_value(server_name, "Aortix")
+    ErrorTemplates {
+        bad_request: build_static_template(400u16, safe_name, "text/plain", "Bad Request")
+        not_found: build_static_template(404u16, safe_name, "text/plain", "Not Found")
+        request_timeout: build_static_template(408u16, safe_name, "text/plain", "Request Timeout")
+        payload_too_large: build_static_template(413u16, safe_name, "text/plain", "Payload Too Large")
+        headers_too_large: build_static_template(431u16, safe_name, "text/plain", "Request Header Fields Too Large")
+        internal_error: build_static_template(500u16, safe_name, "text/plain", "Internal Server Error")
+    }
+}
+
+pub fn ErrorTemplates.stamp_date(mut e: ErrorTemplates, date29: [u8]) {
+    e.bad_request.stamp_date(date29)
+    e.not_found.stamp_date(date29)
+    e.request_timeout.stamp_date(date29)
+    e.payload_too_large.stamp_date(date29)
+    e.headers_too_large.stamp_date(date29)
+    e.internal_error.stamp_date(date29)
+}
+
+pub struct BodyValidator {
+    pub schema: Schema
+    pub required: bool
+}
+
+pub struct App<S> {
+    pub state: S
+    pub config: AppConfig
+    pub cors: Option<CorsConfig>
+    pub openapi: Option<OpenApiConfig>
+    pub named_schemas: Vec<NamedSchema>
+    pub security_schemes: Vec<SecurityScheme>
+    pub prefix: str
+    pub router: Router
+    pub routes: Vec<RouteTarget<S>>
+    pub route_paths: Vec<str>
+    pub route_metas: Vec<RouteMeta>
+    pub route_body_schemas: Vec<Option<BodyValidator>>
+    pub has_route_validators: bool
+    pub static_specs: Vec<StaticSpec>
+    pub statics: Vec<StaticTemplate>
+    pub fast_statics: Vec<FastStaticEntry>
+    pub fast_static_enabled: bool
+    pub has_global_slow: bool
+    pub ok_prefix: std.bytes.Bytes
+    pub ok_text_prefix: std.bytes.Bytes
+    pub ok_json_prefix: std.bytes.Bytes
+    pub ok_date_offset: u64
+    pub compiled: bool
+    priv openapi_spec_path: str
+    priv openapi_spec_tpl: Option<StaticTemplate>
+    priv scalar_docs_path: str
+    priv scalar_docs_tpl: Option<StaticTemplate>
+    pub before_hooks: Vec<ScopedBefore<S>>
+    pub after_hooks: Vec<ScopedAfter<S>>
+    pub not_found_handler: Option<fn(Ctx<S>) -> Res>
+    pub errors: ErrorTemplates
+    pub date_cache: DateCache
+}
+
+pub fn App.new() -> App<()> {
+    App.with_state(())
+}
+
+pub fn App.with_state<S>(move state: S) -> App<S> {
+    let cfg = AppConfig {}
+    let errs = make_error_templates(cfg.server_name)
+    App {
+        state: move state
+        config: cfg
+        cors: .None
+        openapi: .None
+        named_schemas: []
+        security_schemes: []
+        prefix: ""
+        router: Router.new()
+        routes: []
+        route_paths: []
+        route_metas: []
+        route_body_schemas: []
+        has_route_validators: false
+        static_specs: []
+        statics: []
+        fast_statics: []
+        fast_static_enabled: false
+        has_global_slow: false
+        ok_prefix: std.bytes.Bytes.new()
+        ok_text_prefix: std.bytes.Bytes.new()
+        ok_json_prefix: std.bytes.Bytes.new()
+        ok_date_offset: 0u64
+        compiled: false
+        openapi_spec_path: ""
+        openapi_spec_tpl: .None
+        scalar_docs_path: ""
+        scalar_docs_tpl: .None
+        before_hooks: []
+        after_hooks: []
+        not_found_handler: .None
+        errors: errs
+        date_cache: DateCache.new()
+    }
+}
+
+pub fn App.with_config<S>(move app: App<S>, cfg: AppConfig) -> App<S> {
+    app.config = cfg.clone()
+    app.compiled = false
+    app
+}
+
+pub fn App.with_cors<S>(move app: App<S>, cfg: CorsConfig) -> App<S> {
+    app.cors = .Some(cfg.clone())
+    app.compiled = false
+    app
+}
+
+pub fn App.with_access_log<S>(move app: App<S>) -> App<S> {
+    app.config.access_log = true
+    app.compiled = false
+    app
+}
+
+pub fn App.with_openapi<S>(move app: App<S>, cfg: OpenApiConfig) -> App<S> {
+    app.openapi = .Some(cfg.clone())
+    app.compiled = false
+    app
+}
+
+priv fn is_json_content_type(ct: str) -> bool {
+    if ct.is_empty() {
+        return true
+    }
+    let b: [u8] = ct
+    let end = b.len()
+    let i: u64 = 0u64
+    while i < end {
+        if b[i] == 59u8 {
+            end = i
+            break
+        }
+        i += 1u64
+    }
+    while end > 0u64 && (b[end - 1u64] == 32u8 || b[end - 1u64] == 9u8) {
+        end -= 1u64
+    }
+    if eq_ignore_ascii_case(b, 0u64, end, "application/json") {
+        return true
+    }
+    end > 5u64 && eq_ignore_ascii_case(b, end - 5u64, end, "+json")
+}
+
+priv fn upsert_named_schema(mut list: Vec<NamedSchema>, name: str, move schema: Schema) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].name == name {
+            list[i] = NamedSchema { name: name.clone(), schema: move schema }
+            return
+        }
+        i += 1u64
+    }
+    list.push(NamedSchema { name: name.clone(), schema: move schema })
+}
+
+priv fn upsert_security_scheme(mut list: Vec<SecurityScheme>, move sc: SecurityScheme) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].name == sc.name {
+            list[i] = move sc
+            return
+        }
+        i += 1u64
+    }
+    list.push(move sc)
+}
+
+pub fn App.with_schema<S>(move app: App<S>, name: str, move schema: Schema) -> App<S> {
+    upsert_named_schema(mut app.named_schemas, name, move schema)
+    app.compiled = false
+    app
+}
+
+pub fn App.with_api_key_auth<S>(move app: App<S>, name: str, header_name: str) -> App<S> {
+    upsert_security_scheme(mut app.security_schemes, SecurityScheme {
+        name: name.clone()
+        kind: "apiKey"
+        header_name: header_name.clone()
+        scheme: ""
+        bearer_format: ""
+    })
+    app.compiled = false
+    app
+}
+
+pub fn App.with_bearer_auth<S>(move app: App<S>, name: str, bearer_format: str) -> App<S> {
+    upsert_security_scheme(mut app.security_schemes, SecurityScheme {
+        name: name.clone()
+        kind: "http"
+        header_name: ""
+        scheme: "bearer"
+        bearer_format: bearer_format.clone()
+    })
+    app.compiled = false
+    app
+}
+
+pub fn App.doc<S>(move app: App<S>, move doc: RouteDoc) -> App<S> {
+    if !app.route_metas.is_empty() {
+        let last_idx = app.route_metas.len() - 1u64
+        let rid = app.route_metas[last_idx].route_id
+        if rid < app.route_body_schemas.len() && rid < app.routes.len() {
+            let can_validate_route = match app.routes[rid] {
+                .Dynamic { .. } => true
+                .Host { .. } => true
+                _ => false
+            }
+            if can_validate_route && doc.validate_body && is_json_content_type(doc.request_content_type) {
+                if doc.request_body is .Some(rb) {
+                    app.route_body_schemas[rid] = .Some(BodyValidator {
+                        schema: rb.clone()
+                        required: doc.request_required
+                    })
+                } else {
+                    app.route_body_schemas[rid] = .None
+                }
+            } else {
+                app.route_body_schemas[rid] = .None
+            }
+            let any_val = false
+            let vi: u64 = 0u64
+            while vi < app.route_body_schemas.len() {
+                if app.route_body_schemas[vi].is_some() {
+                    any_val = true
+                    break
+                }
+                vi += 1u64
+            }
+            app.has_route_validators = any_val
+        }
+        app.route_metas[last_idx].doc = .Some(move doc)
+        app.compiled = false
+    }
+    app
+}
+
+pub fn App.hide_doc<S>(move app: App<S>) -> App<S> {
+    if !app.route_metas.is_empty() {
+        let last_idx = app.route_metas.len() - 1u64
+        app.route_metas[last_idx].hidden = true
+        app.compiled = false
+    }
+    app
+}
+
+pub fn App.openapi_json<S>(mut app: App<S>) -> str {
+    let cfg = match app.openapi {
+        .Some(c) => c.clone()
+        .None => OpenApiConfig {}
+    }
+    build_openapi_json(cfg, app.route_metas.view_of(), app.named_schemas.view_of(), app.security_schemes.view_of())
+}
+
+priv fn join_route_path(prefix: str, path: str) -> str from {} {
+    if prefix.is_empty() {
+        return path.clone()
+    }
+    let pb: [u8] = prefix
+    let path_b: [u8] = path
+    let p_end = pb.len()
+    while p_end > 0u64 && pb[p_end - 1u64] == 47u8 {
+        p_end -= 1u64
+    }
+    let out = std.text.from_utf8_slice(pb[0u64..p_end]) ?? ""
+    if path_b.len() == 0u64 || path_b[0u64] != 47u8 {
+        out.push("/")
+    }
+    out.push(path)
+    out
+}
+
+priv fn is_exact_path(path: str) -> bool {
+    let b: [u8] = path
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 58u8 || b[i] == 42u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn App.static_text<S>(move app: App<S>, path: str, body: str) -> App<S> {
+    let full = join_route_path(app.prefix, path)
+    let tpl_idx = app.static_specs.len()
+    app.static_specs.push(StaticSpec {
+        path: full.clone()
+        content_type: "text/plain"
+        body: body.clone()
+    })
+    let rid = app.routes.len()
+    app.routes.push(.Static { template_idx: tpl_idx })
+    app.route_paths.push(if is_exact_path(full) { full.clone() } else { "" })
+    app.route_body_schemas.push(.None)
+    app.route_metas.push(RouteMeta { route_id: rid, method: .Get, path: full.clone(), doc: .None, hidden: false })
+    app.router.add(.Get, full, rid)
+    app.compiled = false
+    app
+}
+
+pub fn App.static_json<S>(move app: App<S>, path: str, body: str) -> App<S> {
+    let full = join_route_path(app.prefix, path)
+    let tpl_idx = app.static_specs.len()
+    app.static_specs.push(StaticSpec {
+        path: full.clone()
+        content_type: "application/json"
+        body: body.clone()
+    })
+    let rid = app.routes.len()
+    app.routes.push(.Static { template_idx: tpl_idx })
+    app.route_paths.push(if is_exact_path(full) { full.clone() } else { "" })
+    app.route_body_schemas.push(.None)
+    app.route_metas.push(RouteMeta { route_id: rid, method: .Get, path: full.clone(), doc: .None, hidden: false })
+    app.router.add(.Get, full, rid)
+    app.compiled = false
+    app
+}
+
+pub fn App.static_dir<S>(move app: App<S>, prefix: str, root_dir: str) -> App<S> {
+    let base = join_route_path(app.prefix, prefix)
+    let wild = join_route_path(base, "/*path")
+    let rid = app.routes.len()
+    app.routes.push(.StaticDir { root_dir: root_dir.clone() })
+    app.route_paths.push("")
+    app.route_body_schemas.push(.None)
+    app.route_metas.push(RouteMeta { route_id: rid, method: .Get, path: base.clone(), doc: .None, hidden: true })
+    app.router.add(.Get, base, rid)
+    app.router.add(.Get, wild, rid)
+    app.compiled = false
+    app
+}
+
+pub fn App.route<S>(move app: App<S>, method: Method, path: str, handler: fn(Ctx<S>) -> Res) -> App<S> from { app } {
+    let full = join_route_path(app.prefix, path)
+    let rid = app.routes.len()
+    app.routes.push(.Dynamic { handler: handler })
+    app.route_paths.push(if is_exact_path(full) { full.clone() } else { "" })
+    app.route_body_schemas.push(.None)
+    app.route_metas.push(RouteMeta { route_id: rid, method: method, path: full.clone(), doc: .None, hidden: false })
+    app.router.add(method, full, rid)
+    app.compiled = false
+    app
+}
+
+pub fn App.get<S>(move app: App<S>, path: str, handler: fn(Ctx<S>) -> Res) -> App<S> {
+    app.route(.Get, path, handler)
+}
+
+pub fn App.post<S>(move app: App<S>, path: str, handler: fn(Ctx<S>) -> Res) -> App<S> {
+    app.route(.Post, path, handler)
+}
+
+pub fn App.put<S>(move app: App<S>, path: str, handler: fn(Ctx<S>) -> Res) -> App<S> {
+    app.route(.Put, path, handler)
+}
+
+pub fn App.patch<S>(move app: App<S>, path: str, handler: fn(Ctx<S>) -> Res) -> App<S> {
+    app.route(.Patch, path, handler)
+}
+
+pub fn App.delete<S>(move app: App<S>, path: str, handler: fn(Ctx<S>) -> Res) -> App<S> {
+    app.route(.Delete, path, handler)
+}
+
+pub fn App.options<S>(move app: App<S>, path: str, handler: fn(Ctx<S>) -> Res) -> App<S> {
+    app.route(.Options, path, handler)
+}
+
+pub fn App.host_route<S>(move app: App<S>, method: Method, path: str, tag: u64) -> App<S> from { app } {
+    let full = join_route_path(app.prefix, path)
+    let rid = app.routes.len()
+    app.routes.push(.Host { tag: tag })
+    app.route_paths.push(if is_exact_path(full) { full.clone() } else { "" })
+    app.route_body_schemas.push(.None)
+    app.route_metas.push(RouteMeta { route_id: rid, method: method, path: full.clone(), doc: .None, hidden: false })
+    app.router.add(method, full, rid)
+    app.compiled = false
+    app
+}
+
+pub fn App.host_get<S>(move app: App<S>, path: str, tag: u64) -> App<S> {
+    app.host_route(.Get, path, tag)
+}
+
+pub fn App.host_post<S>(move app: App<S>, path: str, tag: u64) -> App<S> {
+    app.host_route(.Post, path, tag)
+}
+
+pub fn App.host_put<S>(move app: App<S>, path: str, tag: u64) -> App<S> {
+    app.host_route(.Put, path, tag)
+}
+
+pub fn App.host_patch<S>(move app: App<S>, path: str, tag: u64) -> App<S> {
+    app.host_route(.Patch, path, tag)
+}
+
+pub fn App.host_delete<S>(move app: App<S>, path: str, tag: u64) -> App<S> {
+    app.host_route(.Delete, path, tag)
+}
+
+pub fn App.group<S>(move app: App<S>, prefix: str, setup: (move App<S>) -> App<S>) -> App<S> {
+    let saved = app.prefix.clone()
+    app.prefix = join_route_path(saved, prefix)
+    let next = setup(move app)
+    next.prefix = saved
+    next
+}
+
+pub fn App.plugin<S>(move app: App<S>, setup: (move App<S>) -> App<S>) -> App<S> {
+    setup(move app)
+}
+
+priv fn normalize_group_prefix(prefix: str) -> str {
+    if prefix.is_empty() {
+        return ""
+    }
+    let b: [u8] = prefix
+    let end = b.len()
+    while end > 1u64 && b[end - 1u64] == 47u8 {
+        end -= 1u64
+    }
+    if end == 1u64 && b[0u64] == 47u8 {
+        return ""
+    }
+    std.text.from_utf8_slice(b[0u64..end]) ?? ""
+}
+
+priv fn path_matches_prefix_bytes(raw: [u8], path: Span, prefix: str) -> bool {
+    if prefix.is_empty() {
+        return true
+    }
+    let pb: [u8] = prefix
+    let plen = pb.len()
+    let rlen = path.end - path.start
+    if rlen < plen {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < plen {
+        if raw[path.start + i] != pb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    rlen == plen || raw[path.start + plen] == 47u8
+}
+
+priv fn path_matches_prefix(path: str, prefix: str) -> bool {
+    let b: [u8] = path
+    path_matches_prefix_bytes(b, Span { start: 0u64, end: b.len() }, prefix)
+}
+
+priv fn any_hook_matches_bytes<S>(app: App<S>, raw: [u8], path: Span) -> bool {
+    let bi: u64 = 0u64
+    while bi < app.before_hooks.len() {
+        if path_matches_prefix_bytes(raw, path, app.before_hooks[bi].prefix) {
+            return true
+        }
+        bi += 1u64
+    }
+    let ai: u64 = 0u64
+    while ai < app.after_hooks.len() {
+        if path_matches_prefix_bytes(raw, path, app.after_hooks[ai].prefix) {
+            return true
+        }
+        ai += 1u64
+    }
+    false
+}
+
+priv fn any_after_matches<S>(app: App<S>, path: str) -> bool {
+    let ai: u64 = 0u64
+    while ai < app.after_hooks.len() {
+        if path_matches_prefix(path, app.after_hooks[ai].prefix) {
+            return true
+        }
+        ai += 1u64
+    }
+    false
+}
+
+pub fn App.before<S>(move app: App<S>, hook: fn(mut Ctx<S>) -> BeforeAction) -> App<S> {
+    app.before_hooks.push(ScopedBefore {
+        prefix: normalize_group_prefix(app.prefix)
+        hook: hook
+    })
+    app.compiled = false
+    app
+}
+
+pub fn App.after<S>(move app: App<S>, hook: fn(Ctx<S>, mut Res) -> ()) -> App<S> {
+    app.after_hooks.push(ScopedAfter {
+        prefix: normalize_group_prefix(app.prefix)
+        hook: hook
+    })
+    app.compiled = false
+    app
+}
+
+pub fn App.on_not_found<S>(move app: App<S>, handler: fn(Ctx<S>) -> Res) -> App<S> {
+    app.not_found_handler = .Some(handler)
+    app
+}
+
+pub fn App.compile<S>(mut app: App<S>) {
+    if app.compiled {
+        return
+    }
+    app.config.server_name = sanitize_header_value(app.config.server_name, "Aortix")
+    let min_read = app.config.max_body_bytes + 8192u64
+    if app.config.max_read_buf < min_read {
+        app.config.max_read_buf = min_read
+    }
+    app.errors = make_error_templates(app.config.server_name)
+    let base_ok = std.bytes.Bytes.with_capacity(96u64)
+    base_ok.push_str("HTTP/1.1 200 OK\r\nServer: ")
+    base_ok.push_str(app.config.server_name)
+    base_ok.push_str("\r\nDate: ")
+    app.ok_date_offset = base_ok.len()
+    base_ok.push_str("Thu, 01 Jan 1970 00:00:00 GMT\r\n")
+
+    let okp = std.bytes.Bytes.with_capacity(base_ok.len() + 20u64)
+    okp.push_bytes(base_ok.view_of())
+    okp.push_str("Content-Length: ")
+    app.ok_prefix = move okp
+
+    let okt = std.bytes.Bytes.with_capacity(base_ok.len() + 48u64)
+    okt.push_bytes(base_ok.view_of())
+    okt.push_str("Content-Type: text/plain\r\nContent-Length: ")
+    app.ok_text_prefix = move okt
+
+    let okj = std.bytes.Bytes.with_capacity(base_ok.len() + 54u64)
+    okj.push_bytes(base_ok.view_of())
+    okj.push_str("Content-Type: application/json\r\nContent-Length: ")
+    app.ok_json_prefix = move okj
+
+    app.has_global_slow = !app.before_hooks.is_empty()
+        || !app.after_hooks.is_empty()
+        || app.cors.is_some()
+        || app.config.access_log
+
+    app.openapi_spec_path = ""
+    app.openapi_spec_tpl = .None
+    app.scalar_docs_path = ""
+    app.scalar_docs_tpl = .None
+
+    if app.openapi is .Some(oacfg) {
+        let spec_path = normalize_openapi_path(oacfg.spec_path, "/openapi.json")
+        let spec_json = build_openapi_json(
+            oacfg,
+            app.route_metas.view_of(),
+            app.named_schemas.view_of(),
+            app.security_schemes.view_of(),
+        )
+        let spec_b: [u8] = spec_json
+        app.openapi_spec_path = spec_path
+        app.openapi_spec_tpl = .Some(build_static_template(200u16, app.config.server_name, "application/json", spec_b))
+
+        if oacfg.enable_docs {
+            let docs_path = normalize_openapi_path(oacfg.docs_path, "/docs")
+            let docs_html = build_scalar_html(oacfg)
+            let docs_b: [u8] = docs_html
+            app.scalar_docs_path = docs_path
+            app.scalar_docs_tpl = .Some(build_static_template(200u16, app.config.server_name, "text/html; charset=utf-8", docs_b))
+        }
+    }
+
+    app.statics.clear()
+    app.fast_statics.clear()
+
+    let allow_fast_global = app.cors.is_none()
+        && !app.config.access_log
+        && !app.static_specs.is_empty()
+        && app.static_specs.len() <= 8u64
+
+    let tmp_params: Vec<ParamSpan> = []
+    let i: u64 = 0u64
+    while i < app.static_specs.len() {
+        let sp = app.static_specs[i]
+        let body_b: [u8] = sp.body
+        app.statics.push(build_static_template(200u16, app.config.server_name, sp.content_type, body_b))
+        let pb: [u8] = sp.path
+        let pspan = Span { start: 0u64, end: pb.len() }
+        if allow_fast_global && is_exact_path(sp.path) && !any_hook_matches_bytes(app, pb, pspan) {
+            let is_winner = match app.router.lookup(.Get, pb, pspan, mut tmp_params) {
+                .Matched { route_id, head_fallback } => {
+                    if head_fallback {
+                        false
+                    } else {
+                        match app.routes[route_id] {
+                            .Static { template_idx } => template_idx == i
+                            _ => false
+                        }
+                    }
+                }
+                _ => false
+            }
+            if is_winner {
+                app.fast_statics.push(FastStaticEntry {
+                    path_bytes: std.bytes.of_str(sp.path)
+                    template_idx: i
+                })
+            }
+        }
+        i += 1u64
+    }
+
+    app.fast_static_enabled = allow_fast_global && !app.fast_statics.is_empty()
+
+    if app.date_cache.cached_sec >= 0i64 {
+        let d29 = app.date_cache.bytes.view_of()
+        app.errors.stamp_date(d29)
+        app.ok_prefix.copy_from_slice(app.ok_date_offset, d29, 0u64, 29u64)
+        app.ok_text_prefix.copy_from_slice(app.ok_date_offset, d29, 0u64, 29u64)
+        app.ok_json_prefix.copy_from_slice(app.ok_date_offset, d29, 0u64, 29u64)
+        stamp_opt_template(mut app.openapi_spec_tpl, d29)
+        stamp_opt_template(mut app.scalar_docs_tpl, d29)
+        let j: u64 = 0u64
+        while j < app.statics.len() {
+            app.statics[j].stamp_date(d29)
+            j += 1u64
+        }
+    }
+    app.compiled = true
+}
+
+priv fn stamp_opt_template(mut opt: Option<StaticTemplate>, d29: [u8]) {
+    if std.mem.replace(mut opt, .None) is .Some(st) {
+        st.stamp_date(d29)
+        opt = .Some(move st)
+    }
+}
+
+pub fn App.refresh_date<S>(mut app: App<S>, unix_sec: i64) {
+    if !app.compiled {
+        app.compile()
+    }
+    if !app.date_cache.refresh(unix_sec) {
+        return
+    }
+    let d29 = app.date_cache.bytes.view_of()
+    app.errors.stamp_date(d29)
+    app.ok_prefix.copy_from_slice(app.ok_date_offset, d29, 0u64, 29u64)
+    app.ok_text_prefix.copy_from_slice(app.ok_date_offset, d29, 0u64, 29u64)
+    app.ok_json_prefix.copy_from_slice(app.ok_date_offset, d29, 0u64, 29u64)
+    stamp_opt_template(mut app.openapi_spec_tpl, d29)
+    stamp_opt_template(mut app.scalar_docs_tpl, d29)
+    let i: u64 = 0u64
+    while i < app.statics.len() {
+        app.statics[i].stamp_date(d29)
+        i += 1u64
+    }
+}
+
+@inline
+priv fn write_template(mut out: std.bytes.Bytes, tpl: StaticTemplate, keep_alive: bool, is_head: bool) {
+    if is_head {
+        if keep_alive {
+            out.push_bytes(tpl.head_bytes.view_of())
+        } else {
+            out.push_bytes(tpl.head_close_bytes.view_of())
+        }
+    } else if keep_alive {
+        out.push_bytes(tpl.bytes.view_of())
+    } else {
+        out.push_bytes(tpl.close_bytes.view_of())
+    }
+}
+
+priv fn write_405(
+    mut out: std.bytes.Bytes,
+    server_name: str,
+    date29: [u8],
+    allow_mask: u8,
+    keep_alive: bool,
+    is_head: bool,
+) {
+    out.push_str("HTTP/1.1 405 Method Not Allowed\r\nServer: ")
+    out.push_str(server_name)
+    out.push_str("\r\nDate: ")
+    out.push_bytes(date29)
+    out.push_str("\r\n")
+    write_allow_header(mut out, allow_mask)
+    out.push_str("Content-Length: 18\r\nContent-Type: text/plain")
+    if !keep_alive {
+        out.push_str("\r\nConnection: close")
+    }
+    out.push_str("\r\n\r\n")
+    if !is_head {
+        out.push_str("Method Not Allowed")
+    }
+}
+
+priv fn apply_cors_headers(cors: Option<CorsConfig>, mut res: Res) {
+    if cors is .Some(cfg) {
+        res.add_header("Access-Control-Allow-Origin", cfg.allow_origin)
+        if cfg.allow_origin != "*" {
+            res.add_header("Vary", "Origin")
+        }
+        if cfg.allow_credentials {
+            res.add_header("Access-Control-Allow-Credentials", "true")
+        }
+    }
+}
+
+priv fn build_cors_preflight(cfg: CorsConfig) -> Res {
+    let r = no_content()
+        .with_header("Access-Control-Allow-Origin", cfg.allow_origin)
+        .with_header("Access-Control-Allow-Methods", cfg.allow_methods)
+        .with_header("Access-Control-Allow-Headers", cfg.allow_headers)
+        .with_header("Access-Control-Max-Age", "${cfg.max_age_sec}")
+    if cfg.allow_origin != "*" {
+        r.add_header("Vary", "Origin")
+    }
+    if cfg.allow_credentials {
+        return r.with_header("Access-Control-Allow-Credentials", "true")
+    }
+    r
+}
+
+priv fn resolve_static_dir_res(root_dir: str, rel_raw: str) -> Res {
+    if !is_safe_file_path(root_dir) {
+        return forbidden("Forbidden")
+    }
+    let rel = url_decode_path(rel_raw)
+    let clean_rel = if rel.is_empty() {
+        "index.html"
+    } else if rel.ends_with("/") {
+        let tmp = rel.clone()
+        tmp.push("index.html")
+        tmp
+    } else {
+        rel
+    }
+    if !is_safe_file_path(clean_rel) {
+        return forbidden("Forbidden")
+    }
+    let full = root_dir.clone()
+    if !full.ends_with("/") {
+        full.push("/")
+    }
+    full.push(clean_rel)
+    file_in(root_dir, full, mime_from_path(clean_rel))
+}
+
+priv fn build_allow_value(mask: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let first = true
+    if (mask & 1u8) != 0u8 {
+        out.push_str("GET, HEAD")
+        first = false
+    } else if (mask & 32u8) != 0u8 {
+        out.push_str("HEAD")
+        first = false
+    }
+    if (mask & 2u8) != 0u8 {
+        if !first { out.push_str(", ") }
+        out.push_str("POST")
+        first = false
+    }
+    if (mask & 4u8) != 0u8 {
+        if !first { out.push_str(", ") }
+        out.push_str("PUT")
+        first = false
+    }
+    if (mask & 8u8) != 0u8 {
+        if !first { out.push_str(", ") }
+        out.push_str("PATCH")
+        first = false
+    }
+    if (mask & 16u8) != 0u8 {
+        if !first { out.push_str(", ") }
+        out.push_str("DELETE")
+        first = false
+    }
+    if (mask & 64u8) != 0u8 {
+        if !first { out.push_str(", ") }
+        out.push_str("OPTIONS")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn finish_res<S>(
+    app: App<S>,
+    ctx: Ctx<S>,
+    mut res: Res,
+    d29: [u8],
+    keep_alive: bool,
+    is_head: bool,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Fs, AccessLogger } {
+    if res.is_file() {
+        resolve_file_body_conditional(mut res, app.config.max_static_file_bytes, ctx.method, ctx.header("if-none-match"))
+    }
+    let ai: u64 = 0u64
+    while ai < app.after_hooks.len() {
+        let entry = app.after_hooks[ai]
+        if path_matches_prefix(ctx.path, entry.prefix) {
+            let ah = entry.hook
+            ah(ctx, mut res)
+        }
+        ai += 1u64
+    }
+    apply_cors_headers(app.cors, mut res)
+    write_res_wire_fast(
+        mut out,
+        res,
+        app.ok_text_prefix.view_of(),
+        app.ok_json_prefix.view_of(),
+        app.config.server_name,
+        d29,
+        keep_alive,
+        is_head,
+    )
+    if app.config.access_log {
+        AccessLogger.log(LogEntry {
+            method: ctx.method
+            path: ctx.path.clone()
+            status: res.status
+            elapsed_ns: ctx.elapsed_ns()
+        })
+    }
+}
+
+priv fn run_before<S>(
+    app: App<S>,
+    mut ctx: Ctx<S>,
+    d29: [u8],
+    keep_alive: bool,
+    is_head: bool,
+    mut out: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs, AccessLogger } {
+    let bi: u64 = 0u64
+    while bi < app.before_hooks.len() {
+        let entry = app.before_hooks[bi]
+        if path_matches_prefix(ctx.path, entry.prefix) {
+            let bh = entry.hook
+            let act = bh(mut ctx)
+            match move act {
+                .Next => ()
+                .Respond { res } => {
+                    let r = res.clone()
+                    finish_res(app, ctx, mut r, d29, keep_alive, is_head, mut out)
+                    return true
+                }
+            }
+        }
+        bi += 1u64
+    }
+    false
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn try_write_fast_static<S>(
+    app: App<S>,
+    req: WireRequest,
+    raw: [u8],
+    mut out: std.bytes.Bytes,
+) -> bool {
+    if app.fast_static_enabled && req.method == .Get {
+        let pslice = raw[req.path.start..req.path.end]
+        let plen = pslice.len()
+        let fi: u64 = 0u64
+        let flen = app.fast_statics.len()
+        while fi < flen {
+            let pb = app.fast_statics[fi].path_bytes.view_of()
+            if pb.len() == plen {
+                let k: u64 = 0u64
+                let eq = true
+                while k < plen {
+                    if pslice[k] != pb[k] {
+                        eq = false
+                        break
+                    }
+                    k += 1u64
+                }
+                if eq {
+                    let tpl = app.statics[app.fast_statics[fi].template_idx]
+                    if req.keep_alive {
+                        out.push_bytes(tpl.bytes.view_of())
+                    } else {
+                        out.push_bytes(tpl.close_bytes.view_of())
+                    }
+                    return true
+                }
+            }
+            fi += 1u64
+        }
+    }
+    false
+}
+
+@inline
+pub fn App.dispatch_into<S: std.Clone + std.Storable>(
+    app: App<S>,
+    req: WireRequest,
+    raw: [u8],
+    mut param_buf: Vec<ParamSpan>,
+    mut out: std.bytes.Bytes,
+) needs { HostHandler, std.sys.Fs, AccessLogger } {
+    if try_write_fast_static(app, req, raw, mut out) {
+        return
+    }
+    let scratch = CtxScratch.new()
+    app.dispatch_slow(req, raw, mut param_buf, mut scratch, mut out)
+}
+
+@inline
+pub fn App.dispatch_into_with_scratch<S: std.Clone + std.Storable>(
+    app: App<S>,
+    req: WireRequest,
+    raw: [u8],
+    mut param_buf: Vec<ParamSpan>,
+    mut ctx_scratch: CtxScratch,
+    mut out: std.bytes.Bytes,
+) needs { HostHandler, std.sys.Fs, AccessLogger } {
+    if try_write_fast_static(app, req, raw, mut out) {
+        return
+    }
+    app.dispatch_slow(req, raw, mut param_buf, mut ctx_scratch, mut out)
+}
+
+@inline(never)
+priv fn resolve_dynamic_file<S>(
+    mut res: Res,
+    max_file_bytes: u64,
+    ctx: Ctx<S>,
+) needs { std.sys.Fs } {
+    resolve_file_body_conditional(mut res, max_file_bytes, ctx.method, ctx.header("if-none-match"))
+}
+
+priv fn try_dispatch_openapi_builtin<S: std.Clone + std.Storable>(
+    app: App<S>,
+    req: WireRequest,
+    raw: [u8],
+    d29: [u8],
+    started_ns: u64,
+    route_has_hooks: bool,
+    mut out: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs, AccessLogger } {
+    let matched_tpl: Option<StaticTemplate> = if !app.openapi_spec_path.is_empty() && eq_bytes(raw, req.path.start, req.path.end, app.openapi_spec_path) {
+        app.openapi_spec_tpl.clone()
+    } else if !app.scalar_docs_path.is_empty() && eq_bytes(raw, req.path.start, req.path.end, app.scalar_docs_path) {
+        app.scalar_docs_tpl.clone()
+    } else {
+        .None
+    }
+    let .Some(tpl) = matched_tpl else {
+        return false
+    }
+    let is_head = req.method == .Head
+    if req.method != .Get && !is_head {
+        if req.method == .Options {
+            if app.cors is .Some(cfg) {
+                let res = build_cors_preflight(cfg)
+                write_res_wire(mut out, res, app.config.server_name, d29, req.keep_alive, false)
+                return true
+            }
+        }
+        if route_has_hooks {
+            let empty_params: Vec<ParamSpan> = []
+            let hc = build_host_ctx(req, raw, empty_params.view_of(), app.date_cache.cached_sec, started_ns)
+            let ctx = ctx_from_host(move hc, app.state.clone())
+            if run_before(app, mut ctx, d29, req.keep_alive, is_head, mut out) {
+                return true
+            }
+            let res = status_text(405u16, "Method Not Allowed").with_header("Allow", "GET, HEAD")
+            finish_res(app, ctx, mut res, d29, req.keep_alive, is_head, mut out)
+        } else {
+            write_405(mut out, app.config.server_name, d29, 1u8, req.keep_alive, is_head)
+        }
+        return true
+    }
+    if !route_has_hooks {
+        write_template(mut out, tpl, req.keep_alive, is_head)
+        return true
+    }
+    let empty_params: Vec<ParamSpan> = []
+    let hc = build_host_ctx(req, raw, empty_params.view_of(), app.date_cache.cached_sec, started_ns)
+    let ctx = ctx_from_host(move hc, app.state.clone())
+    if run_before(app, mut ctx, d29, req.keep_alive, is_head, mut out) {
+        return true
+    }
+    if !any_after_matches(app, ctx.path) && app.cors.is_none() && !app.config.access_log {
+        write_template(mut out, tpl, req.keep_alive, is_head)
+        return true
+    }
+    let res = Res {
+        status: 200u16
+        content_type: tpl.content_type.clone()
+        body: .Text { text: tpl.body_text.clone() }
+        headers: []
+    }
+    finish_res(app, ctx, mut res, d29, req.keep_alive, is_head, mut out)
+    true
+}
+
+@inline(never)
+@overflow(wrap)
+pub fn App.dispatch_slow<S: std.Clone + std.Storable>(
+    app: App<S>,
+    req: WireRequest,
+    raw: [u8],
+    mut param_buf: Vec<ParamSpan>,
+    mut ctx_scratch: CtxScratch,
+    mut out: std.bytes.Bytes,
+) needs { HostHandler, std.sys.Fs, AccessLogger } {
+    if !app.has_global_slow {
+        if app.openapi.is_some() {
+            if (!app.openapi_spec_path.is_empty() && eq_bytes(raw, req.path.start, req.path.end, app.openapi_spec_path))
+                || (!app.scalar_docs_path.is_empty() && eq_bytes(raw, req.path.start, req.path.end, app.scalar_docs_path))
+            {
+                app.dispatch_cold(req, raw, mut param_buf, mut out)
+                return
+            }
+        }
+        match app.router.lookup(req.method, raw, req.path, mut param_buf) {
+            .Matched { route_id, head_fallback } => {
+                let effective_head = req.method == .Head || head_fallback
+                match app.routes[route_id] {
+                    .Dynamic { handler } => {
+                        let needs_val = app.has_route_validators
+                            && route_id < app.route_body_schemas.len()
+                            && app.route_body_schemas[route_id].is_some()
+                        if !needs_val {
+                            let d29 = app.date_cache.bytes.view_of()
+                            let ctx = build_ctx_reused(
+                                req,
+                                raw,
+                                param_buf.view_of(),
+                                app.route_paths[route_id],
+                                app.date_cache.cached_sec,
+                                0u64,
+                                mut ctx_scratch,
+                                app.state.clone(),
+                            )
+                            let res = handler(ctx)
+                            if res.is_file() {
+                                resolve_dynamic_file(mut res, app.config.max_static_file_bytes, ctx)
+                            }
+                            write_res_wire_fast(
+                                mut out,
+                                res,
+                                app.ok_text_prefix.view_of(),
+                                app.ok_json_prefix.view_of(),
+                                app.config.server_name,
+                                d29,
+                                req.keep_alive,
+                                effective_head,
+                            )
+                            reclaim_ctx_scratch(mut ctx, mut ctx_scratch)
+                            return
+                        }
+                    }
+                    .Static { template_idx } => {
+                        write_template(mut out, app.statics[template_idx], req.keep_alive, effective_head)
+                        return
+                    }
+                    _ => ()
+                }
+            }
+            _ => ()
+        }
+    }
+    app.dispatch_cold(req, raw, mut param_buf, mut out)
+}
+
+@inline(never)
+priv fn App.dispatch_cold<S: std.Clone + std.Storable>(
+    app: App<S>,
+    req: WireRequest,
+    raw: [u8],
+    mut param_buf: Vec<ParamSpan>,
+    mut out: std.bytes.Bytes,
+) needs { HostHandler, std.sys.Fs, AccessLogger } {
+    let is_head = req.method == .Head
+    let d29 = app.date_cache.bytes.view_of()
+    let started_ns = if app.config.access_log { std.perf.now_ns() } else { 0u64 }
+    let has_scoped = !app.before_hooks.is_empty() || !app.after_hooks.is_empty()
+    let route_has_hooks = (has_scoped && any_hook_matches_bytes(app, raw, req.path))
+        || app.cors.is_some()
+        || app.config.access_log
+
+    if app.openapi.is_some() {
+        if try_dispatch_openapi_builtin(app, req, raw, d29, started_ns, route_has_hooks, mut out) {
+            return
+        }
+    }
+
+    match app.router.lookup(req.method, raw, req.path, mut param_buf) {
+        .Matched { route_id, head_fallback } => {
+            let effective_head = is_head || head_fallback
+            match app.routes[route_id] {
+                .Static { template_idx } => {
+                    if !route_has_hooks {
+                        write_template(mut out, app.statics[template_idx], req.keep_alive, effective_head)
+                        return
+                    }
+                    let hc = build_host_ctx(req, raw, param_buf.view_of(), app.date_cache.cached_sec, started_ns)
+                    let ctx = ctx_from_host(move hc, app.state.clone())
+                    if run_before(app, mut ctx, d29, req.keep_alive, effective_head, mut out) {
+                        return
+                    }
+                    if !any_after_matches(app, ctx.path) && app.cors.is_none() && !app.config.access_log {
+                        write_template(mut out, app.statics[template_idx], req.keep_alive, effective_head)
+                        return
+                    }
+                    let tpl = app.statics[template_idx]
+                    let res = Res {
+                        status: 200u16
+                        content_type: tpl.content_type.clone()
+                        body: .Text { text: tpl.body_text.clone() }
+                        headers: []
+                    }
+                    finish_res(app, ctx, mut res, d29, req.keep_alive, effective_head, mut out)
+                }
+                .Dynamic { handler } => {
+                    let hc = build_host_ctx(req, raw, param_buf.view_of(), app.date_cache.cached_sec, started_ns)
+                    let ctx = ctx_from_host(move hc, app.state.clone())
+                    if run_before(app, mut ctx, d29, req.keep_alive, effective_head, mut out) {
+                        return
+                    }
+                    if app.has_route_validators && !effective_head && route_id < app.route_body_schemas.len() {
+                        if app.route_body_schemas[route_id] is .Some(bv) {
+                            let body_slice = raw[req.body.start..req.body.end]
+                            if bv.required || !body_slice.is_empty() {
+                                let issues = bv.schema.validate_bytes_with(body_slice, app.named_schemas.view_of())
+                                if !issues.is_empty() {
+                                    let vres = validation_error_res(move issues)
+                                    finish_res(app, ctx, mut vres, d29, req.keep_alive, effective_head, mut out)
+                                    return
+                                }
+                            }
+                        }
+                    }
+                    let res = handler(ctx)
+                    finish_res(app, ctx, mut res, d29, req.keep_alive, effective_head, mut out)
+                }
+                .Host { tag } => {
+                    let hc = build_host_ctx(req, raw, param_buf.view_of(), app.date_cache.cached_sec, started_ns)
+                    let ctx = ctx_from_host(move hc, app.state.clone())
+                    if run_before(app, mut ctx, d29, req.keep_alive, effective_head, mut out) {
+                        return
+                    }
+                    if app.has_route_validators && !effective_head && route_id < app.route_body_schemas.len() {
+                        if app.route_body_schemas[route_id] is .Some(bv) {
+                            let body_slice = raw[req.body.start..req.body.end]
+                            if bv.required || !body_slice.is_empty() {
+                                let issues = bv.schema.validate_bytes_with(body_slice, app.named_schemas.view_of())
+                                if !issues.is_empty() {
+                                    let vres = validation_error_res(move issues)
+                                    finish_res(app, ctx, mut vres, d29, req.keep_alive, effective_head, mut out)
+                                    return
+                                }
+                            }
+                        }
+                    }
+                    let hctx = to_host_ctx(ctx)
+                    let res = match try HostHandler.handle(tag, hctx) {
+                        .Ok(r) => r
+                        .Err(e) => e.into_res()
+                    }
+                    finish_res(app, ctx, mut res, d29, req.keep_alive, effective_head, mut out)
+                }
+                .StaticDir { root_dir } => {
+                    let hc = build_host_ctx(req, raw, param_buf.view_of(), app.date_cache.cached_sec, started_ns)
+                    let ctx = ctx_from_host(move hc, app.state.clone())
+                    if run_before(app, mut ctx, d29, req.keep_alive, effective_head, mut out) {
+                        return
+                    }
+                    let rel = ctx.param_or("path", "")
+                    let res = resolve_static_dir_res(root_dir, rel)
+                    finish_res(app, ctx, mut res, d29, req.keep_alive, effective_head, mut out)
+                }
+            }
+        }
+        .MethodNotAllowed { allow_mask } => {
+            if req.method == .Options {
+                if app.cors is .Some(cfg) {
+                    let res = build_cors_preflight(cfg)
+                    write_res_wire(mut out, res, app.config.server_name, d29, req.keep_alive, false)
+                    return
+                }
+            }
+            if route_has_hooks {
+                let hc = build_host_ctx(req, raw, param_buf.view_of(), app.date_cache.cached_sec, started_ns)
+                let ctx = ctx_from_host(move hc, app.state.clone())
+                if run_before(app, mut ctx, d29, req.keep_alive, is_head, mut out) {
+                    return
+                }
+                let res = status_text(405u16, "Method Not Allowed").with_header("Allow", build_allow_value(allow_mask))
+                finish_res(app, ctx, mut res, d29, req.keep_alive, is_head, mut out)
+            } else {
+                write_405(mut out, app.config.server_name, d29, allow_mask, req.keep_alive, is_head)
+            }
+        }
+        .NotFound => {
+            if req.method == .Options {
+                if app.cors is .Some(cfg) {
+                    let res = build_cors_preflight(cfg)
+                    write_res_wire(mut out, res, app.config.server_name, d29, req.keep_alive, false)
+                    return
+                }
+            }
+            if route_has_hooks || app.not_found_handler.is_some() {
+                let hc = build_host_ctx(req, raw, param_buf.view_of(), app.date_cache.cached_sec, started_ns)
+                let ctx = ctx_from_host(move hc, app.state.clone())
+                if run_before(app, mut ctx, d29, req.keep_alive, is_head, mut out) {
+                    return
+                }
+                if app.not_found_handler is .Some(nf) {
+                    let res = nf(ctx)
+                    finish_res(app, ctx, mut res, d29, req.keep_alive, is_head, mut out)
+                } else {
+                    let res = not_found("Not Found")
+                    finish_res(app, ctx, mut res, d29, req.keep_alive, is_head, mut out)
+                }
+            } else {
+                write_template(mut out, app.errors.not_found, req.keep_alive, is_head)
+            }
+        }
+    }
+}
+
+pub struct TestResponse {
+    pub status: u16
+    pub raw: str
+    pub body: str
+}
+
+priv fn parse_test_response(buf: std.bytes.Bytes) -> TestResponse {
+    let raw = buf.to_str() ?? ""
+    let b: [u8] = raw
+    let status: u16 = 0u16
+    if b.len() >= 12u64 {
+        let code_s = std.text.from_utf8_slice(b[9u64..12u64]) ?? "0"
+        status = (std.num.parse_u64(code_s) ?? 0u64).to_u16()
+    }
+    let body_start: u64 = b.len()
+    let i: u64 = 0u64
+    while i + 3u64 < b.len() {
+        if b[i] == 13u8 && b[i + 1u64] == 10u8 && b[i + 2u64] == 13u8 && b[i + 3u64] == 10u8 {
+            body_start = i + 4u64
+            break
+        }
+        i += 1u64
+    }
+    let body = std.text.from_utf8_slice(b[body_start..b.len()]) ?? ""
+    TestResponse { status: status, raw: raw, body: body }
+}
+
+pub fn App.handle_raw_bytes<S: std.Clone + std.Storable>(mut app: App<S>, raw_req: [u8]) -> TestResponse needs { HostHandler, AccessLogger, std.sys.Fs, std.sys.Clock } {
+    app.compile()
+    app.refresh_date(std.time.wall_ns() / 1_000_000_000i64)
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let params: Vec<ParamSpan> = []
+    match parse_wire_request(raw_req, 0u64, app.config.max_body_bytes) {
+        .Ready { req } => {
+            app.dispatch_into(req, raw_req, mut params, mut out)
+        }
+        .BadRequest => {
+            write_template(mut out, app.errors.bad_request, false, false)
+        }
+        .PayloadTooLarge => {
+            write_template(mut out, app.errors.payload_too_large, false, false)
+        }
+        .HeaderFieldsTooLarge => {
+            write_template(mut out, app.errors.headers_too_large, false, false)
+        }
+        .Incomplete => {
+            write_template(mut out, app.errors.bad_request, false, false)
+        }
+    }
+    parse_test_response(out)
+}
+
+pub fn App.handle_raw<S: std.Clone + std.Storable>(mut app: App<S>, raw_req: str) -> TestResponse needs { HostHandler, AccessLogger, std.sys.Fs, std.sys.Clock } {
+    let rb: [u8] = raw_req
+    app.handle_raw_bytes(rb)
+}
+
+pub fn App.test_get<S: std.Clone + std.Storable>(mut app: App<S>, path: str) -> TestResponse needs { HostHandler, AccessLogger, std.sys.Fs, std.sys.Clock } {
+    app.handle_raw("GET $path HTTP/1.1\r\nHost: localhost\r\n\r\n")
+}
+
+pub fn App.test_post<S: std.Clone + std.Storable>(mut app: App<S>, path: str, body: str) -> TestResponse needs { HostHandler, AccessLogger, std.sys.Fs, std.sys.Clock } {
+    let n = body.len()
+    app.handle_raw("POST $path HTTP/1.1\r\nHost: localhost\r\nContent-Length: $n\r\n\r\n$body")
+}
+
+pub fn App.test_method<S: std.Clone + std.Storable>(mut app: App<S>, method: str, path: str, body: str) -> TestResponse needs { HostHandler, AccessLogger, std.sys.Fs, std.sys.Clock } {
+    if body.is_empty() {
+        return app.handle_raw("$method $path HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    }
+    let n = body.len()
+    app.handle_raw("$method $path HTTP/1.1\r\nHost: localhost\r\nContent-Length: $n\r\n\r\n$body")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn static_fast_path_zero_alloc(
+    app: App<()>,
+    raw: [u8],
+    mut params: Vec<ParamSpan>,
+    mut out: std.bytes.Bytes,
+) -> u64 needs { HostHandler, AccessLogger, std.sys.Fs } {
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    while true {
+        match parse_wire_request(raw, pos, app.config.max_body_bytes) {
+            .Ready { req } => {
+                app.dispatch_into(req, raw, mut params, mut out)
+                pos = req.next_pos
+                count += 1u64
+            }
+            _ => {
+                return count
+            }
+        }
+    }
+    count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dynamic_fast_path_zero_alloc(
+    app: App<()>,
+    raw: [u8],
+    mut params: Vec<ParamSpan>,
+    mut scratch: CtxScratch,
+    mut out: std.bytes.Bytes,
+) -> u64 needs { HostHandler, AccessLogger, std.sys.Fs } {
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    while true {
+        match parse_wire_request(raw, pos, app.config.max_body_bytes) {
+            .Ready { req } => {
+                app.dispatch_into_with_scratch(req, raw, mut params, mut scratch, mut out)
+                pos = req.next_pos
+                count += 1u64
+            }
+            _ => {
+                return count
+            }
+        }
+    }
+    count
+}
+
+test "dynamic exact route with multi-header request runs with zero heap allocations" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, HostHandler.None, AccessLogger.None } {
+        let app = App.new()
+            .with_config(AppConfig { server_name: "A", ..AppConfig {} })
+            .get("/plaintext") { _ => text("Hello, World!") }
+        app.compile()
+        app.refresh_date(784111777i64)
+        let params: Vec<ParamSpan> = Vec.with_capacity<ParamSpan>(8u64)
+        let scratch = CtxScratch.new()
+        let out = std.bytes.Bytes.with_capacity(4096u64)
+        let raw: [u8] = "GET /plaintext HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nUser-Agent: oha/1.14.0-benchmark-client\r\nAccept: */*\r\n\r\nGET /plaintext HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nUser-Agent: oha/1.14.0-benchmark-client\r\nAccept: */*\r\n\r\n"
+        let n = dynamic_fast_path_zero_alloc(app, raw, mut params, mut scratch, mut out)
+        assert n == 2u64
+        assert out.len() == 252u64
+    }
+}
+
+@derive(std.Json, std.Eq)
+struct EchoInput {
+    pub name: str
+}
+
+layer UnitHost: HostHandler needs { std.sys.Fs, std.sys.Clock } {
+    fn handle(tag: u64, ctx: HostCtx) -> Res fails { HttpError } {
+        if tag == 1u64 {
+            let name = ctx.param("name") ?? ""
+            if name == "deny" {
+                fail .Unauthorized { msg: "no token" }
+            }
+            let now = std.time.wall_ns()
+            return text("host:$name:$now")
+        }
+        if tag == 2u64 {
+            return text("post:${ctx.body_str()}")
+        }
+        if tag == 3u64 {
+            return text("put:${ctx.param_decoded("item") ?? ""}")
+        }
+        if tag == 4u64 {
+            return text("del:${ctx.cookie("sid") ?? "none"}")
+        }
+        fail .NotFound { msg: "unknown host route" }
+    }
+}
+
+priv fn users_plugin(move app: App<()>) -> App<()> {
+    app.group("/v2") { move g =>
+        g.get("/greet/:name") { ctx =>
+            let who = ctx.param_decoded("name") ?? ""
+            let q = ctx.query_decoded("msg") ?? ""
+            text("$who:$q")
+        }
+        .put("/items/:id") { ctx => text("put:${ctx.param_or("id", "")}:${ctx.body_str()}") }
+        .patch("/items/:id") { ctx => text("patch:${ctx.param_or("id", "")}") }
+        .delete("/items/:id") { ctx => text("del:${ctx.param_or("id", "")}") }
+        .options("/custom-opt") { _ => text("custom-options") }
+        .host_post("/hpost", 2u64)
+        .host_put("/hput/:item", 3u64)
+        .host_delete("/hdel", 4u64)
+    }
+}
+
+test "aortix fluent API, groups, hooks, json, host routes, and zero-alloc static path" {
+    let app = App.new()
+        .static_text("/plaintext", "Hello, World!")
+        .get("/users/:id") { ctx =>
+            let id = ctx.param_u64("id") ?? 0u64
+            let page = ctx.query_or("page", "1")
+            text("user=$id page=$page")
+        }
+        .post("/echo") { ctx =>
+            match parse_json<EchoInput>(ctx.body_str()) {
+                .Ok(v) => text("hi ${v.name}")
+                .Err(_) => bad_request("bad json")
+            }
+        }
+        .group("/api/v1") { move g =>
+            g.get("/files/*path") { ctx => text(ctx.param_or("path", "")) }
+                .host_get("/live/:name", 1u64)
+        }
+        .on_not_found { _ => not_found("custom 404") }
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, UnitHost, AccessLogger.None } {
+        app.refresh_date(784111777i64)
+        assert app.fast_static_enabled
+        let batch = std.bytes.Bytes.with_capacity(1024u64)
+        for _ in 0u64..16u64 {
+            batch.push_str("GET /plaintext HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        }
+        let params: Vec<ParamSpan> = Vec.with_capacity<ParamSpan>(8u64)
+        let out = std.bytes.Bytes.with_capacity(4096u64)
+        let n = static_fast_path_zero_alloc(app, batch.view_of(), mut params, mut out)
+        assert n == 16u64
+
+        let r1 = app.test_get("/users/42?page=3")
+        assert r1.status == 200u16
+        assert r1.body == "user=42 page=3"
+
+        let r2 = app.test_post("/echo", r#"{"name":"bro"}"#)
+        assert r2.status == 200u16
+        assert r2.body == "hi bro"
+
+        let r3 = app.test_get("/api/v1/files/docs/readme.md")
+        assert r3.status == 200u16
+        assert r3.body == "docs/readme.md"
+
+        let r4 = app.test_get("/api/v1/live/alice")
+        assert r4.status == 200u16
+        assert r4.body == "host:alice:0"
+
+        let r5 = app.test_get("/api/v1/live/deny")
+        assert r5.status == 401u16
+        assert r5.body == "no token"
+
+        let r6 = app.test_get("/missing")
+        assert r6.status == 404u16
+        assert r6.body == "custom 404"
+    }
+}
+
+test "before short-circuit, locals passing, and after header hook" {
+    let app = App.new()
+        .before { mut ctx =>
+            if ctx.header("x-api-key") is .Some(k) {
+                if k == "secret" {
+                    ctx.set_local("role", "admin")
+                    return .Next
+                }
+            }
+            .Respond { res: unauthorized("missing key") }
+        }
+        .after { _ctx, mut res =>
+            res.add_header("X-Framework", "aortix")
+        }
+        .get("/secret") { ctx =>
+            let role = ctx.local("role") ?? "none"
+            text("role=$role")
+        }
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, HostHandler.None, AccessLogger.None } {
+        let denied = app.test_get("/secret")
+        assert denied.status == 401u16
+        assert denied.body == "missing key"
+        assert denied.raw.contains("X-Framework: aortix\r\n")
+
+        let ok = app.handle_raw("GET /secret HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: secret\r\n\r\n")
+        assert ok.status == 200u16
+        assert ok.body == "role=admin"
+        assert ok.raw.contains("X-Framework: aortix\r\n")
+    }
+}
+
+struct DemoState {
+    pub env_label: str
+}
+
+test "audit regressions: App.with_state, file serving safety, static_json+after, 204 no CL, trailing-slash group, Connection close sticky, with_config after static" {
+    let app = App.with_state(DemoState { env_label: "prod" })
+        .static_json("/health", r#"{"ok":true}"#)
+        .with_config(AppConfig { server_name: "LateConfig", ..AppConfig {} })
+        .after { _ctx, mut res =>
+            res.add_header("X-Audit", "pass")
+        }
+        .get("/state") { ctx => text(ctx.state.env_label) }
+        .get("/empty") { _ => no_content() }
+        .get("/asset") { _ => file("public/hi.txt", "text/plain") }
+        .get("/abs-attack") { _ => file("/etc/passwd", "text/plain") }
+        .get("/trav-attack") { _ => file("../secret.txt", "text/plain") }
+        .group("/api/") { move g =>
+            g.get("/ping") { _ => text("pong") }
+        }
+        .on_not_found { _ => not_found("nope") }
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, HostHandler.None, AccessLogger.None } {
+        std.sys.Fs.make_dir_all("public")?
+        std.sys.write_text("public/hi.txt", "from-memfs")?
+
+        let rh = app.test_get("/health")
+        assert rh.status == 200u16
+        assert rh.raw.contains("Server: LateConfig\r\n")
+        assert rh.raw.contains("Content-Type: application/json\r\n")
+        assert rh.raw.contains("X-Audit: pass\r\n")
+
+        let rs = app.test_get("/state")
+        assert rs.status == 200u16 && rs.body == "prod"
+
+        let r204 = app.test_get("/empty")
+        assert r204.status == 204u16 && !r204.raw.contains("Content-Length:")
+
+        let rf = app.test_get("/asset")
+        assert rf.status == 200u16 && rf.body == "from-memfs"
+        assert app.test_get("/abs-attack").status == 403u16
+        assert app.test_get("/trav-attack").status == 403u16
+
+        let rg = app.test_get("/api/ping")
+        assert rg.status == 200u16 && rg.body == "pong"
+
+        let rnf = app.test_get("/missing")
+        assert rnf.status == 404u16 && rnf.raw.contains("X-Audit: pass\r\n")
+
+        let rclose = app.handle_raw("GET /state HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nConnection: keep-alive\r\n\r\n")
+        assert rclose.raw.contains("Connection: close\r\n")
+    }
+}
+
+test "DX pack: plugin, CORS, static_dir, url_decode, cookies, PUT/PATCH/DELETE/OPTIONS and host verbs" {
+    let app = App.new()
+        .static_text("/ping", "pong")
+        .with_config(AppConfig { server_name: "AortixV2", ..AppConfig {} })
+        .with_cors(CorsConfig {
+            allow_origin: "https://example.com"
+            allow_credentials: true
+            ..CorsConfig {}
+        })
+        .plugin(users_plugin)
+        .static_dir("/assets", "public")
+        .get("/cookie-echo") { ctx =>
+            let sid = ctx.cookie("sid") ?? "none"
+            text(sid).with_cookie("seen=1; Path=/")
+        }
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, UnitHost, AccessLogger.None } {
+        std.sys.Fs.make_dir_all("public/js")?
+        std.sys.write_text("public/index.html", "<h1>Aortix</h1>")?
+        std.sys.write_text("public/js/app.js", "console.log(1)")?
+
+        // Two-phase with_config after static_text + CORS header
+        let rping = app.test_get("/ping")
+        assert rping.status == 200u16 && rping.body == "pong"
+        assert rping.raw.contains("Server: AortixV2\r\n")
+        assert rping.raw.contains("Access-Control-Allow-Origin: https://example.com\r\n")
+        assert rping.raw.contains("Access-Control-Allow-Credentials: true\r\n")
+
+        // Automatic CORS preflight OPTIONS
+        let rpre = app.test_method("OPTIONS", "/v2/items/9", "")
+        assert rpre.status == 204u16
+        assert rpre.raw.contains("Access-Control-Allow-Origin: https://example.com\r\n")
+        assert rpre.raw.contains("Access-Control-Allow-Methods: ")
+        assert rpre.raw.contains("Access-Control-Max-Age: 86400\r\n")
+
+        // Explicit OPTIONS route still wins over default preflight
+        let ropt = app.test_method("OPTIONS", "/v2/custom-opt", "")
+        assert ropt.status == 200u16 && ropt.body == "custom-options"
+
+        // Plugin + percent-decoded param & query
+        let rgreet = app.test_get("/v2/greet/John%20Doe?msg=hello+world%21")
+        assert rgreet.status == 200u16 && rgreet.body == "John Doe:hello world!"
+
+        // PUT / PATCH / DELETE
+        assert app.test_method("PUT", "/v2/items/7", "body").body == "put:7:body"
+        assert app.test_method("PATCH", "/v2/items/7", "").body == "patch:7"
+        assert app.test_method("DELETE", "/v2/items/7", "").body == "del:7"
+
+        // Host POST / PUT / DELETE + cookies
+        assert app.test_method("POST", "/v2/hpost", "payload").body == "post:payload"
+        assert app.test_method("PUT", "/v2/hput/red%20box", "").body == "put:red box"
+        let rhdel = app.handle_raw("DELETE /v2/hdel HTTP/1.1\r\nHost: localhost\r\nCookie: sid=tok42\r\n\r\n")
+        assert rhdel.status == 200u16 && rhdel.body == "del:tok42"
+
+        // Cookie echo + Set-Cookie
+        let rck = app.handle_raw("GET /cookie-echo HTTP/1.1\r\nHost: localhost\r\nCookie: a=1; sid=xyz\r\n\r\n")
+        assert rck.status == 200u16 && rck.body == "xyz"
+        assert rck.raw.contains("Set-Cookie: seen=1; Path=/\r\n")
+
+        // static_dir: index.html, MIME detection, traversal block, 404
+        let ridx = app.test_get("/assets")
+        assert ridx.status == 200u16 && ridx.body == "<h1>Aortix</h1>"
+        assert ridx.raw.contains("Content-Type: text/html; charset=utf-8\r\n")
+
+        let rjs = app.test_get("/assets/js/app.js")
+        assert rjs.status == 200u16 && rjs.body == "console.log(1)"
+        assert rjs.raw.contains("Content-Type: text/javascript; charset=utf-8\r\n")
+
+        assert app.test_get("/assets/..%2Fsecret.txt").status == 403u16
+        assert app.test_get("/assets/missing.css").status == 404u16
+    }
+}
+
+test "interrogate regressions F1-F10: binary body, IsDir, multi-Cookie, 404 hooks, server_name CRLF, max_read floor, dup route, CORS Vary" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, HostHandler.None, AccessLogger.None } {
+        // F1: binary non-UTF-8 POST body preserved in body_bytes
+        let app_bin = App.new().post("/bin") { ctx =>
+            let is_utf8 = ctx.body_utf8().is_some()
+            let n = ctx.body_len()
+            let b0 = if n > 0u64 { ctx.body_bytes().view_of()[0u64].to_u64() } else { 0u64 }
+            text("utf8=$is_utf8 len=$n b0=$b0")
+        }
+        let req_bin = std.bytes.Bytes.with_capacity(128u64)
+        req_bin.push_str("POST /bin HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n")
+        req_bin.push_byte(255u8)
+        req_bin.push_byte(254u8)
+        req_bin.push_byte(0u8)
+        req_bin.push_byte(128u8)
+        let r_bin = app_bin.handle_raw_bytes(req_bin.view_of())
+        assert r_bin.status == 200u16 && r_bin.body == "utf8=false len=4 b0=255"
+
+        // F2: static_dir hitting directory -> index.html if present, else 404 (never 500)
+        std.sys.Fs.make_dir_all("pub/empty_dir")?
+        std.sys.Fs.make_dir_all("pub/with_idx")?
+        std.sys.write_text("pub/with_idx/index.html", "<h1>Sub</h1>")?
+        let app_dir = App.new().static_dir("/assets", "pub")
+        assert app_dir.test_get("/assets/empty_dir").status == 404u16
+        let r_sub = app_dir.test_get("/assets/with_idx")
+        assert r_sub.status == 200u16 && r_sub.body == "<h1>Sub</h1>"
+        assert app_dir.test_get("/assets/.").status == 403u16
+
+        // F4: multi-line Cookie headers
+        let app_ck = App.new().get("/ck") { ctx => text(ctx.cookie("sid") ?? "none") }
+        let r_ck = app_ck.handle_raw("GET /ck HTTP/1.1\r\nHost: localhost\r\nCookie: a=1\r\nCookie: sid=tok99\r\n\r\n")
+        assert r_ck.status == 200u16 && r_ck.body == "tok99"
+
+        // F5: before & after hooks execute on both default 404 and custom on_not_found
+        let app_404_def = App.new()
+            .before { mut ctx =>
+                ctx.set_local("trace", "yes")
+                .Next
+            }
+            .after { _ctx, mut res =>
+                res.add_header("X-After-404", "1")
+            }
+        let r_def404 = app_404_def.test_get("/missing")
+        assert r_def404.status == 404u16 && r_def404.raw.contains("X-After-404: 1\r\n")
+
+        let app_404_cust = App.new()
+            .before { mut ctx =>
+                ctx.set_local("trace", "ran")
+                .Next
+            }
+            .on_not_found { ctx => not_found(ctx.local("trace") ?? "missed") }
+        let r_cust404 = app_404_cust.test_get("/missing")
+        assert r_cust404.status == 404u16 && r_cust404.body == "ran"
+
+        // F7: server_name CRLF sanitized + max_read_buf floored above max_body_bytes
+        let app_cfg = App.new()
+            .with_config(AppConfig {
+                server_name: "Bad\r\nX-Evil: 1"
+                max_body_bytes: 200000u64
+                max_read_buf: 65536u64
+                ..AppConfig {}
+            })
+            .static_text("/x", "ok")
+        let r_cfg = app_cfg.test_get("/x")
+        assert r_cfg.raw.contains("Server: Aortix\r\n") && !r_cfg.raw.contains("X-Evil")
+        assert app_cfg.config.max_read_buf >= 208192u64
+
+        // F8: fast_statics does not shadow earlier .get on the same path
+        let app_dup = App.new()
+            .get("/dup") { _ => text("dynamic-first") }
+            .static_text("/dup", "static-second")
+        assert app_dup.test_get("/dup").body == "dynamic-first"
+
+        // F10: CORS adds Vary: Origin when allow_origin != "*"
+        let app_cors = App.new()
+            .with_cors(CorsConfig { allow_origin: "https://example.com", ..CorsConfig {} })
+            .static_text("/c", "ok")
+        assert app_cors.test_get("/c").raw.contains("Vary: Origin\r\n")
+        assert app_cors.test_method("OPTIONS", "/c", "").raw.contains("Vary: Origin\r\n")
+    }
+}
+
+test "Track A security hardening: redirect CRLF, tchar header names, file size cap, root containment" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, HostHandler.None, AccessLogger.None } {
+        std.sys.Fs.make_dir_all("pub")?
+        std.sys.Fs.make_dir_all("pub_secret")?
+        std.sys.write_text("pub/small.txt", "tiny")?
+        std.sys.write_text("pub/big.txt", "0123456789abcdef0123456789")?
+        std.sys.write_text("pub_secret/key.txt", "top-secret")?
+
+        let app = App.new()
+            .with_config(AppConfig {
+                max_static_file_bytes: 8u64
+                ..AppConfig {}
+            })
+            .static_dir("/assets", "pub")
+            .get("/redir-ok") { _ => redirect("/home", 302u16) }
+            .get("/redir-crlf") { _ => redirect("/home\r\nSet-Cookie: evil=1", 302u16) }
+            .get("/hdrs") { _ =>
+                text("ok")
+                    .with_header("Bad Name", "1")
+                    .with_header("X:Inject", "1")
+                    .with_header("X-Valid_1.0", "yes")
+            }
+            .get("/prefix-escape") { _ => file_in("pub", "pub_secret/key.txt", "text/plain") }
+
+        let rok = app.test_get("/redir-ok")
+        assert rok.status == 302u16 && rok.raw.contains("Location: /home\r\n")
+
+        let rcrlf = app.test_get("/redir-crlf")
+        assert rcrlf.status == 400u16
+        assert !rcrlf.raw.contains("Set-Cookie:")
+        assert !rcrlf.raw.contains("Location:")
+
+        let rh = app.test_get("/hdrs")
+        assert rh.status == 200u16
+        assert rh.raw.contains("X-Valid_1.0: yes\r\n")
+        assert !rh.raw.contains("Bad Name")
+        assert !rh.raw.contains("X:Inject")
+
+        assert app.test_get("/assets/small.txt").status == 200u16
+        assert app.test_get("/assets/big.txt").status == 413u16
+        assert app.test_get("/prefix-escape").status == 403u16
+    }
+}
+
+layer RecordingLogger: AccessLogger {
+    fn log(entry: LogEntry) {
+        assert entry.status > 0u16
+    }
+}
+
+test "v0.1.0 DX pack: scoped group middleware, 405 auth guard, fast_static preserved, ETag/304, form, headers_all, AccessLogger" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, HostHandler.None, RecordingLogger } {
+        std.sys.Fs.make_dir_all("web")?
+        std.sys.write_text("web/hi.txt", "hello")?
+
+        let app = App.new()
+            .static_text("/plaintext", "Hello, World!")
+            .static_dir("/assets", "web")
+            .get("/public") { _ => text("open") }
+            .get("/api/admin2/open") { _ => text("sibling-open") }
+            .post("/form") { ctx =>
+                let u = ctx.form("user") ?? ""
+                let r = ctx.form_or("role", "guest")
+                text("$u:$r")
+            }
+            .get("/multi-hdr") { ctx =>
+                let vals = ctx.headers_all("x-tag")
+                let n = vals.len()
+                let first = if n > 0u64 { vals[0u64] } else { "" }
+                let second = if n > 1u64 { vals[1u64] } else { "" }
+                text("$n:$first,$second")
+            }
+            .group("/api/admin") { move g =>
+                g.before { mut ctx =>
+                    if ctx.header("x-api-key") is .Some(k) {
+                        if k == "secret" {
+                            ctx.set_local("admin", "yes")
+                            return .Next
+                        }
+                    }
+                    .Respond { res: unauthorized("admin key required") }
+                }
+                .after { _ctx, mut res =>
+                    res.add_header("X-Admin-Scope", "1")
+                }
+                .get("/stats") { ctx => text("stats:${ctx.local("admin") ?? ""}") }
+            }
+
+        app.compile()
+        assert app.fast_static_enabled
+        assert app.test_get("/plaintext").status == 200u16
+        assert app.test_get("/public").status == 200u16
+        assert app.test_get("/api/admin2/open").body == "sibling-open"
+
+        // Scoped auth protects Matched, 405, and 404 under /api/admin (no route enumeration)
+        let r_unauth_get = app.test_get("/api/admin/stats")
+        assert r_unauth_get.status == 401u16 && r_unauth_get.raw.contains("X-Admin-Scope: 1\r\n")
+        let r_unauth_post = app.test_method("POST", "/api/admin/stats", "")
+        assert r_unauth_post.status == 401u16
+        let r_unauth_404 = app.test_get("/api/admin/nope")
+        assert r_unauth_404.status == 401u16
+
+        // Authenticated GET succeeds; authenticated POST gets 405 + Allow + scoped after hook
+        let r_auth_ok = app.handle_raw("GET /api/admin/stats HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: secret\r\n\r\n")
+        assert r_auth_ok.status == 200u16 && r_auth_ok.body == "stats:yes" && r_auth_ok.raw.contains("X-Admin-Scope: 1\r\n")
+        let r_auth_405 = app.handle_raw("POST /api/admin/stats HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: secret\r\nContent-Length: 0\r\n\r\n")
+        assert r_auth_405.status == 405u16
+        assert r_auth_405.raw.contains("Allow: GET, HEAD\r\n")
+        assert r_auth_405.raw.contains("X-Admin-Scope: 1\r\n")
+
+        // Form parsing & headers_all
+        let r_form = app.test_post("/form", "user=John+Doe&role=dev%20ops")
+        assert r_form.status == 200u16 && r_form.body == "John Doe:dev ops"
+        let r_mh = app.handle_raw("GET /multi-hdr HTTP/1.1\r\nHost: localhost\r\nX-Tag: a\r\nX-Tag: b\r\n\r\n")
+        assert r_mh.status == 200u16 && r_mh.body == "2:a,b"
+
+        // ETag + 304 Not Modified (including weak ETag & MemFs same-length overwrite invalidation)
+        let r_et1 = app.test_get("/assets/hi.txt")
+        assert r_et1.status == 200u16 && r_et1.body == "hello"
+        let et1 = "\"1-0-5\""
+        assert r_et1.raw.contains("ETag: $et1\r\n")
+
+        let r_304 = app.handle_raw("GET /assets/hi.txt HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: $et1\r\n\r\n")
+        assert r_304.status == 304u16
+        assert r_304.raw.starts_with("HTTP/1.1 304 Not Modified\r\n")
+        assert !r_304.raw.contains("Content-Length:")
+        assert r_304.body.is_empty()
+
+        let r_304w = app.handle_raw("GET /assets/hi.txt HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: W/$et1\r\n\r\n")
+        assert r_304w.status == 304u16
+
+        std.sys.write_text("web/hi.txt", "world")?
+        let r_et2 = app.handle_raw("GET /assets/hi.txt HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: $et1\r\n\r\n")
+        assert r_et2.status == 200u16 && r_et2.body == "world"
+
+        // AccessLogger enabled via with_access_log()
+        let app_log = App.new().with_access_log().static_text("/ping", "pong")
+        let r_log = app_log.test_get("/ping")
+        assert r_log.status == 200u16 && r_log.body == "pong"
+    }
+}
+
+test "OpenAPI 3.1, Scalar docs, and automatic Schema 422 validation" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, HostHandler.None, AccessLogger.None } {
+        let create_schema = Schema.object()
+            .prop("title", Schema.string().min_len(1u64).max_len(80u64))
+            .optional("priority", Schema.integer().min_i64(1i64).max_i64(5i64))
+            .strict()
+
+        let app = App.new()
+            .with_openapi(OpenApiConfig {
+                title: "Tasks API"
+                version: "1.0.0"
+                description: "Validated REST API"
+                ..OpenApiConfig {}
+            })
+            .with_schema("CreateTask", move create_schema)
+            .with_api_key_auth("apiKey", "X-Api-Key")
+            .get("/internal") { _ => text("hidden") }
+            .hide_doc()
+            .get("/tasks/:id") { ctx => text(ctx.param_or("id", "")) }
+            .doc(
+                RouteDoc.new("Get task")
+                    .with_tag("tasks")
+                    .with_path_param("id", "Task ID", Schema.integer().min_i64(1i64))
+                    .with_response_text(200u16, "Task found")
+            )
+            .post("/tasks") { ctx => json_raw(ctx.body_str()).with_status(201u16) }
+            .doc(
+                RouteDoc.new("Create task")
+                    .with_tag("tasks")
+                    .with_security("apiKey")
+                    .with_body(Schema.ref_name("CreateTask"))
+                    .with_response(201u16, "Created", Schema.ref_name("CreateTask"))
+            )
+
+        // /openapi.json is pre-rendered valid OpenAPI 3.1.0 JSON
+        let r_spec = app.test_get("/openapi.json")
+        assert r_spec.status == 200u16
+        assert r_spec.raw.contains("Content-Type: application/json\r\n")
+        assert r_spec.body.contains(r#""openapi":"3.1.0""#)
+        assert r_spec.body.contains(r#""/tasks/{id}""#)
+        assert r_spec.body.contains(r#""/tasks""#)
+        assert !r_spec.body.contains(r#""/internal""#)
+        assert !r_spec.body.contains(r#""/openapi.json""#)
+        assert !r_spec.body.contains(r#""/docs""#)
+        assert r_spec.body.contains(r#""CreateTask""#)
+
+        // /docs serves modern Scalar API Reference HTML pointing to /openapi.json
+        let r_docs = app.test_get("/docs")
+        assert r_docs.status == 200u16
+        assert r_docs.raw.contains("Content-Type: text/html; charset=utf-8\r\n")
+        assert r_docs.body.contains("@scalar/api-reference")
+        assert r_docs.body.contains("Scalar.createApiReference('#app'")
+        assert r_docs.body.contains(r#""url":"/openapi.json""#)
+
+        // Valid payload passes schema middleware and reaches handler
+        let r_ok = app.test_post("/tasks", r#"{"title":"Ship OpenAPI","priority":1}"#)
+        assert r_ok.status == 201u16 && r_ok.body.contains("Ship OpenAPI")
+
+        // Invalid payload is rejected with 422 Unprocessable Entity before handler runs
+        let r_bad = app.test_post("/tasks", r#"{"title":"","priority":9,"extra":true}"#)
+        assert r_bad.status == 422u16
+        assert r_bad.body.contains("validation_failed")
+        assert r_bad.body.contains("title")
+        assert r_bad.body.contains("priority")
+        assert r_bad.body.contains("extra")
+
+        // Malformed JSON is rejected with 422
+        let r_mal = app.test_post("/tasks", "{broken")
+        assert r_mal.status == 422u16 && r_mal.body.contains("invalid JSON body")
+    }
+}
+
+test "interrogate v2 regressions F5-F9, F12, F14: zero-alloc preserved, 404/405 params clean, doc edge cases, reconfigure OpenAPI" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, HostHandler.None, AccessLogger.None } {
+        // F5: unvalidated dynamic route stays 0-alloc even when another route has a body validator
+        let app_z = App.new()
+            .with_config(AppConfig { server_name: "A", ..AppConfig {} })
+            .get("/plaintext") { _ => text("Hello, World!") }
+            .post("/tasks") { ctx => json_raw(ctx.body_str()) }
+            .doc(RouteDoc.new("Create").with_body(Schema.object().prop("title", Schema.string().min_len(1u64))))
+        app_z.compile()
+        app_z.refresh_date(784111777i64)
+        let p_z: Vec<ParamSpan> = Vec.with_capacity<ParamSpan>(8u64)
+        let sc_z = CtxScratch.new()
+        let out_z = std.bytes.Bytes.with_capacity(4096u64)
+        let req_z: [u8] = "GET /plaintext HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nUser-Agent: oha/1.14.0\r\nAccept: */*\r\n\r\n"
+        assert dynamic_fast_path_zero_alloc(app_z, req_z, mut p_z, mut sc_z, mut out_z) == 1u64
+
+        // F6: 404 and 405 never leak partial-match params
+        let app_p = App.new()
+            .post("/users/:id") { ctx => text(ctx.param_or("id", "NONE")) }
+            .get("/users/:secret/settings") { ctx => text(ctx.param_or("secret", "NONE")) }
+            .after { ctx, mut res => res.add_header("X-Secret", ctx.param_or("secret", "NONE")) }
+            .on_not_found { ctx => not_found("secret=${ctx.param_or("secret", "NONE")}") }
+        let r404 = app_p.test_get("/users/admin/missing")
+        assert r404.status == 404u16 && r404.body == "secret=NONE"
+        let r405 = app_p.test_method("DELETE", "/users/42", "")
+        assert r405.status == 405u16 && r405.raw.contains("X-Secret: NONE\r\n")
+
+        // F7: optional body, non-JSON content type, doc_only override, and HEAD skip JSON 422
+        let app_v = App.new()
+            .post("/opt") { _ => text("ok") }
+            .doc(RouteDoc {
+                summary: "Optional body"
+                request_body: .Some(Schema.object().prop("a", Schema.string()))
+                request_required: false
+                ..RouteDoc {}
+            })
+            .post("/plain") { ctx => text(ctx.body_str()) }
+            .doc(RouteDoc {
+                summary: "Plain text"
+                request_body: .Some(Schema.string())
+                request_content_type: "text/plain"
+                ..RouteDoc {}
+            })
+            .post("/override") { _ => text("ok") }
+            .doc(RouteDoc.new("v1").with_body(Schema.object().prop("a", Schema.string())))
+            .doc(RouteDoc.new("v2").with_body_doc_only(Schema.object().prop("a", Schema.string())))
+            .get("/getbody") { _ => text("ok") }
+            .doc(RouteDoc.new("get").with_body(Schema.object().prop("a", Schema.string())))
+        assert app_v.test_post("/opt", "").status == 200u16
+        assert app_v.test_post("/plain", "hello raw text").status == 200u16
+        assert app_v.test_post("/override", "not-json").status == 200u16
+        assert app_v.test_method("HEAD", "/getbody", "").status == 200u16
+
+        // F8: .doc() / .hide_doc() after .static_dir() never hijacks earlier route
+        let app_sd = App.new()
+            .with_openapi(OpenApiConfig { title: "SD", version: "1.0.0", ..OpenApiConfig {} })
+            .get("/health") { _ => text("ok") }
+            .static_dir("/assets", "pub")
+            .doc(RouteDoc.new("Assets").with_body(Schema.object().prop("x", Schema.string())))
+            .hide_doc()
+        assert app_sd.test_get("/health").status == 200u16
+        assert app_sd.test_get("/openapi.json").body.contains("/health")
+
+        // F9: adding routes after compile + reconfiguring OpenAPI updates paths & disables docs
+        let app_re = App.new()
+            .with_openapi(OpenApiConfig { title: "V1", version: "1.0.0", ..OpenApiConfig {} })
+            .with_schema("Item", Schema.object().prop("name", Schema.string().min_len(10u64)))
+            .with_schema("Item", Schema.object().prop("name", Schema.string().min_len(1u64)))
+            .get("/first") { _ => text("1") }
+            .post("/items") { _ => text("ok") }
+            .doc(RouteDoc.new("Create").with_body(Schema.ref_name("Item")))
+        assert app_re.test_get("/openapi.json").status == 200u16
+        // F12: upserted schema agrees between runtime and OpenAPI
+        assert app_re.test_post("/items", r#"{"name":"abc"}"#).status == 200u16
+        let app_re2 = app_re
+            .get("/second") { _ => text("2") }
+            .with_openapi(OpenApiConfig {
+                title: "V2"
+                version: "2.0.0"
+                spec_path: "/api/spec.json"
+                docs_path: "/api/docs"
+                enable_docs: false
+                ..OpenApiConfig {}
+            })
+        assert app_re2.test_get("/openapi.json").status == 404u16
+        assert app_re2.test_get("/docs").status == 404u16
+        let r_new_spec = app_re2.test_get("/api/spec.json")
+        assert r_new_spec.status == 200u16 && r_new_spec.body.contains("V2") && r_new_spec.body.contains("/second")
+        assert app_re2.test_get("/api/docs").status == 404u16
+
+        // F14: enabling OpenAPI does not push 7-8 user static routes off fast_static_enabled
+        let app_fs = App.new()
+            .with_openapi(OpenApiConfig { title: "Fast", version: "1.0.0", ..OpenApiConfig {} })
+            .static_text("/s1", "1")
+            .static_text("/s2", "2")
+            .static_text("/s3", "3")
+            .static_text("/s4", "4")
+            .static_text("/s5", "5")
+            .static_text("/s6", "6")
+            .static_text("/s7", "7")
+            .static_text("/s8", "8")
+        app_fs.compile()
+        assert app_fs.fast_static_enabled
+        assert app_fs.test_get("/openapi.json").status == 200u16
+        assert app_fs.test_get("/docs").status == 200u16
+    }
+}

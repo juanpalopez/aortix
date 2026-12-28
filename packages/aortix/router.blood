@@ -1,0 +1,383 @@
+namespace aortix
+
+@derive(Copy, std.Eq)
+pub enum SegKind {
+    Literal
+    Param
+    Wildcard
+}
+
+pub struct RouteSeg {
+    pub kind: SegKind
+    pub text: str
+}
+
+pub struct ParamSpan {
+    pub name: str
+    pub start: u64
+    pub end: u64
+}
+
+const NO_ROUTE: u32 = 4294967295u32
+
+@derive(Copy, std.Eq)
+pub struct ExactSlot {
+    pub get_id: u32
+    pub post_id: u32
+    pub put_id: u32
+    pub patch_id: u32
+    pub delete_id: u32
+    pub head_id: u32
+    pub options_id: u32
+    pub other_id: u32
+    pub allow_mask: u8
+}
+
+priv fn ExactSlot.empty() -> ExactSlot {
+    ExactSlot {
+        get_id: NO_ROUTE
+        post_id: NO_ROUTE
+        put_id: NO_ROUTE
+        patch_id: NO_ROUTE
+        delete_id: NO_ROUTE
+        head_id: NO_ROUTE
+        options_id: NO_ROUTE
+        other_id: NO_ROUTE
+        allow_mask: 0u8
+    }
+}
+
+priv fn ExactSlot.with_route(s: ExactSlot, method: Method, route_id: u64) -> ExactSlot {
+    let rid = route_id.to_u32()
+    let out = s
+    out.allow_mask = out.allow_mask | method.bit()
+    match method {
+        .Get => {
+            if out.get_id == NO_ROUTE { out.get_id = rid }
+        }
+        .Post => {
+            if out.post_id == NO_ROUTE { out.post_id = rid }
+        }
+        .Put => {
+            if out.put_id == NO_ROUTE { out.put_id = rid }
+        }
+        .Patch => {
+            if out.patch_id == NO_ROUTE { out.patch_id = rid }
+        }
+        .Delete => {
+            if out.delete_id == NO_ROUTE { out.delete_id = rid }
+        }
+        .Head => {
+            if out.head_id == NO_ROUTE { out.head_id = rid }
+        }
+        .Options => {
+            if out.options_id == NO_ROUTE { out.options_id = rid }
+        }
+        .Other => {
+            if out.other_id == NO_ROUTE { out.other_id = rid }
+        }
+    }
+    out
+}
+
+pub struct PatternEntry {
+    pub method: Method
+    pub route_id: u64
+    pub segs: Vec<RouteSeg>
+}
+
+@derive(Copy, std.Eq)
+pub enum RouteMatch {
+    Matched { route_id: u64, head_fallback: bool }
+    MethodNotAllowed { allow_mask: u8 }
+    NotFound
+}
+
+pub struct Router {
+    pub exact_index: Map<Vec<u8>, ExactSlot>
+    pub patterns: Vec<PatternEntry>
+}
+
+pub fn Router.new() -> Router {
+    Router {
+        exact_index: Map.new<Vec<u8>, ExactSlot>()
+        patterns: []
+    }
+}
+
+priv fn is_dynamic_pattern(pattern: str) -> bool {
+    let b: [u8] = pattern
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 58u8 || b[i] == 42u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn parse_segments(pattern: str) -> Vec<RouteSeg> {
+    let out: Vec<RouteSeg> = []
+    let b: [u8] = pattern
+    let len = b.len()
+    let i: u64 = 0u64
+    while i < len {
+        while i < len && b[i] == 47u8 {
+            i += 1u64
+        }
+        if i >= len {
+            break
+        }
+        let seg_start = i
+        while i < len && b[i] != 47u8 {
+            i += 1u64
+        }
+        let seg_end = i
+        if b[seg_start] == 58u8 && seg_end > seg_start + 1u64 {
+            let name = std.text.from_utf8_slice(b[seg_start + 1u64..seg_end]) ?? ""
+            out.push(RouteSeg { kind: .Param, text: name })
+        } else if b[seg_start] == 42u8 {
+            let name = if seg_end > seg_start + 1u64 {
+                std.text.from_utf8_slice(b[seg_start + 1u64..seg_end]) ?? "wildcard"
+            } else {
+                "wildcard"
+            }
+            out.push(RouteSeg { kind: .Wildcard, text: name })
+            break
+        } else {
+            let lit = std.text.from_utf8_slice(b[seg_start..seg_end]) ?? ""
+            out.push(RouteSeg { kind: .Literal, text: lit })
+        }
+    }
+    out
+}
+
+pub fn Router.add(mut r: Router, method: Method, pattern: str, route_id: u64) {
+    if !is_dynamic_pattern(pattern) {
+        let key = std.bytes.of_str(pattern)
+        let cur = match r.exact_index.index_of_slice_opt(key.view_of()) {
+            .Some(slot) => r.exact_index.values_view()[slot]
+            .None => ExactSlot.empty()
+        }
+        r.exact_index.insert(move key, cur.with_route(method, route_id))
+    } else {
+        r.patterns.push(PatternEntry {
+            method: method
+            route_id: route_id
+            segs: parse_segments(pattern)
+        })
+    }
+}
+
+@inline(never)
+priv fn match_pattern(
+    segs: [RouteSeg],
+    data: [u8],
+    path: Span,
+    mut params: Vec<ParamSpan>,
+) -> bool {
+    params.clear()
+    let i = path.start
+    let end = path.end
+    let si: u64 = 0u64
+    let n_segs = segs.len()
+
+    while si < n_segs {
+        if i >= end || data[i] != 47u8 {
+            params.clear()
+            return false
+        }
+        i += 1u64
+        let seg = segs[si]
+        match seg.kind {
+            .Wildcard => {
+                params.push(ParamSpan {
+                    name: seg.text.clone()
+                    start: i
+                    end: end
+                })
+                return true
+            }
+            .Param => {
+                if i >= end || data[i] == 47u8 {
+                    params.clear()
+                    return false
+                }
+                let p_start = i
+                while i < end && data[i] != 47u8 {
+                    i += 1u64
+                }
+                params.push(ParamSpan {
+                    name: seg.text.clone()
+                    start: p_start
+                    end: i
+                })
+            }
+            .Literal => {
+                if i >= end || data[i] == 47u8 {
+                    params.clear()
+                    return false
+                }
+                let p_start = i
+                while i < end && data[i] != 47u8 {
+                    i += 1u64
+                }
+                let lit_b: [u8] = seg.text
+                if !eq_bytes(data, p_start, i, lit_b) {
+                    params.clear()
+                    return false
+                }
+            }
+        }
+        si += 1u64
+    }
+    if i != end {
+        params.clear()
+        return false
+    }
+    true
+}
+
+@inline(never)
+priv fn lookup_patterns(
+    r: Router,
+    method: Method,
+    data: [u8],
+    path: Span,
+    mut params: Vec<ParamSpan>,
+    initial_allow: u8,
+) -> RouteMatch {
+    let allow_mask = initial_allow
+    let pi: u64 = 0u64
+    let pat_head_id: Option<u64> = .None
+    while pi < r.patterns.len() {
+        let p = r.patterns[pi]
+        if match_pattern(p.segs.view_of(), data, path, mut params) {
+            allow_mask = allow_mask | p.method.bit()
+            if p.method == method {
+                return .Matched { route_id: p.route_id, head_fallback: false }
+            }
+            if method == .Head && p.method == .Get && pat_head_id.is_none() {
+                pat_head_id = .Some(p.route_id)
+            }
+        }
+        pi += 1u64
+    }
+
+    if pat_head_id is .Some(rid) {
+        let pj: u64 = 0u64
+        while pj < r.patterns.len() {
+            if r.patterns[pj].route_id == rid {
+                let _ = match_pattern(r.patterns[pj].segs.view_of(), data, path, mut params)
+                break
+            }
+            pj += 1u64
+        }
+        return .Matched { route_id: rid, head_fallback: true }
+    }
+
+    if allow_mask != 0u8 {
+        params.clear()
+        return .MethodNotAllowed { allow_mask: allow_mask }
+    }
+    params.clear()
+    .NotFound
+}
+
+@inline
+pub fn Router.lookup(
+    r: Router,
+    method: Method,
+    data: [u8],
+    path: Span,
+    mut params: Vec<ParamSpan>,
+) -> RouteMatch {
+    if !params.is_empty() {
+        params.clear()
+    }
+    let allow_mask: u8 = 0u8
+
+    let path_slice = data[path.start..path.end]
+    if r.exact_index.index_of_slice_opt(path_slice) is .Some(slot_idx) {
+        let slot = r.exact_index.values_view()[slot_idx]
+        let matched_id = match method {
+            .Get => slot.get_id
+            .Post => slot.post_id
+            .Put => slot.put_id
+            .Patch => slot.patch_id
+            .Delete => slot.delete_id
+            .Head => slot.head_id
+            .Options => slot.options_id
+            .Other => slot.other_id
+        }
+        if matched_id != NO_ROUTE {
+            return .Matched { route_id: matched_id.to_u64(), head_fallback: false }
+        }
+        if method == .Head && slot.get_id != NO_ROUTE {
+            return .Matched { route_id: slot.get_id.to_u64(), head_fallback: true }
+        }
+        allow_mask = slot.allow_mask
+    }
+
+    if !r.patterns.is_empty() {
+        return lookup_patterns(r, method, data, path, mut params, allow_mask)
+    }
+
+    if allow_mask != 0u8 {
+        params.clear()
+        return .MethodNotAllowed { allow_mask: allow_mask }
+    }
+    params.clear()
+    .NotFound
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lookup_exact_zero_alloc(r: Router, data: [u8], path: Span, mut params: Vec<ParamSpan>) -> RouteMatch {
+    r.lookup(.Get, data, path, mut params)
+}
+
+test "router matches exact, params, wildcard, HEAD fallback, 405, and zero-alloc exact lookup" {
+    let r = Router.new()
+    r.add(.Get, "/plaintext", 1u64)
+    r.add(.Post, "/users", 2u64)
+    r.add(.Get, "/users/:id/posts/:post_id", 3u64)
+    r.add(.Get, "/files/*path", 4u64)
+
+    let params: Vec<ParamSpan> = Vec.with_capacity<ParamSpan>(8u64)
+    let d1: [u8] = "/plaintext"
+    assert lookup_exact_zero_alloc(r, d1, Span { start: 0u64, end: d1.len() }, mut params)
+        == .Matched { route_id: 1u64, head_fallback: false }
+    assert r.lookup(.Head, d1, Span { start: 0u64, end: d1.len() }, mut params)
+        == .Matched { route_id: 1u64, head_fallback: true }
+    assert r.lookup(.Post, d1, Span { start: 0u64, end: d1.len() }, mut params)
+        == .MethodNotAllowed { allow_mask: 1u8 }
+
+    let d2: [u8] = "/users/42/posts/99"
+    assert r.lookup(.Get, d2, Span { start: 0u64, end: d2.len() }, mut params)
+        == .Matched { route_id: 3u64, head_fallback: false }
+    assert params.len() == 2u64
+    assert params[0u64].name == "id"
+    assert eq_bytes(d2, params[0u64].start, params[0u64].end, "42")
+    assert params[1u64].name == "post_id"
+    assert eq_bytes(d2, params[1u64].start, params[1u64].end, "99")
+
+    let d3: [u8] = "/files/a/b/c.txt"
+    assert r.lookup(.Get, d3, Span { start: 0u64, end: d3.len() }, mut params)
+        == .Matched { route_id: 4u64, head_fallback: false }
+    assert params.len() == 1u64
+    assert params[0u64].name == "path"
+    assert eq_bytes(d3, params[0u64].start, params[0u64].end, "a/b/c.txt")
+
+    let d4: [u8] = "/nope"
+    assert r.lookup(.Get, d4, Span { start: 0u64, end: d4.len() }, mut params) == .NotFound
+
+    // Strict slash consistency: trailing slash and double slash do not match single-segment patterns
+    let d5: [u8] = "/users/42/posts/99/"
+    assert r.lookup(.Get, d5, Span { start: 0u64, end: d5.len() }, mut params) == .NotFound
+    let d6: [u8] = "/users//42/posts/99"
+    assert r.lookup(.Get, d6, Span { start: 0u64, end: d6.len() }, mut params) == .NotFound
+    let d7: [u8] = "/files/"
+    assert r.lookup(.Get, d7, Span { start: 0u64, end: d7.len() }, mut params)
+        == .Matched { route_id: 4u64, head_fallback: false }
+}

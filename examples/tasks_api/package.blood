@@ -1,0 +1,8 @@
+Package {
+    name: "aortix_tasks_api"
+    version: "0.1.0"
+    entry: "aortix_tasks_api.main"
+    deps: [
+        Dep { name: "aortix", caps: [.Fs, .Net, .Clock, .Stdio, .Scheduler, .Process] }
+    ]
+}

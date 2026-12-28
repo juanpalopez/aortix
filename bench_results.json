@@ -1,0 +1,237 @@
+{
+  "meta": {
+    "uptime_start": "14:20  up 5 days, 13:04, 3 users, load averages: 2.31 3.31 3.35",
+    "cpu": "Apple M2",
+    "rounds": 5,
+    "secs_per_run": 2,
+    "versions": {
+      "blood": "blood 0.0.26 (#26b18274, store vintage #33f2e756)",
+      "aortix": "0.1.0",
+      "blood_pkg_http": "0.0.26 (first-party)",
+      "blust": "v0.4.0"
+    },
+    "aortix_bin_bytes": 981363,
+    "blood_raw_bin_bytes": 501415,
+    "uptime_end": "14:24  up 5 days, 13:08, 3 users, load averages: 5.70 4.16 3.66"
+  },
+  "scenarios": {
+    "pipe16_1w": {
+      "blood_raw": {
+        "median": 3753083.4,
+        "min": 3696694.2,
+        "max": 3775933.7,
+        "runs": [
+          3752193.2,
+          3775933.7,
+          3768267.9,
+          3696694.2,
+          3753083.4
+        ],
+        "total_ok": 37655136,
+        "total_err": 0,
+        "srv_cpu_med": 99.3,
+        "cli_cpu_med": 165.5,
+        "srv_rss_mb": 6.078125,
+        "resp_len": 126,
+        "server_saturated": true
+      },
+      "aortix_static": {
+        "median": 3734750.0,
+        "min": 3729168.6,
+        "max": 3738203.1,
+        "runs": [
+          3733131.9,
+          3734750.0,
+          3729168.6,
+          3735329.3,
+          3738203.1
+        ],
+        "total_ok": 37474800,
+        "total_err": 0,
+        "srv_cpu_med": 98.8,
+        "cli_cpu_med": 163.9,
+        "srv_rss_mb": 2.296875,
+        "resp_len": 126,
+        "server_saturated": true
+      },
+      "aortix_dynamic": {
+        "median": 3214899.0,
+        "min": 3202748.0,
+        "max": 3222843.5,
+        "runs": [
+          3221632.3,
+          3214899.0,
+          3222843.5,
+          3208631.1,
+          3202748.0
+        ],
+        "total_ok": 32265552,
+        "total_err": 0,
+        "srv_cpu_med": 98.7,
+        "cli_cpu_med": 144.8,
+        "srv_rss_mb": 2.265625,
+        "resp_len": 126,
+        "server_saturated": true
+      },
+      "blood_pkg_http": {
+        "median": 2508107.5,
+        "min": 2496041.8,
+        "max": 2531305.9,
+        "runs": [
+          2501843.5,
+          2496041.8,
+          2531305.9,
+          2508107.5,
+          2520814.8
+        ],
+        "total_ok": 25223680,
+        "total_err": 0,
+        "srv_cpu_med": 98.8,
+        "cli_cpu_med": 130.1,
+        "srv_rss_mb": 1.984375,
+        "resp_len": 126,
+        "server_saturated": true
+      },
+      "blood_blust": {
+        "median": 1507733.3,
+        "min": 1498151.5,
+        "max": 1514802.8,
+        "runs": [
+          1514115.7,
+          1514802.8,
+          1507733.3,
+          1500777.3,
+          1498151.5
+        ],
+        "total_ok": 15083376,
+        "total_err": 0,
+        "srv_cpu_med": 97.2,
+        "cli_cpu_med": 100.7,
+        "srv_rss_mb": 2.03125,
+        "resp_len": 126,
+        "server_saturated": true
+      }
+    },
+    "oha_ka_1w": {
+      "blood_raw": {
+        "median": 189727.6558339345,
+        "min": 188189.5383317843,
+        "max": 190659.25439307844,
+        "runs": [
+          189036.99368884336,
+          189727.6558339345,
+          190659.25439307844,
+          188189.5383317843,
+          190619.16533861132
+        ],
+        "total_ok": 1898339,
+        "total_err": 0,
+        "srv_cpu_med": 91.4,
+        "cli_cpu_med": 391.4,
+        "srv_rss_mb": 6.09375,
+        "resp_len": 126,
+        "server_saturated": true,
+        "p50_ms_med": 0.279458,
+        "p99_ms_med": 0.5706659999999999
+      },
+      "aortix_static": {
+        "median": 185811.6525125336,
+        "min": 183227.58672356154,
+        "max": 187726.66230702848,
+        "runs": [
+          187681.67556274735,
+          187726.66230702848,
+          185811.6525125336,
+          183227.58672356154,
+          185538.82632981063
+        ],
+        "total_ok": 1862023,
+        "total_err": 0,
+        "srv_cpu_med": 90.7,
+        "cli_cpu_med": 391.0,
+        "srv_rss_mb": 2.296875,
+        "resp_len": 126,
+        "server_saturated": true,
+        "p50_ms_med": 0.28350000000000003,
+        "p99_ms_med": 0.6128750000000001
+      },
+      "aortix_dynamic": {
+        "median": 185854.67080339507,
+        "min": 178247.90446474747,
+        "max": 186761.63763933143,
+        "runs": [
+          186004.27703726996,
+          186761.63763933143,
+          185854.67080339507,
+          178247.90446474747,
+          179672.1073107889
+        ],
+        "total_ok": 1835104,
+        "total_err": 0,
+        "srv_cpu_med": 90.8,
+        "cli_cpu_med": 385.3,
+        "srv_rss_mb": 2.265625,
+        "resp_len": 126,
+        "server_saturated": true,
+        "p50_ms_med": 0.28487500000000004,
+        "p99_ms_med": 0.610625
+      },
+      "blood_pkg_http": {
+        "median": 180469.46218204408,
+        "min": 166175.04931935563,
+        "max": 182592.88351901103,
+        "runs": [
+          182592.88351901103,
+          180469.46218204408,
+          180084.70272333984,
+          181421.2274445168,
+          166175.04931935563
+        ],
+        "total_ok": 1784328,
+        "total_err": 0,
+        "srv_cpu_med": 90.6,
+        "cli_cpu_med": 374.8,
+        "srv_rss_mb": 2.0,
+        "resp_len": 126,
+        "server_saturated": true,
+        "p50_ms_med": 0.294042,
+        "p99_ms_med": 0.628083
+      },
+      "blood_blust": {
+        "median": 170800.6670997414,
+        "min": 169055.8526657911,
+        "max": 171341.05745683255,
+        "runs": [
+          169509.89563288697,
+          170800.6670997414,
+          171341.05745683255,
+          171266.7140449339,
+          169055.8526657911
+        ],
+        "total_ok": 1705900,
+        "total_err": 0,
+        "srv_cpu_med": 85.8,
+        "cli_cpu_med": 344.8,
+        "srv_rss_mb": 2.015625,
+        "resp_len": 126,
+        "server_saturated": true,
+        "p50_ms_med": 0.315875,
+        "p99_ms_med": 0.673
+      }
+    }
+  },
+  "thermal_drift": {
+    "pipe16_1w": {
+      "detected": false,
+      "median_drop_pct": -0.02,
+      "affected_targets": 0,
+      "total_targets": 5
+    },
+    "oha_ka_1w": {
+      "detected": false,
+      "median_drop_pct": 1.14,
+      "affected_targets": 1,
+      "total_targets": 5
+    }
+  }
+}

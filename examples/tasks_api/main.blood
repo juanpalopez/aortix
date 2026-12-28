@@ -1,0 +1,369 @@
+namespace aortix_tasks_api
+
+@derive(std.Json, std.Eq)
+struct TaskItem {
+    pub id: u64
+    pub title: str
+    pub done: bool
+}
+
+@derive(std.Json)
+struct TaskDb {
+    pub next_id: u64 = 1u64
+    pub tasks: Vec<TaskItem>
+}
+
+@derive(std.Json)
+struct TaskListResp {
+    pub tasks: Vec<TaskItem>
+}
+
+@derive(std.Json)
+struct CreateTaskReq {
+    pub title: str
+}
+
+@derive(std.Json)
+struct ReplaceTaskReq {
+    pub title: str
+    pub done: bool
+}
+
+@derive(std.Json)
+struct PatchTaskReq {
+    pub title: Option<str> = .None
+    pub done: Option<bool> = .None
+}
+
+const TAG_LIST: u64 = 1u64
+const TAG_CREATE: u64 = 2u64
+const TAG_GET: u64 = 3u64
+const TAG_PUT: u64 = 4u64
+const TAG_PATCH: u64 = 5u64
+const TAG_DELETE: u64 = 6u64
+
+priv fn load_db(db_path: str) -> TaskDb needs { std.sys.Fs } fails { aortix.HttpError } {
+    let raw = std.sys.Fs.read_text(db_path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound {
+                return TaskDb { next_id: 1u64, tasks: [] }
+            }
+            fail .Internal { msg: "failed to read task db" }
+        }
+        std.Malformed { .. } => {
+            fail .Internal { msg: "corrupt task db utf8" }
+        }
+    }
+    match aortix.parse_json<TaskDb>(raw) {
+        .Ok(db) => db
+        .Err(_) => fail .Internal { msg: "corrupt task db json" }
+    }
+}
+
+priv fn save_db(db_path: str, db: TaskDb) needs { std.sys.Fs } fails { aortix.HttpError } {
+    let encoded = std.json.encode(db)
+    let bytes: [u8] = encoded
+    std.sys.Fs.write_atomic(db_path, bytes) catch {
+        std.sys.IoError { .. } => fail .Internal { msg: "failed to persist task db" }
+    }
+}
+
+priv fn find_task_idx(tasks: [TaskItem], id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < tasks.len() {
+        if tasks[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+layer TasksHost(db_path: str): aortix.HostHandler needs { std.sys.Fs } {
+    fn handle(tag: u64, ctx: aortix.HostCtx) -> aortix.Res fails { aortix.HttpError } {
+        if tag == TAG_LIST {
+            let db = load_db(db_path)?
+            let done_filter = ctx.query("done")
+            let q_filter = ctx.query_decoded("q") ?? ""
+            let out: Vec<TaskItem> = []
+            let i: u64 = 0u64
+            while i < db.tasks.len() {
+                let item = db.tasks[i]
+                let keep_done = match done_filter {
+                    .Some(v) => {
+                        if v == "true" {
+                            item.done
+                        } else if v == "false" {
+                            !item.done
+                        } else {
+                            true
+                        }
+                    }
+                    .None => true
+                }
+                let keep_q = q_filter.is_empty() || item.title.contains(q_filter)
+                if keep_done && keep_q {
+                    out.push(item.clone())
+                }
+                i += 1u64
+            }
+            return aortix.json(TaskListResp { tasks: out })
+        }
+        if tag == TAG_CREATE {
+            let req = match ctx.json<CreateTaskReq>() {
+                .Ok(v) => v
+                .Err(_) => fail .BadRequest { msg: "invalid json body" }
+            }
+            if req.title.is_empty() {
+                fail .BadRequest { msg: "title cannot be empty" }
+            }
+            let db = load_db(db_path)?
+            let id = db.next_id
+            db.next_id += 1u64
+            let item = TaskItem { id: id, title: req.title.clone(), done: false }
+            db.tasks.push(item.clone())
+            save_db(db_path, db)?
+            return aortix.json(item).with_status(201u16)
+        }
+        if tag == TAG_GET {
+            let .Some(id) = ctx.param_u64("id") else {
+                fail .BadRequest { msg: "invalid task id" }
+            }
+            let db = load_db(db_path)?
+            let .Some(idx) = find_task_idx(db.tasks.view_of(), id) else {
+                fail .NotFound { msg: "task not found" }
+            }
+            return aortix.json(db.tasks[idx])
+        }
+        if tag == TAG_PUT {
+            let .Some(id) = ctx.param_u64("id") else {
+                fail .BadRequest { msg: "invalid task id" }
+            }
+            let req = match ctx.json<ReplaceTaskReq>() {
+                .Ok(v) => v
+                .Err(_) => fail .BadRequest { msg: "invalid json body" }
+            }
+            if req.title.is_empty() {
+                fail .BadRequest { msg: "title cannot be empty" }
+            }
+            let db = load_db(db_path)?
+            let .Some(idx) = find_task_idx(db.tasks.view_of(), id) else {
+                fail .NotFound { msg: "task not found" }
+            }
+            db.tasks[idx].title = req.title.clone()
+            db.tasks[idx].done = req.done
+            let updated = db.tasks[idx].clone()
+            save_db(db_path, db)?
+            return aortix.json(updated)
+        }
+        if tag == TAG_PATCH {
+            let .Some(id) = ctx.param_u64("id") else {
+                fail .BadRequest { msg: "invalid task id" }
+            }
+            let req = match ctx.json<PatchTaskReq>() {
+                .Ok(v) => v
+                .Err(_) => fail .BadRequest { msg: "invalid json body" }
+            }
+            let db = load_db(db_path)?
+            let .Some(idx) = find_task_idx(db.tasks.view_of(), id) else {
+                fail .NotFound { msg: "task not found" }
+            }
+            if req.title is .Some(t) {
+                if t.is_empty() {
+                    fail .BadRequest { msg: "title cannot be empty" }
+                }
+                db.tasks[idx].title = t.clone()
+            }
+            if req.done is .Some(d) {
+                db.tasks[idx].done = d
+            }
+            let updated = db.tasks[idx].clone()
+            save_db(db_path, db)?
+            return aortix.json(updated)
+        }
+        if tag == TAG_DELETE {
+            let .Some(id) = ctx.param_u64("id") else {
+                fail .BadRequest { msg: "invalid task id" }
+            }
+            let db = load_db(db_path)?
+            let .Some(idx) = find_task_idx(db.tasks.view_of(), id) else {
+                fail .NotFound { msg: "task not found" }
+            }
+            let last = db.tasks.len() - 1u64
+            if idx != last {
+                db.tasks[idx] = db.tasks[last].clone()
+            }
+            let popped = try db.tasks.pop()
+            let _ = popped.is_ok()
+            save_db(db_path, db)?
+            return aortix.no_content()
+        }
+        fail .NotFound { msg: "unknown host route" }
+    }
+}
+
+priv fn build_tasks_app() -> aortix.App<()> {
+    let task_schema = aortix.Schema.object()
+        .prop("id", aortix.Schema.integer().min_i64(1i64))
+        .prop("title", aortix.Schema.string().min_len(1u64).max_len(200u64))
+        .prop("done", aortix.Schema.boolean())
+
+    let task_list_schema = aortix.Schema.object()
+        .prop("tasks", aortix.Schema.array(aortix.Schema.ref_name("Task")))
+
+    let create_task_schema = aortix.Schema.object()
+        .prop("title", aortix.Schema.string().min_len(1u64).max_len(200u64).example("Ship OpenAPI 3.1"))
+        .strict()
+
+    let replace_task_schema = aortix.Schema.object()
+        .prop("title", aortix.Schema.string().min_len(1u64).max_len(200u64))
+        .prop("done", aortix.Schema.boolean())
+        .strict()
+
+    let patch_task_schema = aortix.Schema.object()
+        .optional("title", aortix.Schema.string().min_len(1u64).max_len(200u64))
+        .optional("done", aortix.Schema.boolean())
+        .strict()
+
+    aortix.App.new()
+        .with_config(aortix.AppConfig {
+            server_name: "AortixTasks"
+            ..aortix.AppConfig {}
+        })
+        .with_cors(aortix.CorsConfig {
+            allow_origin: "*"
+            ..aortix.CorsConfig {}
+        })
+        .with_openapi(aortix.OpenApiConfig {
+            title: "Aortix Tasks API"
+            version: "1.0.0"
+            description: "REST CRUD API with atomic JSON persistence, Schema validation, and Scalar docs"
+            ..aortix.OpenApiConfig {}
+        })
+        .with_schema("Task", move task_schema)
+        .with_schema("TaskList", move task_list_schema)
+        .with_schema("CreateTask", move create_task_schema)
+        .with_schema("ReplaceTask", move replace_task_schema)
+        .with_schema("PatchTask", move patch_task_schema)
+        .static_json("/health", r#"{"ok":true,"service":"tasks_api"}"#)
+        .doc(aortix.RouteDoc.new("Health check").with_tag("system"))
+        .group("/api/v1") { move g =>
+            g.after { _ctx, mut res =>
+                res.add_header("X-API-Version", "1")
+            }
+            .host_get("/tasks", TAG_LIST)
+            .doc(
+                aortix.RouteDoc.new("List tasks")
+                    .with_tag("tasks")
+                    .with_query_param("done", "Filter by completion state", false, aortix.Schema.boolean())
+                    .with_query_param("q", "Substring filter on title", false, aortix.Schema.string())
+                    .with_response(200u16, "List of tasks", aortix.Schema.ref_name("TaskList"))
+            )
+            .host_post("/tasks", TAG_CREATE)
+            .doc(
+                aortix.RouteDoc.new("Create task")
+                    .with_tag("tasks")
+                    .with_body(aortix.Schema.ref_name("CreateTask"))
+                    .with_response(201u16, "Task created", aortix.Schema.ref_name("Task"))
+            )
+            .host_get("/tasks/:id", TAG_GET)
+            .doc(
+                aortix.RouteDoc.new("Get task by ID")
+                    .with_tag("tasks")
+                    .with_path_param("id", "Task ID", aortix.Schema.integer().min_i64(1i64))
+                    .with_response(200u16, "Task found", aortix.Schema.ref_name("Task"))
+            )
+            .host_put("/tasks/:id", TAG_PUT)
+            .doc(
+                aortix.RouteDoc.new("Replace task")
+                    .with_tag("tasks")
+                    .with_path_param("id", "Task ID", aortix.Schema.integer().min_i64(1i64))
+                    .with_body(aortix.Schema.ref_name("ReplaceTask"))
+                    .with_response(200u16, "Task replaced", aortix.Schema.ref_name("Task"))
+            )
+            .host_patch("/tasks/:id", TAG_PATCH)
+            .doc(
+                aortix.RouteDoc.new("Update task fields")
+                    .with_tag("tasks")
+                    .with_path_param("id", "Task ID", aortix.Schema.integer().min_i64(1i64))
+                    .with_body(aortix.Schema.ref_name("PatchTask"))
+                    .with_response(200u16, "Task updated", aortix.Schema.ref_name("Task"))
+            )
+            .host_delete("/tasks/:id", TAG_DELETE)
+            .doc(
+                aortix.RouteDoc.new("Delete task")
+                    .with_tag("tasks")
+                    .with_path_param("id", "Task ID", aortix.Schema.integer().min_i64(1i64))
+                    .with_response_empty(204u16, "Task deleted")
+            )
+        }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, aortix.AccessLogger.Stderr } {
+        let args = std.os.args()
+        let addr_str = if args.len() > 0u64 { args[0u64] } else { "127.0.0.1:8081" }
+        let db_path = if args.len() > 1u64 { args[1u64] } else { "tasks_db.json" }
+        provide { TasksHost(db_path) } {
+            let app = build_tasks_app().with_access_log()
+            try {
+                app.listen(addr_str)?
+                0u8
+            } catch {
+                std.sys.IoError { path, .. } => {
+                    std.sys.Stdio.eprintln("tasks_api io error: $path")
+                    1u8
+                }
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("tasks_api invalid address: $addr_str")
+                    2u8
+                }
+            }
+        }
+    }
+}
+
+test "tasks_api full CRUD with atomic JSON persistence on MemFs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, TasksHost("tasks.json"), aortix.AccessLogger.None } {
+        let app = build_tasks_app()
+
+        assert app.test_get("/health").status == 200u16
+        assert app.test_get("/api/v1/tasks").body == r#"{"tasks":[]}"#
+
+        // Create two tasks
+        let r1 = app.test_post("/api/v1/tasks", r#"{"title":"Ship v0.1.0"}"#)
+        assert r1.status == 201u16 && r1.body == r#"{"id":1,"title":"Ship v0.1.0","done":false}"#
+        assert r1.raw.contains("X-API-Version: 1\r\n")
+
+        let r2 = app.test_post("/api/v1/tasks", r#"{"title":"Write docs"}"#)
+        assert r2.status == 201u16 && r2.body.contains("\"id\":2")
+
+        // PATCH task #1 to done=true
+        let rp = app.test_method("PATCH", "/api/v1/tasks/1", r#"{"done":true}"#)
+        assert rp.status == 200u16 && rp.body == r#"{"id":1,"title":"Ship v0.1.0","done":true}"#
+
+        // Query filter ?done=true and ?q=docs
+        let rd = app.test_get("/api/v1/tasks?done=true")
+        assert rd.body.contains("Ship v0.1.0") && !rd.body.contains("Write docs")
+        let rq = app.test_get("/api/v1/tasks?q=docs")
+        assert rq.body.contains("Write docs") && !rq.body.contains("Ship v0.1.0")
+
+        // PUT replace task #2
+        let rput = app.test_method("PUT", "/api/v1/tasks/2", r#"{"title":"Write great docs","done":true}"#)
+        assert rput.status == 200u16 && rput.body == r#"{"id":2,"title":"Write great docs","done":true}"#
+
+        // DELETE task #1 and verify persistence on disk
+        assert app.test_method("DELETE", "/api/v1/tasks/1", "").status == 204u16
+        assert app.test_get("/api/v1/tasks/1").status == 404u16
+        let saved = std.sys.Fs.read_text("tasks.json")?
+        assert saved.contains("Write great docs") && !saved.contains("Ship v0.1.0")
+
+        // Automatic Schema 422 validation + OpenAPI 3.1 + Scalar docs
+        let r_bad = app.test_post("/api/v1/tasks", r#"{"title":"","unknown":1}"#)
+        assert r_bad.status == 422u16 && r_bad.body.contains("validation_failed")
+        let r_spec = app.test_get("/openapi.json")
+        assert r_spec.status == 200u16 && r_spec.body.contains(r#""openapi":"3.1.0""#) && r_spec.body.contains("/api/v1/tasks/{id}")
+        let r_docs = app.test_get("/docs")
+        assert r_docs.status == 200u16 && r_docs.body.contains("@scalar/api-reference")
+    }
+}

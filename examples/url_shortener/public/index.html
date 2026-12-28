@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Aortix URL Shortener</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  <main>
+    <h1>Aortix URL Shortener</h1>
+    <p class="sub">Powered by Blood 0.0.26 + aortix (scoped auth, static assets with ETag/304, thread-safe clicks)</p>
+
+    <section class="card">
+      <form id="create-form" class="row">
+        <input name="url" type="url" placeholder="https://example.com/docs" required>
+        <input name="code" type="text" placeholder="custom slug (optional)">
+        <button type="submit">Shorten</button>
+      </form>
+      <div id="msg" class="msg"></div>
+    </section>
+
+    <section class="card">
+      <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:12px;">
+        <strong>Active Links</strong>
+        <input id="admin-key" name="key" type="password" placeholder="Admin X-Api-Key" value="dev-admin-key">
+      </div>
+      <table>
+        <thead>
+          <tr><th>Short</th><th>Target</th><th>Clicks</th><th></th></tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </section>
+  </main>
+  <script>
+    async function loadLinks() {
+      const res = await fetch('/api/links');
+      const data = await res.json();
+      const tbody = document.getElementById('rows');
+      tbody.innerHTML = '';
+      for (const item of data.links) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td><a href="/${item.code}" target="_blank">/${item.code}</a></td>
+          <td>${item.url}</td>
+          <td>${item.clicks}</td>
+          <td><button class="del" data-code="${item.code}">Delete</button></td>
+        `;
+        tbody.appendChild(tr);
+      }
+    }
+
+    document.getElementById('create-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const res = await fetch('/api/links', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: fd.get('url'), code: fd.get('code') || '' }),
+      });
+      const msg = document.getElementById('msg');
+      if (res.ok) {
+        const created = await res.json();
+        msg.textContent = `Created /${created.code} -> ${created.url}`;
+        e.target.reset();
+        loadLinks();
+      } else {
+        msg.textContent = `Error ${res.status}: ${await res.text()}`;
+      }
+    });
+
+    document.getElementById('rows').addEventListener('click', async (e) => {
+      if (!e.target.matches('button.del')) return;
+      const code = e.target.dataset.code;
+      const key = document.getElementById('admin-key').value;
+      const res = await fetch(`/api/admin/links/${code}`, {
+        method: 'DELETE',
+        headers: { 'X-Api-Key': key },
+      });
+      document.getElementById('msg').textContent = res.ok
+        ? `Deleted /${code}`
+        : `Admin error ${res.status}: ${await res.text()}`;
+      loadLinks();
+    });
+
+    loadLinks();
+  </script>
+</body>
+</html>
