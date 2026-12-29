@@ -278,7 +278,7 @@ Key takeaways (same machine, same compiler `blood 0.0.26`, same interleaved harn
 | `examples/tasks_api/` | Full REST CRUD API (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`) with full contract `422` validation, gzip, security headers, `.on_error`, Scalar `/docs` |
 | `verify_aortix.py` | End-to-end live TCP compliance, hardening, chunked, contract `422`, gzip, ETag/304, OpenAPI/Scalar, burst, SIGTERM & showcase examples suite (14 suites) |
 | `scripts/check_release_hygiene.sh` | Pre-release hygiene, toolchain pin parity, and README-vs-`bench_results.json` parity gate |
-| `scripts/check_hotpath_spills.sh` | Static register-spill gate (`spills=0` on `aortix.App.dispatch_slow` via `blood profile --static`) |
+| `scripts/check_hotpath_spills.sh` | Static register-spill gate (`spills=0` on arm64, `<=32` on x86_64 for `aortix.App.dispatch_slow`) |
 | `scripts/check_pkg_consumer.sh` | External `blood pkg` consumer smoke check (v0.1 + v0.2 public APIs) against `packages/aortix` |
 | `bench_aortix.py` | Interleaved Blood-framework benchmark harness with thermal-drift check and `--min-static-ratio` gate (`bench_results.json`) |
 | `.github/workflows/ci.yml` | GitHub Actions CI matrix (`macos-15` + `ubuntu-latest`) running tests, lint, live suite, and consumer check |

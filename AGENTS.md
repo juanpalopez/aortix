@@ -81,7 +81,7 @@ Respect these verified compiler/runtime laws to avoid dead ends:
 | `examples/tasks_api/` | Showcase REST CRUD API (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`) with full contract `422` validation, gzip, security headers, `.on_error`, atomic JSON |
 | `verify_aortix.py` | Live socket regression suite (14 suites covering features, chunked, contract `422`, gzip, ETag/304, OpenAPI/Scalar, burst, timeouts, SIGTERM 1w+2w, live `tasks_api` + `url_shortener`) |
 | `scripts/check_release_hygiene.sh` | Pre-release hygiene, toolchain pin parity, and README-vs-`bench_results.json` parity gate |
-| `scripts/check_hotpath_spills.sh` | Static register-spill gate (`spills=0` on `aortix.App.dispatch_slow` via `blood profile --static`) |
+| `scripts/check_hotpath_spills.sh` | Static register-spill gate (`spills=0` on arm64, `<=32` on x86_64 for `aortix.App.dispatch_slow`) |
 | `scripts/check_pkg_consumer.sh` | External `blood pkg` consumer smoke check (v0.1 + v0.2 public APIs; catches library manifest/host-layer regressions) |
 | `bench_aortix.py` | Interleaved benchmark script (`AORTIX_BENCH_DIR`, `--min-static-ratio`, `bench_results.json`) |
 | `.github/workflows/ci.yml` | CI workflow enforcing tests, lint, live compliance, and consumer installability |
