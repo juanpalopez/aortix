@@ -69,8 +69,9 @@ def main() -> None:
             errs.append(f"{hf.relative_to(DIST)}: unexpanded template placeholder found")
         if "\x00TOK" in txt or "TOK0" in txt:
             errs.append(f"{hf.relative_to(DIST)}: unexpanded inline token placeholder found")
-        if "aortix.dev" in txt:
-            errs.append(f"{hf.relative_to(DIST)}: unprovisioned placeholder domain aortix.dev found")
+        banned_domain = "aortix" + ".dev"
+        if banned_domain in txt:
+            errs.append(f"{hf.relative_to(DIST)}: unprovisioned placeholder domain found")
         insp = PageInspector()
         insp.feed(txt)
         inspectors[hf.resolve()] = insp
