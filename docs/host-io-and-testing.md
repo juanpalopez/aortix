@@ -1,0 +1,62 @@
+# Host I/O, Multi-Worker & Testing
+
+Blood stored function pointers (`fn(Ctx<S>) -> Res`) cannot declare `needs`/`fails`, so `aortix` keeps host I/O explicit and testable.
+
+## 1. Static files (`file` / `.static_dir`)
+
+Return `aortix.file("public/index.html", "text/html")` or mount `.static_dir("/assets", "public")`.
+
+- Blocks absolute paths, `.`/`..`, and symlink escapes via `Fs.resolve` (`403`).
+- Enforces `max_static_file_bytes` (`413`, default 16 MiB).
+- Automatic MIME detection and `ETag` / `If-None-Match` (`304`).
+
+## 2. Custom `HostHandler`
+
+Wire `.host_get` / `.host_post` / `.host_put` / `.host_patch` / `.host_delete` to a `u64` tag:
+
+```blood
+const TAG_TIME: u64 = 1u64
+
+layer MyHost: aortix.HostHandler needs { std.sys.Clock } {
+    fn handle(tag: u64, _ctx: aortix.HostCtx) -> aortix.Res fails { aortix.HttpError } {
+        if tag == TAG_TIME {
+            let now_ns = std.time.wall_ns()
+            return aortix.json_raw("{\"unix_ns\":$now_ns}")
+        }
+        fail .NotFound { msg: "unknown host route" }
+    }
+}
+```
+
+- `HttpError` maps directly to HTTP statuses (customize globally via `.on_error`).
+- Read `std.sys.Env` once at startup and pass config into `App.with_state(...)`.
+
+## 3. Access logging & multi-worker
+
+- **Logging:** Enable `.with_access_log()` with `AccessLogger.Stderr`, `AccessLogger.None`, or a custom layer.
+- **1 worker (`App<S>`):** `app.listen(addr)?` / `app.listen_with_hub(addr, hub)?`.
+- **N workers (`App<()>`):** Implement `layer MyFactory: aortix.AppFactory` and call `aortix.serve(addr, workers)?` or `aortix.serve_with_hub(addr, workers, hub)?`.
+
+## 4. In-memory testing (`blood test`)
+
+Test routes, `422` schemas, CORS, gzip, OpenAPI, and SSE replay in microseconds with zero sockets:
+
+```blood
+test "in-memory API and SSE test" {
+    let hub = aortix.SseHub.default()
+    defer hub.release()
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, MyHost, aortix.AccessLogger.None } {
+        let app = build_app()
+
+        assert app.test_get("/health").status == 200u16
+        assert app.test_post("/api/v1/items", r#"{"title":"hi"}"#).status == 201u16
+
+        assert app.test_post_with_hub("/api/v1/items", r#"{"title":"live"}"#, hub).status == 201u16
+        let sse = app.handle_raw_with_hub("GET /events HTTP/1.1\r\nHost: localhost\r\nLast-Event-ID: 0\r\n\r\n", hub)
+        assert sse.decoded_chunked_body().contains("live")
+    }
+}
+```
+
+Keep `build_app()` as `priv fn` so sibling `*_tests.blood` files call it directly with `0` lint warnings.

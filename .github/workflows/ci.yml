@@ -72,3 +72,6 @@ jobs:
 
       - name: External blood pkg consumer smoke check
         run: ./scripts/check_pkg_consumer.sh
+
+      - name: Standalone template smoke check
+        run: ./scripts/check_template.sh

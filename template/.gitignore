@@ -1,0 +1,5 @@
+.blood/
+/my_app
+*.o
+*.obj
+.DS_Store

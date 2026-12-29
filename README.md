@@ -1,11 +1,13 @@
 # aortix
 
-**Ergonomic, high-speed HTTP/1.1 web framework for [Blood](https://blood-lang.org) (`0.0.26`)** — fluent builder routing, zero-allocation static dispatch, and zero external dependencies.
+**Fast, zero-dependency, contract-first HTTP/1.1 web framework for [Blood](https://blood-lang.org) (`0.0.26`)** — explicit APIs, zero-allocation hot paths, single-source OpenAPI 3.1 + `422` validation, and native SSE. Predictable for humans and coding agents.
+
+[Docs Site](https://pichxyaponn.github.io/aortix/) · [Getting Started](docs/getting-started.md) · [Starter Template](template/) · [Benchmarks](docs/benchmarks.md) · [`llms.txt`](llms.txt)
 
 ## Highlights
 
 - **Fluent builder API** — chain `.static_text`, `.static_json`, `.static_dir`, `.get`/`.post`/`.put`/`.patch`/`.delete`/`.options`, `.group`, `.plugin`, `.with_cors`, `.with_gzip`/`.with_compression`, `.with_security_headers`/`.with_default_header`, `.with_openapi`, `.with_schema`, `.doc`, `.before`, `.after`, `.on_error`, and `.on_not_found` on `App<S>`.
-- **Zero-allocation static & dynamic hot paths** — two-phase AOT static templates with flat `O(1)` exact-match dispatch (`3.66M req/s` on depth-16 pipelined `pipe16_1w` / `197,663 req/s` on non-pipelined `oha_ka_1w`, `99.1%` of raw `blood-http` at `2.5 MB` RSS) plus zero-allocation reusable `CtxScratch` dynamic routing (`3.12M req/s` `pipe16_1w` / `196,893 req/s` `oha_ka_1w` at `2.4 MB` RSS) and zero-alloc AOT gzip/OpenAPI/Scalar templates, all enforced in tests with `@budget(max_heap_allocs: 0)` and `spills=0` on arm64.
+- **Zero-allocation static & dynamic hot paths** — two-phase AOT static templates with flat `O(1)` exact-match dispatch (`3.80M req/s` on depth-16 pipelined `pipe16_1w` / `189,387 req/s` on non-pipelined `oha_ka_1w`, `101.5%` of raw `blood-http` at `2.5 MB` RSS) plus zero-allocation reusable `CtxScratch` dynamic routing (`3.07M req/s` `pipe16_1w` / `186,433 req/s` `oha_ka_1w` at `2.5 MB` RSS) and zero-alloc AOT gzip/OpenAPI/Scalar templates, all enforced in tests with `@budget(max_heap_allocs: 0)` and `spills=0` on arm64.
 - **Native Chunked Response Streaming & Server-Sent Events (SSE)** — RFC 9112 §7.1 HTTP/1.1 `Transfer-Encoding: chunked` streaming (`chunked`, `chunked_text`, incremental pull generator `stream`/`stream_with`, HTTP/1.0 raw-body + `Connection: close` fallback, `HEAD` 0-byte body) and native WHATWG HTML §9.2.6 SSE (`sse_events`, `sse_stream`/`sse_stream_with`, live pub/sub `sse_subscribe`/`sse_subscribe_many` + `with_sse_publish` backed by lock-safe, HashDoS-immune `SseHub`) with multi-topic `Last-Event-ID` chronological replay rings, `: keepalive\n\n` heartbeats, per-connection `max_sse_write_buf` slow-consumer eviction + buffer compaction, `text/event-stream` gzip/buffering guards, OpenAPI `.with_response_sse(...)` docs, and graceful `SIGTERM`/`SIGINT` `0\r\n\r\n` stream termination across both 1-worker and N-worker servers.
 - **Full Request Contract Validation + OpenAPI 3.1 + Scalar UI** — build schemas once with `Schema.object()` / `.string()` / `.integer()` / `.number()` / `.boolean()` / `.array()` / `.ref_name()`, get automatic `422 Unprocessable Entity` validation across **`path`, `query`, `header`, `cookie`, and JSON `body`** from one `RouteDoc` source of truth (OpenAPI 3.1 `style: form`/`simple` arrays, JSON `content` object params, scalar HPP duplicate rejection, strict percent/UTF-8 & 64-bit integer checks, Unicode code-point lengths, duplicate-key rejection, strict `email`/`uri`/`uuid` formats), AOT pre-rendered `/openapi.json` (OpenAPI `3.1.0`), and a built-in Scalar API Reference UI on `/docs` (`Scalar.createApiReference`).
 - **Hardened HTTP/1.1 engine** — `kqueue`/`std.sys.Poll` non-blocking server with L1-hot per-worker scratch buffers (`~2.3 MB` RSS), RFC 9110/9112 validation (`tchar` bitmask, strict single `Host`, `Content-Length` framing, bounded `Transfer-Encoding: chunked` request decoding with strict RFC 9112 §7.1.1 `chunk-ext`/trailer/bare-LF validation and anti-smuggling guards blocking `TE+CL`/HTTP/1.0/duplicate/unsupported codings, `HEAD` 0-byte body, `405` + `Allow`, sticky `Connection: close`, `431` graceful drain per RFC 9112 §9.6, full pipelined backpressure & `SHUT_WR` drain, idle timeout, Slowloris `header_timeout_sec` -> `408`, `max_connections` cap, accept-error backoff, and graceful `SIGINT`/`SIGTERM` shutdown on both 1-worker and multi-worker modes that finishes requests and pull streams already in flight before `shutdown_timeout_sec`).
@@ -16,7 +18,7 @@
 
 ## Install
 
-`aortix` is published as a pure library package under `packages/aortix` (separate from the CLI example so `blood pkg` capability checks pass cleanly):
+`aortix` is published as a pure library package under `packages/aortix` (**1 dependency, 0 `Grant` blocks** — separate from workspace examples so `blood pkg` capability checks pass cleanly). For a ready-to-run standalone app with REST, Schema `422`, Scalar `/docs`, native SSE, and tests, copy [`template/`](template/).
 
 ```sh
 blood pkg add github:pichxyaponn/aortix@v0.3.0 --path packages/aortix --caps Clock,Fs,Net,Process,Scheduler,Stdio
@@ -33,83 +35,21 @@ Dep { name: "aortix", caps: [.Fs, .Net, .Clock, .Stdio, .Scheduler, .Process] }
 ```blood
 namespace demo
 
-@derive(std.Json)
-struct CreateTask {
-    pub title: str
-}
-
-@derive(std.Json)
-struct TaskDto {
-    pub id: u64
-    pub title: str
-}
-
-@derive(std.Json)
-struct ErrDto {
-    pub status: u16
-    pub error: str
-}
-
-layer DemoHost: aortix.HostHandler {
-    fn handle(tag: u64, _ctx: aortix.HostCtx) -> aortix.Res fails { aortix.HttpError } {
-        if tag == 1u64 {
-            return aortix.text("host ok")
-        }
-        fail .NotFound { msg: "unknown host route" }
-    }
-}
-
-pub fn main() -> u8 {
-    provide { std.sys.Host, DemoHost, aortix.AccessLogger.Stderr } {
-        let task_body = aortix.Schema.object()
-            .prop("title", aortix.Schema.string().min_len(1u64).max_len(200u64))
-            .strict()
-
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host, aortix.HostHandler.None, aortix.AccessLogger.Stderr } {
         let app = aortix.App.new()
             .with_access_log()
-            .with_gzip()
-            .with_security_headers()
-            .with_openapi(aortix.OpenApiConfig {
-                title: "Aortix Demo API"
-                version: "0.3.0"
-                ..aortix.OpenApiConfig {}
-            })
             .static_text("/plaintext", "Hello, World!")
-            .static_json("/health", r#"{"ok":true}"#)
-            .post("/api/v1/tasks/:id") { ctx =>
-                let id = ctx.param_u64("id") ?? 0u64
-                let .Ok(req) = aortix.parse_json<CreateTask>(ctx.body_str()) else {
-                    return aortix.bad_request("invalid json")
-                }
-                aortix.json(TaskDto { id: id, title: req.title }).with_status(201u16)
+            .get("/hello/:name") { ctx =>
+                let name = ctx.param_decoded("name") ?? "world"
+                aortix.text("Hello, $name!")
             }
-            .doc(
-                aortix.RouteDoc.new("Create task")
-                    .with_path_param("id", "Task ID", aortix.Schema.integer().min_i64(1i64))
-                    .with_body(move task_body)
-            )
-            .host_get("/api/v1/host", 1u64)
-            .on_error { _ctx, err =>
-                aortix.json(ErrDto { status: err.status_code(), error: err.message() })
-                    .with_status(err.status_code())
-            }
-
-        try {
-            app.listen("127.0.0.1:8080")?
-            0u8
-        } catch {
-            std.sys.IoError { path, .. } => {
-                std.sys.Stdio.eprintln("io error: $path")
-                1u8
-            }
-            std.Malformed { .. } => {
-                std.sys.Stdio.eprintln("invalid listen address")
-                2u8
-            }
-        }
+        app.listen("127.0.0.1:8080")?
     }
 }
 ```
+
+For a complete app with Schema `422` validation, OpenAPI 3.1 + Scalar `/docs`, native SSE (`/events`), `HostHandler`, and in-memory tests, see [`template/`](template/) or the [Docs Site](https://pichxyaponn.github.io/aortix/docs/getting-started/).
 
 ## Core API
 
@@ -342,11 +282,17 @@ Key takeaways (same machine, same compiler `blood 0.0.26`, same interleaved harn
 | `examples/tasks_api/` | Full REST CRUD API (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`) with full contract `422` validation, gzip, security headers, `.on_error`, Scalar `/docs` |
 | `examples/live_events/` | Live SSE rooms app with HTML `EventSource` client, `Last-Event-ID` replay, background `fork` ticker, token pull stream, `HostHandler` stats, Schema `422`, Scalar `/docs` |
 | `verify_aortix.py` | End-to-end live TCP compliance, hardening, chunked request/response, SSE pub/sub, contract `422`, gzip, ETag/304, OpenAPI/Scalar, burst, SIGTERM & showcase examples suite (17 suites) |
-| `scripts/check_release_hygiene.sh` | Pre-release hygiene, `SECURITY.md`, toolchain pin parity, Quick Start compile/lint, and README-vs-`bench_results.json` parity gate |
+| `template/` | Standalone starter app (**1 Dep, 0 Grants**) with REST, Schema `422`, Scalar `/docs`, native SSE, tests, and `AGENTS.md` |
+| `docs/` | Modular documentation guides (Getting Started, Routing, Validation/OpenAPI, Streaming/SSE, Host I/O/Testing, Benchmarks, Security) |
+| `website/` | Zero-dependency Python static site generator (`build.py`) & internal link checker (`check_links.py`) for GitHub Pages |
+| `llms.txt` | Generated AI-agent index pointing to raw Markdown guides, `template/`, and examples |
+| `scripts/check_release_hygiene.sh` | Pre-release hygiene, `SECURITY.md`, toolchain pin parity, Quick Start compile/lint, benchmark source-hash freshness, CI & docs checks |
 | `scripts/check_hotpath_spills.sh` | Static register-spill gate (`spills=0` on arm64, `<=32` on x86_64 for `aortix.App.dispatch_slow`) |
-| `scripts/check_pkg_consumer.sh` | External `blood pkg` consumer smoke check (v0.1 + v0.2 + v0.3 public APIs) against `packages/aortix` |
+| `scripts/check_pkg_consumer.sh` | External `blood pkg` consumer smoke check (v0.1 + v0.2 + v0.3 public APIs, supports `--snapshot`) |
+| `scripts/check_template.sh` | Standalone `template/` smoke check (`blood pkg lock && blood check && blood test && blood lint`, supports `--snapshot`) |
 | `bench_aortix.py` | Interleaved Blood-framework benchmark harness with thermal-drift check and `--min-static-ratio` gate (`bench_results.json`) |
-| `.github/workflows/ci.yml` | GitHub Actions CI matrix (`macos-15` + `ubuntu-latest`) running tests, lint, live suite, and consumer check |
+| `.github/workflows/ci.yml` | GitHub Actions CI matrix (`macos-15` + `ubuntu-latest`) running tests, lint, live suite, consumer & template checks |
+| `.github/workflows/pages.yml` | GitHub Pages deployment workflow building and link-checking `website/dist/` |
 | `LICENSE` | MIT License |
 
 ## Known limitations

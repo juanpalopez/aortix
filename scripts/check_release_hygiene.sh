@@ -138,8 +138,14 @@ files = [
     "README.md",
     "AGENTS.md",
     "CLAUDE.md",
+    "llms.txt",
     ".github/workflows/ci.yml",
     "scripts/check_pkg_consumer.sh",
+    "template/package.blood",
+    "template/README.md",
+    "template/AGENTS.md",
+    "docs/getting-started.md",
+    "docs/benchmarks.md",
     "examples/url_shortener/public/index.html",
 ]
 errs = []
@@ -246,6 +252,20 @@ if errs:
     sys.exit(1)
 PY
   then
+    fail=1
+  fi
+fi
+
+if [ "$fail" -ne 0 ]; then
+  exit 1
+fi
+
+# 10. Docs site build, llms.txt parity, and internal link check
+if [ -f website/build.py ]; then
+  if ! (python3 -u website/build.py --check-llms && python3 -u website/check_links.py) >/dev/null 2>&1; then
+    echo "FAIL: docs site build or link check failed:" >&2
+    python3 -u website/build.py --check-llms >&2 || true
+    python3 -u website/check_links.py >&2 || true
     fail=1
   fi
 fi

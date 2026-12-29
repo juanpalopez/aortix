@@ -9,10 +9,11 @@
 *.o
 *.obj
 
-# Python tooling caches
+# Python tooling caches & generated docs site output
 __pycache__/
 *.py[cod]
 .pytest_cache/
+website/dist/
 
 # OS, editor & local scratch/audit logs
 .DS_Store

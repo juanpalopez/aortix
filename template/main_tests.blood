@@ -1,0 +1,48 @@
+namespace my_app
+
+test "starter template routes, 422 schema validation, OpenAPI/Scalar, HostHandler, and SSE replay" {
+    let hub = aortix.SseHub.default()
+    defer hub.release()
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, AppHost, aortix.AccessLogger.None } {
+        let app = build_app()
+
+        let health = app.test_get("/health")
+        assert health.status == 200u16 && health.body == r#"{"ok":true}"#
+        assert health.raw.contains("X-Content-Type-Options: nosniff\r\n")
+
+        let ok_item = app.test_get("/api/v1/items/42?format=short")
+        assert ok_item.status == 200u16
+        assert ok_item.body.contains(r#""id":42"#) && ok_item.body.contains(r#""format":"short""#)
+
+        let bad_id = app.test_get("/api/v1/items/0")
+        assert bad_id.status == 422u16 && bad_id.body.contains("path.id")
+
+        let bad_body = app.test_post("/api/v1/items", r#"{"title":"","extra":1}"#)
+        assert bad_body.status == 422u16 && bad_body.body.contains("validation_failed")
+
+        let created1 = app.test_post_with_hub("/api/v1/items", r#"{"title":"first"}"#, hub)
+        assert created1.status == 201u16 && created1.body.contains(r#""title":"first""#)
+
+        let created2 = app.test_post_with_hub("/api/v1/items", r#"{"title":"second"}"#, hub)
+        assert created2.status == 201u16
+
+        let sse = app.handle_raw_with_hub("GET /events HTTP/1.1\r\nHost: localhost\r\nLast-Event-ID: 1\r\n\r\n", hub)
+        assert sse.status == 200u16
+        assert sse.raw.contains("Content-Type: text/event-stream\r\n")
+        let sse_body = sse.decoded_chunked_body()
+        assert sse_body.contains("event: connected\ndata: ready\n\n")
+        assert !sse_body.contains("data: first\n\n")
+        assert sse_body.contains("event: item.created\nid: 2\ndata: second\n\n")
+
+        let clock_res = app.test_get("/api/v1/time")
+        assert clock_res.status == 200u16 && clock_res.body.contains(r#""unix_ns":"#)
+
+        let spec = app.test_get("/openapi.json")
+        assert spec.status == 200u16 && spec.body.contains(r#""openapi":"3.1.0""#)
+        assert spec.body.contains(r#""CreateItem""#) && spec.body.contains(r#""text/event-stream""#)
+
+        let docs = app.test_get("/docs")
+        assert docs.status == 200u16 && docs.body.contains("Scalar.createApiReference('#app'")
+    }
+}
