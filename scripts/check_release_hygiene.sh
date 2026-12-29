@@ -26,13 +26,16 @@ if grep -rnE 'std\.sys\.Host|std\.tasks\.PoolTasks' packages/aortix/*.blood >/de
   fail=1
 fi
 
-# 3. No leaked internal design-reference shorthands or unprovisioned placeholder domains in tracked files
+# 3. No leaked internal design-reference shorthands or unprovisioned placeholder domains in tracked or untracked source files
 BANNED_REGEX='ElysiaJS-style|Express-style|aortix\.dev'
-TRACKED_FILES=$(git ls-files -- ':!scripts/check_release_hygiene.sh' ':!decisions.tsv')
-if [ -n "$TRACKED_FILES" ]; then
-  MATCHES=$(echo "$TRACKED_FILES" | xargs grep -inE "$BANNED_REGEX" 2>/dev/null || true)
+SCAN_LIST=()
+while IFS= read -r -d '' f; do
+  [ -f "$f" ] && SCAN_LIST+=("$f")
+done < <(git ls-files -z --cached --others --exclude-standard -- ':!scripts/check_release_hygiene.sh' ':!decisions.tsv')
+if [ "${#SCAN_LIST[@]}" -gt 0 ]; then
+  MATCHES=$(grep -inE "$BANNED_REGEX" "${SCAN_LIST[@]}" 2>/dev/null || true)
   if [ -n "$MATCHES" ]; then
-    echo "FAIL: banned placeholder or internal design-reference text found in tracked files:" >&2
+    echo "FAIL: banned placeholder or internal design-reference text found in source files:" >&2
     echo "$MATCHES" >&2
     fail=1
   fi
@@ -166,21 +169,14 @@ then
   fail=1
 fi
 
-# 8. README Quick start snippet must compile and pass blood lint with zero findings
+# 8. README Quick start and docs/getting-started.md Minimal server snippets must compile and pass blood lint verbatim
 if command -v blood >/dev/null 2>&1; then
   QS_TMP="$(mktemp -d)"
   trap 'rm -rf "$QS_TMP"' EXIT
   if ! python3 - "$QS_TMP" "$ROOT" <<'PY'
-import os, re, shutil, sys
+import os, re, shutil, subprocess, sys
 
 qs_tmp, root = sys.argv[1], sys.argv[2]
-with open(os.path.join(root, "README.md"), encoding="utf-8") as f:
-    md = f.read()
-m = re.search(r'## Quick start\s+```blood\n(.*?)\n```', md, re.S)
-if not m:
-    print("FAIL: README.md is missing a fenced ```blood block under ## Quick start", file=sys.stderr)
-    sys.exit(1)
-
 with open(os.path.join(root, "workspace.blood"), encoding="utf-8") as f:
     ws_txt = f.read()
 tm = re.search(r'^\s*toolchain:\s*"([^"]+)"', ws_txt, re.M)
@@ -193,17 +189,36 @@ with open(os.path.join(qs_tmp, "workspace.blood"), "w", encoding="utf-8") as f:
     f.write(f'Workspace {{\n    toolchain: "{tc}"\n    members: [\n        "packages/aortix"\n        "demo"\n    ]\n}}\n')
 with open(os.path.join(demo_dir, "package.blood"), "w", encoding="utf-8") as f:
     f.write('Package {\n    name: "demo"\n    version: "0.1.0"\n    entry: "demo.main"\n    deps: [\n        Dep { name: "aortix", caps: [.Fs, .Net, .Clock, .Stdio, .Scheduler, .Process] }\n    ]\n}\n')
-with open(os.path.join(demo_dir, "main.blood"), "w", encoding="utf-8") as f:
-    f.write(m.group(1) + "\n")
+
+snippets = [
+    ("README.md ## Quick start", "README.md", r'## Quick start\s+```blood\n(.*?)\n```'),
+    ("docs/getting-started.md ## Minimal server", os.path.join("docs", "getting-started.md"), r'## Minimal server[^\n]*\s+```blood\n(.*?)\n```'),
+]
+
+for label, rel_path, pattern in snippets:
+    full_path = os.path.join(root, rel_path)
+    if not os.path.isfile(full_path):
+        continue
+    with open(full_path, encoding="utf-8") as f:
+        md = f.read()
+    m = re.search(pattern, md, re.S)
+    if not m:
+        print(f"FAIL: {label} is missing a fenced ```blood block", file=sys.stderr)
+        sys.exit(1)
+    with open(os.path.join(demo_dir, "main.blood"), "w", encoding="utf-8") as f:
+        f.write(m.group(1) + "\n")
+    for cmd in (["blood", "check", "--all-errors"], ["blood", "lint"]):
+        proc = subprocess.run(cmd, cwd=qs_tmp, capture_output=True, text=True)
+        if proc.returncode != 0:
+            print(f"FAIL: {label} failed {' '.join(cmd)}:", file=sys.stderr)
+            if proc.stdout:
+                print(proc.stdout, file=sys.stderr)
+            if proc.stderr:
+                print(proc.stderr, file=sys.stderr)
+            sys.exit(1)
 PY
   then
     fail=1
-  else
-    if ! (cd "$QS_TMP" && blood check --all-errors && blood lint) >/dev/null 2>&1; then
-      echo "FAIL: README.md ## Quick start snippet failed blood check or blood lint:" >&2
-      (cd "$QS_TMP" && blood check --all-errors; blood lint) >&2 || true
-      fail=1
-    fi
   fi
   rm -rf "$QS_TMP"
   trap - EXIT
