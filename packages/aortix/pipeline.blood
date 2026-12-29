@@ -1,0 +1,630 @@
+namespace aortix
+
+@derive(Copy)
+pub struct CompressionConfig {
+    pub enabled: bool = true
+    pub level: u8 = 6u8
+    pub min_bytes: u64 = 1024u64
+}
+
+priv fn clamp_gzip_level(level: u8) -> u8 {
+    if level < 1u8 {
+        1u8
+    } else if level > 9u8 {
+        9u8
+    } else {
+        level
+    }
+}
+
+// RFC 9110 §12.4.2: qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )
+// Leading OWS after '=' is forbidden by weight = OWS ";" OWS "q=" qvalue; trailing OWS is trimmed.
+priv fn parse_q_milli(val: [u8], start: u64, end: u64) -> Option<i16> {
+    let e = end
+    while e > start && (val[e - 1u64] == 32u8 || val[e - 1u64] == 9u8) {
+        e -= 1u64
+    }
+    let n = e - start
+    if n == 0u64 || n > 5u64 {
+        return .None
+    }
+    let first = val[start]
+    if first == 49u8 {
+        if n == 1u64 {
+            return .Some(1000i16)
+        }
+        if val[start + 1u64] != 46u8 {
+            return .None
+        }
+        let k = start + 2u64
+        while k < e {
+            if val[k] != 48u8 {
+                return .None
+            }
+            k += 1u64
+        }
+        return .Some(1000i16)
+    }
+    if first != 48u8 {
+        return .None
+    }
+    if n == 1u64 {
+        return .Some(0i16)
+    }
+    if val[start + 1u64] != 46u8 {
+        return .None
+    }
+    let acc: i16 = 0i16
+    let scale: i16 = 100i16
+    let k = start + 2u64
+    while k < e {
+        let ch = val[k]
+        if ch < 48u8 || ch > 57u8 {
+            return .None
+        }
+        acc += (ch - 48u8).to_i16() * scale
+        scale /= 10i16
+        k += 1u64
+    }
+    .Some(acc)
+}
+
+priv fn merge_q(cur: i16, next: i16) -> i16 {
+    if cur == 0i16 || next == 0i16 {
+        return 0i16
+    }
+    if cur < 0i16 || next > cur {
+        return next
+    }
+    cur
+}
+
+priv fn scan_accept_encoding_line(val: [u8], mut gzip_q: i16, mut identity_q: i16, mut star_q: i16) {
+    let len = val.len()
+    let i: u64 = 0u64
+    while i < len {
+        while i < len && (val[i] == 32u8 || val[i] == 9u8 || val[i] == 44u8) {
+            i += 1u64
+        }
+        let item_start = i
+        while i < len && val[i] != 44u8 {
+            i += 1u64
+        }
+        let item_end = i
+        if item_start < item_end {
+            let semi = item_start
+            while semi < item_end && val[semi] != 59u8 {
+                semi += 1u64
+            }
+            let tok_end = semi
+            while tok_end > item_start && (val[tok_end - 1u64] == 32u8 || val[tok_end - 1u64] == 9u8) {
+                tok_end -= 1u64
+            }
+            let q_val: i16 = 1000i16
+            let seen_q = false
+            let malformed = false
+            let p = semi
+            while p < item_end {
+                if val[p] == 59u8 {
+                    p += 1u64
+                }
+                while p < item_end && (val[p] == 32u8 || val[p] == 9u8) {
+                    p += 1u64
+                }
+                let p_start = p
+                while p < item_end && val[p] != 59u8 {
+                    p += 1u64
+                }
+                let p_end = p
+                while p_end > p_start && (val[p_end - 1u64] == 32u8 || val[p_end - 1u64] == 9u8) {
+                    p_end -= 1u64
+                }
+                if p_end <= p_start {
+                    malformed = true
+                    break
+                }
+                if p_end - p_start >= 2u64
+                    && (val[p_start] == 113u8 || val[p_start] == 81u8)
+                    && val[p_start + 1u64] == 61u8
+                {
+                    if seen_q {
+                        malformed = true
+                        break
+                    }
+                    match parse_q_milli(val, p_start + 2u64, p_end) {
+                        .Some(qv) => {
+                            q_val = qv
+                            seen_q = true
+                        }
+                        .None => {
+                            malformed = true
+                            break
+                        }
+                    }
+                } else {
+                    malformed = true
+                    break
+                }
+            }
+            if eq_ignore_ascii_case(val, item_start, tok_end, "gzip")
+                || eq_ignore_ascii_case(val, item_start, tok_end, "x-gzip")
+            {
+                if malformed {
+                    gzip_q = 0i16
+                } else {
+                    gzip_q = merge_q(gzip_q, q_val)
+                }
+            } else if eq_ignore_ascii_case(val, item_start, tok_end, "identity") {
+                if !malformed {
+                    identity_q = merge_q(identity_q, q_val)
+                }
+            } else if tok_end - item_start == 1u64 && val[item_start] == 42u8 {
+                if !malformed {
+                    star_q = merge_q(star_q, q_val)
+                }
+            }
+        }
+        if i < len && val[i] == 44u8 {
+            i += 1u64
+        }
+    }
+}
+
+priv fn decide_accepts_gzip(gzip_q: i16, identity_q: i16, star_q: i16) -> bool {
+    let eff_gzip: i16 = if gzip_q >= 0i16 {
+        gzip_q
+    } else if star_q >= 0i16 {
+        star_q
+    } else {
+        0i16
+    }
+    if eff_gzip <= 0i16 {
+        return false
+    }
+    if identity_q >= 0i16 && eff_gzip < identity_q {
+        return false
+    }
+    true
+}
+
+pub fn accepts_gzip_bytes(val: [u8]) -> bool {
+    let gzip_q: i16 = -1i16
+    let identity_q: i16 = -1i16
+    let star_q: i16 = -1i16
+    scan_accept_encoding_line(val, mut gzip_q, mut identity_q, mut star_q)
+    decide_accepts_gzip(gzip_q, identity_q, star_q)
+}
+
+pub fn accepts_gzip_all(lines: [str]) -> bool {
+    let gzip_q: i16 = -1i16
+    let identity_q: i16 = -1i16
+    let star_q: i16 = -1i16
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let lb: [u8] = lines[i]
+        scan_accept_encoding_line(lb, mut gzip_q, mut identity_q, mut star_q)
+        i += 1u64
+    }
+    decide_accepts_gzip(gzip_q, identity_q, star_q)
+}
+
+pub fn accepts_gzip(header_val: str) -> bool {
+    let b: [u8] = header_val
+    accepts_gzip_bytes(b)
+}
+
+pub fn accepts_gzip_in_headers(raw: [u8], headers: Span) -> bool {
+    let gzip_q: i16 = -1i16
+    let identity_q: i16 = -1i16
+    let star_q: i16 = -1i16
+    let i = headers.start
+    while i < headers.end {
+        let name_start = i
+        while i < headers.end && raw[i] != 58u8 {
+            i += 1u64
+        }
+        if i >= headers.end {
+            break
+        }
+        let name_end = i
+        i += 1u64
+        while i < headers.end && (raw[i] == 32u8 || raw[i] == 9u8) {
+            i += 1u64
+        }
+        let val_start = i
+        while i < headers.end && raw[i] != 13u8 {
+            i += 1u64
+        }
+        let val_end = i
+        while val_end > val_start && (raw[val_end - 1u64] == 32u8 || raw[val_end - 1u64] == 9u8) {
+            val_end -= 1u64
+        }
+        if eq_ignore_ascii_case(raw, name_start, name_end, "accept-encoding") {
+            scan_accept_encoding_line(raw[val_start..val_end], mut gzip_q, mut identity_q, mut star_q)
+        }
+        if i + 2u64 <= headers.end {
+            i += 2u64
+        } else {
+            break
+        }
+    }
+    decide_accepts_gzip(gzip_q, identity_q, star_q)
+}
+
+pub fn is_compressible_content_type(ct: str) -> bool {
+    let b: [u8] = ct
+    let len = b.len()
+    let i: u64 = 0u64
+    while i < len && (b[i] == 32u8 || b[i] == 9u8) {
+        i += 1u64
+    }
+    let end = i
+    while end < len && b[end] != 59u8 {
+        end += 1u64
+    }
+    while end > i && (b[end - 1u64] == 32u8 || b[end - 1u64] == 9u8) {
+        end -= 1u64
+    }
+    let n = end - i
+    if n == 0u64 {
+        return false
+    }
+    if n >= 5u64 && eq_ignore_ascii_case(b, i, i + 5u64, "text/") {
+        return true
+    }
+    if eq_ignore_ascii_case(b, i, end, "application/json")
+        || eq_ignore_ascii_case(b, i, end, "application/javascript")
+        || eq_ignore_ascii_case(b, i, end, "application/xml")
+        || eq_ignore_ascii_case(b, i, end, "application/xhtml+xml")
+        || eq_ignore_ascii_case(b, i, end, "application/wasm")
+        || eq_ignore_ascii_case(b, i, end, "image/svg+xml")
+    {
+        return true
+    }
+    if n > 5u64 && eq_ignore_ascii_case(b, end - 5u64, end, "+json") {
+        return true
+    }
+    if n > 4u64 && eq_ignore_ascii_case(b, end - 4u64, end, "+xml") {
+        return true
+    }
+    false
+}
+
+priv fn has_res_header_ci(res: Res, name_lower: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < res.headers.len() {
+        let nb: [u8] = res.headers[i].name
+        if eq_ignore_ascii_case(nb, 0u64, nb.len(), name_lower) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn header_list_contains_token(val: str, target_lower: [u8]) -> bool {
+    let b: [u8] = val
+    let len = b.len()
+    let i: u64 = 0u64
+    while i < len {
+        while i < len && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 44u8) {
+            i += 1u64
+        }
+        let s = i
+        while i < len && b[i] != 44u8 {
+            i += 1u64
+        }
+        let e = i
+        while e > s && (b[e - 1u64] == 32u8 || b[e - 1u64] == 9u8) {
+            e -= 1u64
+        }
+        if (e - s == 1u64 && b[s] == 42u8) || eq_ignore_ascii_case(b, s, e, target_lower) {
+            return true
+        }
+        if i < len && b[i] == 44u8 {
+            i += 1u64
+        }
+    }
+    false
+}
+
+priv fn header_has_no_transform(val: str) -> bool {
+    let b: [u8] = val
+    let len = b.len()
+    let i: u64 = 0u64
+    while i < len {
+        while i < len && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 44u8) {
+            i += 1u64
+        }
+        let s = i
+        while i < len && b[i] != 44u8 {
+            i += 1u64
+        }
+        let e = i
+        let name_end = s
+        while name_end < e && b[name_end] != 61u8 {
+            name_end += 1u64
+        }
+        while name_end > s && (b[name_end - 1u64] == 32u8 || b[name_end - 1u64] == 9u8) {
+            name_end -= 1u64
+        }
+        if eq_ignore_ascii_case(b, s, name_end, "no-transform") {
+            return true
+        }
+        if i < len && b[i] == 44u8 {
+            i += 1u64
+        }
+    }
+    false
+}
+
+priv fn res_has_no_transform(res: Res) -> bool {
+    let i: u64 = 0u64
+    while i < res.headers.len() {
+        let nb: [u8] = res.headers[i].name
+        if eq_ignore_ascii_case(nb, 0u64, nb.len(), "cache-control") {
+            if header_has_no_transform(res.headers[i].value) {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn defaults_have_no_transform(defaults: [DefaultHeader]) -> bool {
+    let i: u64 = 0u64
+    while i < defaults.len() {
+        if defaults[i].name_lower == "cache-control" && header_has_no_transform(defaults[i].value) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn ensure_vary_token(mut res: Res, token: str, token_lower: [u8]) {
+    let first_vary: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < res.headers.len() {
+        let nb: [u8] = res.headers[i].name
+        if eq_ignore_ascii_case(nb, 0u64, nb.len(), "vary") {
+            if header_list_contains_token(res.headers[i].value, token_lower) {
+                return
+            }
+            if first_vary.is_none() {
+                first_vary = .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    if first_vary is .Some(idx) {
+        let merged = res.headers[idx].value.clone()
+        if !merged.is_empty() {
+            merged.push(", ")
+        }
+        merged.push(token)
+        res.headers[idx].value = merged
+        return
+    }
+    res.add_header("Vary", token)
+}
+
+priv fn weaken_etag_if_strong(mut res: Res) {
+    let i: u64 = 0u64
+    while i < res.headers.len() {
+        let nb: [u8] = res.headers[i].name
+        if eq_ignore_ascii_case(nb, 0u64, nb.len(), "etag") {
+            if res.headers[i].value.starts_with("\"") {
+                let weak = "W/${res.headers[i].value}"
+                res.headers[i].value = weak
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+pub struct DefaultHeader {
+    pub name: str
+    pub name_lower: str
+    pub value: str
+}
+
+priv fn is_reserved_wire_header(name_lower: str) -> bool {
+    name_lower == "content-length"
+        || name_lower == "transfer-encoding"
+        || name_lower == "content-encoding"
+        || name_lower == "content-type"
+        || name_lower == "server"
+        || name_lower == "date"
+        || name_lower == "connection"
+        || name_lower == "vary"
+}
+
+pub fn upsert_default_header(mut list: Vec<DefaultHeader>, name: str, value: str) {
+    if !is_safe_header_name(name) || !is_safe_header_part(value) {
+        return
+    }
+    let nb: [u8] = name
+    let lb = std.bytes.Bytes.with_capacity(nb.len())
+    let k: u64 = 0u64
+    while k < nb.len() {
+        lb.push_byte(lower_ascii(nb[k]))
+        k += 1u64
+    }
+    let lower = lb.to_str() ?? ""
+    if is_reserved_wire_header(lower) {
+        return
+    }
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].name_lower == lower {
+            list[i] = DefaultHeader { name: name.clone(), name_lower: lower, value: value.clone() }
+            return
+        }
+        i += 1u64
+    }
+    list.push(DefaultHeader { name: name.clone(), name_lower: lower, value: value.clone() })
+}
+
+pub fn apply_default_headers(defaults: [DefaultHeader], mut res: Res) {
+    let i: u64 = 0u64
+    while i < defaults.len() {
+        let dh = defaults[i]
+        let lb: [u8] = dh.name_lower
+        if !has_res_header_ci(res, lb) {
+            res.headers.push(Header { name: dh.name.clone(), value: dh.value.clone() })
+        }
+        i += 1u64
+    }
+}
+
+pub fn format_extra_headers(defaults: [DefaultHeader], extra: str) -> str {
+    if defaults.is_empty() && extra.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(defaults.len() * 36u64 + extra.len())
+    let i: u64 = 0u64
+    while i < defaults.len() {
+        out.push_str(defaults[i].name)
+        out.push_str(": ")
+        out.push_str(defaults[i].value)
+        out.push_str("\r\n")
+        i += 1u64
+    }
+    if !extra.is_empty() {
+        out.push_str(extra)
+    }
+    out.to_str() ?? ""
+}
+
+pub fn build_aot_gzip_pair(
+    cfg: Option<CompressionConfig>,
+    default_headers: [DefaultHeader],
+    server_name: str,
+    content_type: str,
+    body: [u8],
+) -> (StaticTemplate, Option<StaticTemplate>) {
+    if cfg is .Some(c) {
+        if c.enabled
+            && !defaults_have_no_transform(default_headers)
+            && body.len() >= c.min_bytes
+            && is_compressible_content_type(content_type)
+        {
+            let gz_vec = std.compress.gzip.compress_level(body, clamp_gzip_level(c.level))
+            if gz_vec.len() < body.len() {
+                let plain_extra = format_extra_headers(default_headers, "Vary: Accept-Encoding\r\n")
+                let gz_extra = format_extra_headers(default_headers, "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n")
+                let plain = build_static_template_with_headers(
+                    200u16,
+                    server_name,
+                    content_type,
+                    plain_extra,
+                    body,
+                )
+                let gz_tpl = build_static_template_with_headers(
+                    200u16,
+                    server_name,
+                    content_type,
+                    gz_extra,
+                    gz_vec.view_of(),
+                )
+                return (plain, .Some(gz_tpl))
+            }
+        }
+    }
+    let extra = format_extra_headers(default_headers, "")
+    (build_static_template_with_headers(200u16, server_name, content_type, extra, body), .None)
+}
+
+@inline(never)
+pub fn apply_gzip_compression_resolved(
+    cfg: CompressionConfig,
+    client_accepts_gzip: bool,
+    file_304: File304Hint,
+    mut res: Res,
+    mut scratch: CtxScratch,
+) {
+    if !cfg.enabled {
+        return
+    }
+    if res_has_no_transform(res) {
+        return
+    }
+    if has_res_header_ci(res, "content-encoding") || has_res_header_ci(res, "content-range") {
+        return
+    }
+    if res.status == 304u16 {
+        let is_comp = if file_304.is_file_304 {
+            file_304.compressible
+        } else if !res.content_type.is_empty() {
+            is_compressible_content_type(res.content_type)
+        } else {
+            true
+        }
+        if !is_comp {
+            return
+        }
+        ensure_vary_token(mut res, "Accept-Encoding", "accept-encoding")
+        if client_accepts_gzip && (!file_304.is_file_304 || file_304.body_len >= cfg.min_bytes) {
+            weaken_etag_if_strong(mut res)
+        }
+        return
+    }
+    if res.status < 200u16 || res.status == 204u16 || res.status == 206u16 {
+        return
+    }
+    if !is_compressible_content_type(res.content_type) {
+        return
+    }
+    ensure_vary_token(mut res, "Accept-Encoding", "accept-encoding")
+
+    if !client_accepts_gzip {
+        return
+    }
+
+    let body_len: u64 = match res.body {
+        .Text { text } => text.len()
+        .Raw { bytes } => bytes.len()
+        .File { .. } => 0u64
+    }
+    if body_len < cfg.min_bytes {
+        return
+    }
+
+    let gz_scratch = match std.mem.replace(mut scratch.gzip_scratch, .None) {
+        .Some(s) => s
+        .None => std.compress.deflate.CompressScratch.new()
+    }
+    let level = clamp_gzip_level(cfg.level)
+    let out_vec: Vec<u8> = Vec.with_capacity<u8>(body_len / 2u64 + 32u64)
+    match res.body {
+        .Text { text } => {
+            let tb: [u8] = text
+            let _ = std.compress.gzip.compress_level_with_scratch_into(tb, level, mut gz_scratch, mut out_vec)
+        }
+        .Raw { bytes } => {
+            let _ = std.compress.gzip.compress_level_with_scratch_into(bytes.view_of(), level, mut gz_scratch, mut out_vec)
+        }
+        .File { .. } => ()
+    }
+    scratch.gzip_scratch = .Some(move gz_scratch)
+
+    if !out_vec.is_empty() && out_vec.len() < body_len {
+        res.body = .Raw { bytes: std.bytes.Bytes.from_vec(move out_vec) }
+        res.add_header("Content-Encoding", "gzip")
+        weaken_etag_if_strong(mut res)
+    }
+}
+
+@inline(never)
+pub fn apply_gzip_compression(
+    cfg: CompressionConfig,
+    accept_encodings: [str],
+    mut res: Res,
+    mut scratch: CtxScratch,
+) {
+    let ok = !accept_encodings.is_empty() && accepts_gzip_all(accept_encodings)
+    apply_gzip_compression_resolved(cfg, ok, File304Hint {}, mut res, mut scratch)
+}

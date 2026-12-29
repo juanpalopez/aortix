@@ -125,7 +125,7 @@ layer ShortenerHost(move store: std.sync.Shared<std.sync.Mutex<LinkStore>>): aor
             return aortix.json(LinkListResp { links: snap })
         }
         if tag == TAG_STATS {
-            let code = ctx.param("code") ?? ""
+            let code = ctx.param_decoded("code") ?? ""
             let found: Option<LinkItem> = std.sync.Shared.with_mutex(store) { st =>
                 match find_link_idx(st.items.view_of(), code) {
                     .Some(idx) => .Some(st.items[idx].clone())
@@ -138,7 +138,7 @@ layer ShortenerHost(move store: std.sync.Shared<std.sync.Mutex<LinkStore>>): aor
             return aortix.json(item)
         }
         if tag == TAG_REDIRECT {
-            let code = ctx.param("code") ?? ""
+            let code = ctx.param_decoded("code") ?? ""
             let target: Option<str> = std.sync.Shared.with_mutex(store) { mut st =>
                 match find_link_idx(st.items.view_of(), code) {
                     .Some(idx) => {
@@ -154,7 +154,7 @@ layer ShortenerHost(move store: std.sync.Shared<std.sync.Mutex<LinkStore>>): aor
             return aortix.redirect(url, 302u16)
         }
         if tag == TAG_DELETE {
-            let code = ctx.param("code") ?? ""
+            let code = ctx.param_decoded("code") ?? ""
             let removed: bool = std.sync.Shared.with_mutex(store) { mut st =>
                 match find_link_idx(st.items.view_of(), code) {
                     .Some(idx) => {

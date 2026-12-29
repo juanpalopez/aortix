@@ -56,6 +56,9 @@ jobs:
       - name: Release hygiene and README benchmark parity
         run: ./scripts/check_release_hygiene.sh
 
+      - name: Hot-path static register spill check
+        run: ./scripts/check_hotpath_spills.sh
+
       - name: Live HTTP/1.1 compliance and hardening suite
         run: python3 verify_aortix.py
 

@@ -27,6 +27,28 @@ pub enum HttpError {
     Custom { status: u16, msg: str }
 }
 
+pub fn HttpError.status_code(e: HttpError) -> u16 {
+    match e {
+        .BadRequest { .. } => 400u16
+        .Unauthorized { .. } => 401u16
+        .Forbidden { .. } => 403u16
+        .NotFound { .. } => 404u16
+        .Internal { .. } => 500u16
+        .Custom { status, .. } => status
+    }
+}
+
+pub fn HttpError.message(e: HttpError) -> str {
+    match e {
+        .BadRequest { msg } => msg.clone()
+        .Unauthorized { msg } => msg.clone()
+        .Forbidden { msg } => msg.clone()
+        .NotFound { msg } => msg.clone()
+        .Internal { msg } => msg.clone()
+        .Custom { msg, .. } => msg.clone()
+    }
+}
+
 pub fn HttpError.into_res(e: HttpError) -> Res {
     match e {
         .BadRequest { msg } => bad_request(msg)
@@ -198,13 +220,18 @@ pub fn is_safe_header_name(s: str) -> bool {
 pub fn is_safe_header_part(s: str) -> bool {
     let b: [u8] = s
     let i: u64 = 0u64
+    let has_vchar = false
     while i < b.len() {
-        if b[i] == 13u8 || b[i] == 10u8 || b[i] == 0u8 {
+        let ch = b[i]
+        if (ch < 32u8 && ch != 9u8) || ch == 127u8 {
             return false
+        }
+        if ch != 32u8 && ch != 9u8 {
+            has_vchar = true
         }
         i += 1u64
     }
-    !s.is_empty()
+    has_vchar
 }
 
 pub fn sanitize_header_value(s: str, fallback: str) -> str {
@@ -406,6 +433,13 @@ priv fn etag_matches(if_none_match: str, etag: str) -> bool {
     false
 }
 
+@derive(Copy)
+pub struct File304Hint {
+    pub is_file_304: bool = false
+    pub compressible: bool = false
+    pub body_len: u64 = 0u64
+}
+
 priv fn read_checked_regular_file(
     mut res: Res,
     target_real: str,
@@ -414,16 +448,16 @@ priv fn read_checked_regular_file(
     override_ct: Option<str>,
     req_method: Method,
     if_none_match: Option<str>,
-) needs { std.sys.Fs } {
+) -> File304Hint needs { std.sys.Fs } {
     if !is_within_root(target_real, root_real) {
         set_file_err(mut res, 403u16, "Forbidden")
-        return
+        return File304Hint {}
     }
     let st = match try std.sys.Fs.stat(target_real) {
         .Ok(s) => s
         .Err(err) => {
             set_io_err(mut res, err.kind)
-            return
+            return File304Hint {}
         }
     }
     if st.kind != .File {
@@ -432,21 +466,26 @@ priv fn read_checked_regular_file(
         } else {
             set_file_err(mut res, 403u16, "Forbidden")
         }
-        return
+        return File304Hint {}
     }
     if max_file_bytes > 0u64 && st.len > max_file_bytes {
         set_file_err(mut res, 413u16, "Payload Too Large")
-        return
+        return File304Hint {}
     }
     let etag = "\"${st.inode}-${st.modified.ns}-${st.len}\""
     if (req_method == .Get || req_method == .Head) {
         if if_none_match is .Some(inm) {
             if etag_matches(inm, etag) {
+                let effective_ct = match override_ct {
+                    .Some(ct) => ct
+                    .None => res.content_type
+                }
+                let comp = is_compressible_content_type(effective_ct)
                 res.status = 304u16
                 res.content_type = ""
                 res.body = .Text { text: "" }
                 res.add_header("ETag", etag)
-                return
+                return File304Hint { is_file_304: true, compressible: comp, body_len: st.len }
             }
         }
     }
@@ -462,31 +501,32 @@ priv fn read_checked_regular_file(
             set_io_err(mut res, err.kind)
         }
     }
+    File304Hint {}
 }
 
-pub fn resolve_file_body_conditional(
+pub fn resolve_file_body_conditional_hint(
     mut res: Res,
     max_file_bytes: u64,
     req_method: Method,
     if_none_match: Option<str>,
-) needs { std.sys.Fs } {
+) -> File304Hint needs { std.sys.Fs } {
     let target_info: Option<(str, str)> = match res.body {
         .File { path, root } => .Some((path.clone(), root.clone()))
         _ => .None
     }
     let .Some((path, root)) = target_info else {
-        return
+        return File304Hint {}
     }
     if !is_safe_file_path(path) {
         set_file_err(mut res, 403u16, "Forbidden")
-        return
+        return File304Hint {}
     }
     let base_root = if root.is_empty() {
         "."
     } else {
         if !is_safe_file_path(root) {
             set_file_err(mut res, 403u16, "Forbidden")
-            return
+            return File304Hint {}
         }
         root
     }
@@ -494,25 +534,25 @@ pub fn resolve_file_body_conditional(
         .Ok(r) => r
         .Err(err) => {
             set_io_err(mut res, err.kind)
-            return
+            return File304Hint {}
         }
     }
     let target_real = match try std.sys.Fs.resolve(path) {
         .Ok(t) => t
         .Err(err) => {
             set_io_err(mut res, err.kind)
-            return
+            return File304Hint {}
         }
     }
     if !is_within_root(target_real, root_real) {
         set_file_err(mut res, 403u16, "Forbidden")
-        return
+        return File304Hint {}
     }
     let st = match try std.sys.Fs.stat(target_real) {
         .Ok(s) => s
         .Err(err) => {
             set_io_err(mut res, err.kind)
-            return
+            return File304Hint {}
         }
     }
     if st.kind == .Dir {
@@ -525,10 +565,10 @@ pub fn resolve_file_body_conditional(
             .Ok(t) => t
             .Err(err) => {
                 set_io_err(mut res, err.kind)
-                return
+                return File304Hint {}
             }
         }
-        read_checked_regular_file(
+        return read_checked_regular_file(
             mut res,
             idx_real,
             root_real,
@@ -537,9 +577,17 @@ pub fn resolve_file_body_conditional(
             req_method,
             if_none_match,
         )
-        return
     }
     read_checked_regular_file(mut res, target_real, root_real, max_file_bytes, .None, req_method, if_none_match)
+}
+
+pub fn resolve_file_body_conditional(
+    mut res: Res,
+    max_file_bytes: u64,
+    req_method: Method,
+    if_none_match: Option<str>,
+) needs { std.sys.Fs } {
+    let _ = resolve_file_body_conditional_hint(mut res, max_file_bytes, req_method, if_none_match)
 }
 
 pub fn resolve_file_body(mut res: Res, max_file_bytes: u64) needs { std.sys.Fs } {

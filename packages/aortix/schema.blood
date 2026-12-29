@@ -701,6 +701,442 @@ priv fn check_duplicate_keys(val: std.json.Value, path: str, mut issues: Vec<Val
     }
 }
 
+priv fn validate_string_constraints(
+    sv: str,
+    min_len: Option<u64>,
+    max_len: Option<u64>,
+    format: str,
+    allowed: [str],
+    path: str,
+    mut issues: Vec<ValidationIssue>,
+) {
+    if min_len.is_some() || max_len.is_some() {
+        let n = unicode_char_count(sv)
+        if min_len is .Some(lo) {
+            if n < lo {
+                issues.push(ValidationIssue { path: path.clone(), message: "length must be at least $lo" })
+            }
+        }
+        if max_len is .Some(hi) {
+            if n > hi {
+                issues.push(ValidationIssue { path: path.clone(), message: "length must be at most $hi" })
+            }
+        }
+    }
+    if !allowed.is_empty() {
+        let ok = false
+        let ai: u64 = 0u64
+        while ai < allowed.len() {
+            if allowed[ai] == sv {
+                ok = true
+                break
+            }
+            ai += 1u64
+        }
+        if !ok {
+            issues.push(ValidationIssue { path: path.clone(), message: "value not in allowed enum" })
+        }
+    }
+    if format == "email" && !is_valid_email(sv) {
+        issues.push(ValidationIssue { path: path.clone(), message: "expected valid email" })
+    } else if format == "uri" && !is_valid_uri(sv) {
+        issues.push(ValidationIssue { path: path.clone(), message: "expected valid URI" })
+    } else if format == "uuid" && !is_valid_uuid(sv) {
+        issues.push(ValidationIssue { path: path.clone(), message: "expected valid UUID" })
+    }
+}
+
+priv fn validate_parsed_int_bounds(
+    parsed: ParsedJsonInt,
+    min: Option<i64>,
+    max: Option<i64>,
+    path: str,
+    mut issues: Vec<ValidationIssue>,
+) {
+    match parsed {
+        .NotInteger => {
+            issues.push(ValidationIssue { path: path.clone(), message: "expected integer" })
+        }
+        .Signed { v } => {
+            if min is .Some(lo) {
+                if v < lo {
+                    issues.push(ValidationIssue { path: path.clone(), message: "must be >= $lo" })
+                }
+            }
+            if max is .Some(hi) {
+                if v > hi {
+                    issues.push(ValidationIssue { path: path.clone(), message: "must be <= $hi" })
+                }
+            }
+        }
+        .Unsigned { v } => {
+            if min is .Some(lo) {
+                if lo > 0i64 && v < lo.to_u64() {
+                    issues.push(ValidationIssue { path: path.clone(), message: "must be >= $lo" })
+                }
+            }
+            if max is .Some(hi) {
+                if hi < 0i64 || v > hi.to_u64() {
+                    issues.push(ValidationIssue { path: path.clone(), message: "must be <= $hi" })
+                }
+            }
+        }
+        .OutOfRange { negative } => {
+            if negative {
+                if min is .Some(lo) {
+                    issues.push(ValidationIssue { path: path.clone(), message: "must be >= $lo" })
+                }
+            } else {
+                if max is .Some(hi) {
+                    issues.push(ValidationIssue { path: path.clone(), message: "must be <= $hi" })
+                }
+            }
+        }
+    }
+}
+
+priv fn is_strict_param_int(raw: str) -> bool {
+    let b: [u8] = raw
+    let len = b.len()
+    if len == 0u64 {
+        return false
+    }
+    let negative = false
+    let i: u64 = 0u64
+    if b[0u64] == 45u8 {
+        if len == 1u64 {
+            return false
+        }
+        negative = true
+        i = 1u64
+    }
+    let any_nonzero = false
+    while i < len {
+        let ch = b[i]
+        if ch < 48u8 || ch > 57u8 {
+            return false
+        }
+        if ch != 48u8 {
+            any_nonzero = true
+        }
+        i += 1u64
+    }
+    if negative && !any_nonzero {
+        return false
+    }
+    true
+}
+
+priv fn is_strict_param_number(raw: str) -> bool {
+    let b: [u8] = raw
+    let len = b.len()
+    if len == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    if b[0u64] == 45u8 {
+        i = 1u64
+    }
+    let int_start = i
+    while i < len && b[i] >= 48u8 && b[i] <= 57u8 {
+        i += 1u64
+    }
+    if i == int_start {
+        return false
+    }
+    if i < len && b[i] == 46u8 {
+        i += 1u64
+        let frac_start = i
+        while i < len && b[i] >= 48u8 && b[i] <= 57u8 {
+            i += 1u64
+        }
+        if i == frac_start {
+            return false
+        }
+    }
+    if i < len && (b[i] == 101u8 || b[i] == 69u8) {
+        i += 1u64
+        if i < len && (b[i] == 43u8 || b[i] == 45u8) {
+            i += 1u64
+        }
+        let exp_start = i
+        while i < len && b[i] >= 48u8 && b[i] <= 57u8 {
+            i += 1u64
+        }
+        if i == exp_start {
+            return false
+        }
+    }
+    i == len
+}
+
+@derive(Copy, std.Eq)
+pub enum ParamSchemaKind {
+    Scalar
+    Array
+    Object
+    InvalidRef
+}
+
+priv fn resolved_param_kind_rec(s: Schema, components: [NamedSchema], depth: u64) -> ParamSchemaKind {
+    if depth > 32u64 {
+        return .InvalidRef
+    }
+    match s.kind {
+        .Ref { name } => {
+            if find_named_schema_idx(components, name) is .Some(idx) {
+                resolved_param_kind_rec(components[idx].schema, components, depth + 1u64)
+            } else {
+                .InvalidRef
+            }
+        }
+        .Array { .. } => .Array
+        .Object { .. } => .Object
+        _ => .Scalar
+    }
+}
+
+pub fn Schema.resolved_param_kind(s: Schema, components: [NamedSchema]) -> ParamSchemaKind {
+    resolved_param_kind_rec(s, components, 0u64)
+}
+
+priv fn append_prefixed_issues(base_path: str, sub_issues: [ValidationIssue], mut out: Vec<ValidationIssue>) {
+    let i: u64 = 0u64
+    while i < sub_issues.len() {
+        let sub = sub_issues[i]
+        let full_path = if sub.path == "$" || sub.path.is_empty() {
+            base_path.clone()
+        } else if sub.path.starts_with("[") {
+            "${base_path}${sub.path}"
+        } else {
+            "${base_path}.${sub.path}"
+        }
+        out.push(ValidationIssue { path: full_path, message: sub.message.clone() })
+        i += 1u64
+    }
+}
+
+priv fn split_comma_items(vals: [str], trim_ws: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let vi: u64 = 0u64
+    while vi < vals.len() {
+        let b: [u8] = vals[vi]
+        let len = b.len()
+        let i: u64 = 0u64
+        while i < len {
+            let start = i
+            while i < len && b[i] != 44u8 {
+                i += 1u64
+            }
+            let end = i
+            let s = start
+            let e = end
+            if trim_ws {
+                while s < e && (b[s] == 32u8 || b[s] == 9u8) {
+                    s += 1u64
+                }
+                while e > s && (b[e - 1u64] == 32u8 || b[e - 1u64] == 9u8) {
+                    e -= 1u64
+                }
+            }
+            out.push(std.text.from_utf8_slice(b[s..e]) ?? "")
+            if i < len && b[i] == 44u8 {
+                i += 1u64
+                if i == len {
+                    out.push("")
+                }
+            }
+        }
+        vi += 1u64
+    }
+    out
+}
+
+priv fn validate_param_rec(
+    s: Schema,
+    raw: str,
+    path: str,
+    components: [NamedSchema],
+    depth: u64,
+    mut issues: Vec<ValidationIssue>,
+) {
+    if depth > 32u64 {
+        issues.push(ValidationIssue { path: path.clone(), message: "schema nesting depth exceeded" })
+        return
+    }
+    match s.kind {
+        .Any => ()
+        .Ref { name } => {
+            if find_named_schema_idx(components, name) is .Some(idx) {
+                validate_param_rec(components[idx].schema, raw, path, components, depth + 1u64, mut issues)
+            } else {
+                issues.push(ValidationIssue { path: path.clone(), message: "unknown schema reference '$name'" })
+            }
+        }
+        .String { min_len, max_len, format, allowed } => {
+            validate_string_constraints(raw, min_len, max_len, format, allowed.view_of(), path, mut issues)
+        }
+        .Integer { min, max } => {
+            if !is_strict_param_int(raw) {
+                issues.push(ValidationIssue { path: path.clone(), message: "expected integer" })
+                return
+            }
+            let parsed = parse_json_number_as_int(raw)
+            if parsed is .OutOfRange { .. } {
+                issues.push(ValidationIssue { path: path.clone(), message: "integer out of 64-bit range" })
+                return
+            }
+            validate_parsed_int_bounds(parsed, min, max, path, mut issues)
+        }
+        .Number { min, max } => {
+            if !is_strict_param_number(raw) {
+                issues.push(ValidationIssue { path: path.clone(), message: "expected number" })
+                return
+            }
+            let fv_opt = (try std.num.parse_f64(raw)).ok()
+            let .Some(fv) = fv_opt else {
+                issues.push(ValidationIssue { path: path.clone(), message: "expected number" })
+                return
+            }
+            if !(fv == fv && (fv - fv) == 0.0f64) {
+                issues.push(ValidationIssue { path: path.clone(), message: "expected finite number" })
+                return
+            }
+            if min is .Some(lo) {
+                if fv < lo {
+                    issues.push(ValidationIssue { path: path.clone(), message: "must be >= $lo" })
+                }
+            }
+            if max is .Some(hi) {
+                if fv > hi {
+                    issues.push(ValidationIssue { path: path.clone(), message: "must be <= $hi" })
+                }
+            }
+        }
+        .Boolean => {
+            if raw != "true" && raw != "false" {
+                issues.push(ValidationIssue { path: path.clone(), message: "expected boolean" })
+            }
+        }
+        .Array { .. } => {
+            let rb: [u8] = raw
+            let sub = s.validate_bytes_with(rb, components)
+            append_prefixed_issues(path, sub.view_of(), mut issues)
+        }
+        .Object { .. } => {
+            let rb: [u8] = raw
+            let sub = s.validate_bytes_with(rb, components)
+            append_prefixed_issues(path, sub.view_of(), mut issues)
+        }
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum ParamArrayStyle {
+    FormExplode
+    SimplePath
+    SimpleHeader
+}
+
+priv fn validate_param_values_rec(
+    s: Schema,
+    vals: [str],
+    style: ParamArrayStyle,
+    path: str,
+    components: [NamedSchema],
+    depth: u64,
+    mut issues: Vec<ValidationIssue>,
+) {
+    if depth > 32u64 {
+        issues.push(ValidationIssue { path: path.clone(), message: "schema nesting depth exceeded" })
+        return
+    }
+    match s.kind {
+        .Ref { name } => {
+            if find_named_schema_idx(components, name) is .Some(idx) {
+                validate_param_values_rec(components[idx].schema, vals, style, path, components, depth + 1u64, mut issues)
+            } else {
+                issues.push(ValidationIssue { path: path.clone(), message: "unknown schema reference '$name'" })
+            }
+        }
+        .Array { item, min_items, max_items } => {
+            let elems: Vec<str> = match style {
+                .SimplePath => split_comma_items(vals, false)
+                .SimpleHeader => split_comma_items(vals, true)
+                .FormExplode => {
+                    let copy: Vec<str> = []
+                    let vi: u64 = 0u64
+                    while vi < vals.len() {
+                        copy.push(vals[vi].clone())
+                        vi += 1u64
+                    }
+                    copy
+                }
+            }
+            let n = elems.len()
+            if min_items is .Some(lo) {
+                if n < lo {
+                    issues.push(ValidationIssue { path: path.clone(), message: "array must have at least $lo items" })
+                }
+            }
+            if max_items is .Some(hi) {
+                if n > hi {
+                    issues.push(ValidationIssue { path: path.clone(), message: "array must have at most $hi items" })
+                }
+            }
+            if !item.is_empty() {
+                let item_schema = item[0u64]
+                let ei: u64 = 0u64
+                while ei < n {
+                    validate_param_rec(item_schema, elems[ei], "${path}[$ei]", components, depth + 1u64, mut issues)
+                    ei += 1u64
+                }
+            }
+        }
+        .Object { .. } => {
+            if vals.len() > 1u64 {
+                issues.push(ValidationIssue { path: path.clone(), message: "duplicate object parameter not allowed" })
+                return
+            }
+            if vals.len() == 1u64 {
+                let rb: [u8] = vals[0u64]
+                let sub = s.validate_bytes_with(rb, components)
+                append_prefixed_issues(path, sub.view_of(), mut issues)
+            }
+        }
+        _ => {
+            if vals.len() > 1u64 {
+                issues.push(ValidationIssue { path: path.clone(), message: "duplicate scalar parameter not allowed" })
+                return
+            }
+            if vals.len() == 1u64 {
+                validate_param_rec(s, vals[0u64], path, components, depth, mut issues)
+            }
+        }
+    }
+}
+
+pub fn Schema.validate_param_values_with(
+    s: Schema,
+    vals: [str],
+    style: ParamArrayStyle,
+    path: str,
+    components: [NamedSchema],
+    mut issues: Vec<ValidationIssue>,
+) {
+    validate_param_values_rec(s, vals, style, path, components, 0u64, mut issues)
+}
+
+pub fn Schema.validate_param_str_with(
+    s: Schema,
+    raw: str,
+    path: str,
+    components: [NamedSchema],
+    mut issues: Vec<ValidationIssue>,
+) {
+    validate_param_rec(s, raw, path, components, 0u64, mut issues)
+}
+
 priv fn validate_rec(
     s: Schema,
     val: std.json.Value,
@@ -747,84 +1183,12 @@ priv fn validate_rec(
                 issues.push(ValidationIssue { path: path.clone(), message: "expected string" })
                 return
             }
-            if min_len.is_some() || max_len.is_some() {
-                let n = unicode_char_count(sv)
-                if min_len is .Some(lo) {
-                    if n < lo {
-                        issues.push(ValidationIssue { path: path.clone(), message: "length must be at least $lo" })
-                    }
-                }
-                if max_len is .Some(hi) {
-                    if n > hi {
-                        issues.push(ValidationIssue { path: path.clone(), message: "length must be at most $hi" })
-                    }
-                }
-            }
-            if !allowed.is_empty() {
-                let ok = false
-                let ai: u64 = 0u64
-                while ai < allowed.len() {
-                    if allowed[ai] == sv {
-                        ok = true
-                        break
-                    }
-                    ai += 1u64
-                }
-                if !ok {
-                    issues.push(ValidationIssue { path: path.clone(), message: "value not in allowed enum" })
-                }
-            }
-            if format == "email" && !is_valid_email(sv) {
-                issues.push(ValidationIssue { path: path.clone(), message: "expected valid email" })
-            } else if format == "uri" && !is_valid_uri(sv) {
-                issues.push(ValidationIssue { path: path.clone(), message: "expected valid URI" })
-            } else if format == "uuid" && !is_valid_uuid(sv) {
-                issues.push(ValidationIssue { path: path.clone(), message: "expected valid UUID" })
-            }
+            validate_string_constraints(sv, min_len, max_len, format, allowed.view_of(), path, mut issues)
         }
         .Integer { min, max } => {
             match val {
                 .Number { value } => {
-                    match parse_json_number_as_int(value.text) {
-                        .NotInteger => {
-                            issues.push(ValidationIssue { path: path.clone(), message: "expected integer" })
-                        }
-                        .Signed { v } => {
-                            if min is .Some(lo) {
-                                if v < lo {
-                                    issues.push(ValidationIssue { path: path.clone(), message: "must be >= $lo" })
-                                }
-                            }
-                            if max is .Some(hi) {
-                                if v > hi {
-                                    issues.push(ValidationIssue { path: path.clone(), message: "must be <= $hi" })
-                                }
-                            }
-                        }
-                        .Unsigned { v } => {
-                            if min is .Some(lo) {
-                                if lo > 0i64 && v < lo.to_u64() {
-                                    issues.push(ValidationIssue { path: path.clone(), message: "must be >= $lo" })
-                                }
-                            }
-                            if max is .Some(hi) {
-                                if hi < 0i64 || v > hi.to_u64() {
-                                    issues.push(ValidationIssue { path: path.clone(), message: "must be <= $hi" })
-                                }
-                            }
-                        }
-                        .OutOfRange { negative } => {
-                            if negative {
-                                if min is .Some(lo) {
-                                    issues.push(ValidationIssue { path: path.clone(), message: "must be >= $lo" })
-                                }
-                            } else {
-                                if max is .Some(hi) {
-                                    issues.push(ValidationIssue { path: path.clone(), message: "must be <= $hi" })
-                                }
-                            }
-                        }
-                    }
+                    validate_parsed_int_bounds(parse_json_number_as_int(value.text), min, max, path, mut issues)
                 }
                 _ => {
                     issues.push(ValidationIssue { path: path.clone(), message: "expected integer" })
@@ -834,6 +1198,10 @@ priv fn validate_rec(
         .Number { min, max } => {
             let .Some(fv) = val.as_f64() else {
                 issues.push(ValidationIssue { path: path.clone(), message: "expected number" })
+                return
+            }
+            if !(fv == fv && (fv - fv) == 0.0f64) {
+                issues.push(ValidationIssue { path: path.clone(), message: "expected finite number" })
                 return
             }
             if min is .Some(lo) {

@@ -1,6 +1,6 @@
 Package {
     name: "aortix_url_shortener"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "aortix_url_shortener.main"
     deps: [
         Dep { name: "aortix", caps: [.Fs, .Net, .Clock, .Stdio, .Scheduler, .Process] }

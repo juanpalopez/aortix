@@ -1,6 +1,6 @@
 Package {
     name: "aortix_cli"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "aortix_cli.main"
     deps: [
         Dep { name: "aortix", caps: [.Fs, .Net, .Clock, .Stdio, .Scheduler, .Process] }

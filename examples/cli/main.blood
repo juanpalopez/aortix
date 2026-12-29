@@ -18,6 +18,12 @@ struct EchoResp {
     pub at: i64
 }
 
+@derive(std.Json)
+struct DemoErrorResp {
+    pub path: str
+    pub error: str
+}
+
 const HOST_TAG_TIME: u64 = 1u64
 const HOST_TAG_FILE: u64 = 2u64
 
@@ -104,9 +110,14 @@ priv fn build_demo_app() -> aortix.App<()> {
             allow_credentials: true
             ..aortix.CorsConfig {}
         })
+        .with_compression(aortix.CompressionConfig {
+            min_bytes: 256u64
+            ..aortix.CompressionConfig {}
+        })
+        .with_security_headers()
         .with_openapi(aortix.OpenApiConfig {
             title: "Aortix Demo API"
-            version: "0.1.0"
+            version: "0.2.0"
             ..aortix.OpenApiConfig {}
         })
         .with_schema(
@@ -161,6 +172,20 @@ priv fn build_demo_app() -> aortix.App<()> {
                 .with_body(aortix.Schema.ref_name("ValidatedInput"))
                 .with_response(201u16, "Accepted", aortix.Schema.ref_name("ValidatedInput"))
         )
+        .get("/contract/:id") { ctx =>
+            aortix.text("${ctx.param_decoded("id") ?? ""}:${ctx.query_decoded("mode") ?? ""}")
+        }
+        .doc(
+            aortix.RouteDoc.new("Full contract endpoint")
+                .with_tag("demo")
+                .with_path_param("id", "Item ID", aortix.Schema.integer().min_i64(1i64).max_i64(100i64))
+                .with_query_param("mode", "Mode", true, aortix.Schema.string().enum_values(["fast", "safe"]))
+                .with_header_param("X-Trace-Id", "Trace UUID", true, aortix.Schema.string().format("uuid"))
+        )
+        .host_get("/demo-err", 999u64)
+        .on_error { ctx, err =>
+            aortix.json(DemoErrorResp { path: ctx.path.clone(), error: err.message() }).with_status(err.status_code())
+        }
         .get("/no-content") { _ => aortix.no_content() }
         .get("/pkg-file") { _ => aortix.file("workspace.blood", "text/plain") }
         .on_not_found { _ => aortix.not_found("route not found") }

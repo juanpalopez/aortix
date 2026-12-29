@@ -44,6 +44,7 @@ pub struct RouteDoc {
     pub tags: Vec<str> = []
     pub deprecated: bool = false
     pub params: Vec<ParamDoc> = []
+    pub validate_params: bool = true
     pub request_body: Option<Schema> = .None
     pub request_content_type: str = "application/json"
     pub request_required: bool = true
@@ -86,12 +87,35 @@ pub fn RouteDoc.with_deprecated(move d: RouteDoc) -> RouteDoc {
     d
 }
 
+priv fn eq_ascii_ci_str(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ab.len() {
+        if lower_ascii(ab[i]) != lower_ascii(bb[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
 priv fn upsert_param_doc(mut params: Vec<ParamDoc>, move p: ParamDoc) {
     let i: u64 = 0u64
     while i < params.len() {
-        if params[i].name == p.name && params[i].location == p.location {
-            params[i] = move p
-            return
+        if params[i].location == p.location {
+            let same = if p.location == "header" {
+                eq_ascii_ci_str(params[i].name, p.name)
+            } else {
+                params[i].name == p.name
+            }
+            if same {
+                params[i] = move p
+                return
+            }
         }
         i += 1u64
     }
@@ -128,6 +152,22 @@ pub fn RouteDoc.with_header_param(move d: RouteDoc, name: str, desc: str, requir
         required: required
         schema: move schema
     })
+    d
+}
+
+pub fn RouteDoc.with_cookie_param(move d: RouteDoc, name: str, desc: str, required: bool, move schema: Schema) -> RouteDoc {
+    upsert_param_doc(mut d.params, ParamDoc {
+        name: name.clone()
+        location: "cookie"
+        description: desc.clone()
+        required: required
+        schema: move schema
+    })
+    d
+}
+
+pub fn RouteDoc.with_params_doc_only(move d: RouteDoc) -> RouteDoc {
+    d.validate_params = false
     d
 }
 
@@ -272,7 +312,7 @@ priv fn canonical_path_sig(openapi_path: str) -> str {
     out.to_str() ?? openapi_path.clone()
 }
 
-priv fn extract_openapi_param_names(openapi_path: str) -> Vec<str> {
+pub fn extract_openapi_param_names(openapi_path: str) -> Vec<str> {
     let out: Vec<str> = []
     let b: [u8] = openapi_path
     let len = b.len()
@@ -297,19 +337,34 @@ priv fn extract_openapi_param_names(openapi_path: str) -> Vec<str> {
     out
 }
 
-priv fn has_param_doc(params: [ParamDoc], name: str, loc: str) -> bool {
+priv fn find_param_doc_idx(params: [ParamDoc], name: str, loc: str) -> Option<u64> {
     let i: u64 = 0u64
     while i < params.len() {
-        if params[i].name == name && params[i].location == loc {
-            return true
+        if params[i].location == loc && params[i].name == name {
+            return .Some(i)
         }
         i += 1u64
     }
-    false
+    .None
 }
 
-priv fn write_operation(mut w: std.json.Writer, meta: RouteMeta, canonical_path: str) {
+priv fn write_param_schema_or_content(mut po: std.json.Writer, schema: Schema, schemas: [NamedSchema]) {
+    if schema.resolved_param_kind(schemas) == .Object {
+        po.field_object("content") { mut co =>
+            co.field_object("application/json") { mut mto =>
+                mto.key("schema")
+                schema.write_json(mut mto)
+            }
+        }
+    } else {
+        po.key("schema")
+        schema.write_json(mut po)
+    }
+}
+
+priv fn write_operation(mut w: std.json.Writer, meta: RouteMeta, canonical_path: str, schemas: [NamedSchema]) {
     let auto_params = extract_openapi_param_names(canonical_path)
+    let route_params = extract_openapi_param_names(route_path_to_openapi(meta.path))
     w.object { mut op =>
         let explicit_params: Vec<ParamDoc> = []
         let has_responses = false
@@ -384,40 +439,64 @@ priv fn write_operation(mut w: std.json.Writer, meta: RouteMeta, canonical_path:
             }
         }
 
-        let need_params = !explicit_params.is_empty() || !auto_params.is_empty()
+        let has_non_path_explicit = false
+        let check_i: u64 = 0u64
+        while check_i < explicit_params.len() {
+            if explicit_params[check_i].location != "path" {
+                has_non_path_explicit = true
+                break
+            }
+            check_i += 1u64
+        }
+
+        let need_params = has_non_path_explicit || !auto_params.is_empty()
         if need_params {
             op.field_array("parameters") { mut pa =>
-                let ei: u64 = 0u64
-                while ei < explicit_params.len() {
-                    let pd = explicit_params[ei]
-                    // If explicit path param name differs from canonical template, skip here and let auto_params emit canonical
-                    if pd.location != "path" || auto_params.contains(pd.name) {
-                        pa.object { mut po =>
-                            po.field_str("name", pd.name)
-                            po.field_str("in", pd.location)
-                            po.field_bool("required", pd.required || pd.location == "path")
-                            if !pd.description.is_empty() {
-                                po.field_str("description", pd.description)
-                            }
-                            po.key("schema")
-                            pd.schema.write_json(mut po)
-                        }
-                    }
-                    ei += 1u64
-                }
+                // Emit path parameters positionally under canonical names, preserving explicit schemas
+                // even when /users/:id and /users/:user_id collapse onto /users/{id}.
                 let ai: u64 = 0u64
                 while ai < auto_params.len() {
-                    let pname = auto_params[ai]
-                    if !has_param_doc(explicit_params.view_of(), pname, "path") {
-                        pa.object { mut po =>
-                            po.field_str("name", pname)
-                            po.field_str("in", "path")
-                            po.field_bool("required", true)
-                            po.key("schema")
-                            Schema.string().write_json(mut po)
+                    let cname = auto_params[ai]
+                    let rname = if ai < route_params.len() { route_params[ai] } else { cname }
+                    let matched_idx: Option<u64> = match find_param_doc_idx(explicit_params.view_of(), rname, "path") {
+                        .Some(idx) => .Some(idx)
+                        .None => find_param_doc_idx(explicit_params.view_of(), cname, "path")
+                    }
+                    pa.object { mut po =>
+                        po.field_str("name", cname)
+                        po.field_str("in", "path")
+                        po.field_bool("required", true)
+                        match matched_idx {
+                            .Some(idx) => {
+                                let pd = explicit_params[idx]
+                                if !pd.description.is_empty() {
+                                    po.field_str("description", pd.description)
+                                }
+                                write_param_schema_or_content(mut po, pd.schema, schemas)
+                            }
+                            .None => {
+                                po.key("schema")
+                                Schema.string().write_json(mut po)
+                            }
                         }
                     }
                     ai += 1u64
+                }
+                let ei: u64 = 0u64
+                while ei < explicit_params.len() {
+                    let pd = explicit_params[ei]
+                    if pd.location != "path" {
+                        pa.object { mut po =>
+                            po.field_str("name", pd.name)
+                            po.field_str("in", pd.location)
+                            po.field_bool("required", pd.required)
+                            if !pd.description.is_empty() {
+                                po.field_str("description", pd.description)
+                            }
+                            write_param_schema_or_content(mut po, pd.schema, schemas)
+                        }
+                    }
+                    ei += 1u64
                 }
             }
         }
@@ -503,7 +582,7 @@ pub fn build_openapi_json(
                                     if (seen_methods & mbit) == 0u8 {
                                         seen_methods = seen_methods | mbit
                                         item_obj.key(mkey)
-                                        write_operation(mut item_obj, m, target_path)
+                                        write_operation(mut item_obj, m, target_path, schemas)
                                     }
                                 }
                             }

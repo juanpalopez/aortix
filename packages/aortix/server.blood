@@ -417,10 +417,17 @@ priv fn process_read_buf<S: std.Clone + std.Storable>(
             conns[slot_idx].req_start_sec = 0i64
         }
 
-        if hit_incomplete && !conns[slot_idx].close_after_write && conns[slot_idx].read_buf.len() >= max_read {
-            conns[slot_idx].write_buf.push_bytes(app.errors.headers_too_large.close_bytes.view_of())
-            conns[slot_idx].close_after_write = true
-            conns[slot_idx].read_buf = std.bytes.Bytes.new()
+        if hit_incomplete && !conns[slot_idx].close_after_write {
+            let (headers_done, eff_max_read) = incomplete_read_budget(conns[slot_idx].read_buf.view_of(), max_read, max_body)
+            if conns[slot_idx].read_buf.len() >= eff_max_read {
+                if headers_done {
+                    conns[slot_idx].write_buf.push_bytes(app.errors.payload_too_large.close_bytes.view_of())
+                } else {
+                    conns[slot_idx].write_buf.push_bytes(app.errors.headers_too_large.close_bytes.view_of())
+                }
+                conns[slot_idx].close_after_write = true
+                conns[slot_idx].read_buf = std.bytes.Bytes.new()
+            }
         }
 
         if conns[slot_idx].peer_eof && !hit_write_cap {
@@ -469,10 +476,11 @@ priv fn handle_readable_slow<S: std.Clone + std.Storable>(
 ) needs { std.sys.Poll, std.sys.Net, HostHandler, AccessLogger, std.sys.Fs } {
     let raw = conns[slot_idx].fd_raw
     let max_read = app.config.max_read_buf
+    let (_, eff_max_read) = incomplete_read_budget(conns[slot_idx].read_buf.view_of(), max_read, app.config.max_body_bytes)
     let fd = std.os.from_raw(raw)
     let fatal_err = false
-    let budget = if max_read > conns[slot_idx].read_buf.len() {
-        max_read - conns[slot_idx].read_buf.len()
+    let budget = if eff_max_read > conns[slot_idx].read_buf.len() {
+        eff_max_read - conns[slot_idx].read_buf.len()
     } else {
         0u64
     }
@@ -640,10 +648,20 @@ priv fn handle_readable<S: std.Clone + std.Storable>(
 
         if pos < rlen && !close_after {
             let rem = rlen - pos
+            let rejected_cap = false
             if hit_incomplete && rem >= max_read {
-                scratch_write.push_bytes(app.errors.headers_too_large.close_bytes.view_of())
-                close_after = true
-            } else if !peer_eof || hit_write_cap {
+                let (headers_done, eff_max_read) = incomplete_read_budget(scratch_read.view_of()[pos..rlen], max_read, max_body)
+                if rem >= eff_max_read {
+                    if headers_done {
+                        scratch_write.push_bytes(app.errors.payload_too_large.close_bytes.view_of())
+                    } else {
+                        scratch_write.push_bytes(app.errors.headers_too_large.close_bytes.view_of())
+                    }
+                    close_after = true
+                    rejected_cap = true
+                }
+            }
+            if !rejected_cap && (!peer_eof || hit_write_cap) {
                 let spilled = std.bytes.Bytes.with_capacity(rem)
                 spilled.push_bytes(scratch_read.view_of()[pos..rlen])
                 conns[slot_idx].read_buf = move spilled
@@ -761,8 +779,8 @@ priv fn handle_conn_event<S: std.Clone + std.Storable>(
     }
 }
 
-pub fn App.listen<S: std.Clone + std.Storable>(
-    move app: App<S>,
+pub fn App.listen_mut<S: std.Clone + std.Storable>(
+    mut app: App<S>,
     addr_str: str,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Signals, HostHandler, AccessLogger } fails { std.sys.IoError, std.Malformed } {
     app.compile()
@@ -872,6 +890,13 @@ pub fn App.listen<S: std.Clone + std.Storable>(
         }
     }
     close_all_slots(mut poller, mut conns, mut free_slots, mut scratch_read)
+}
+
+pub fn App.listen<S: std.Clone + std.Storable>(
+    move app: App<S>,
+    addr_str: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Signals, HostHandler, AccessLogger } fails { std.sys.IoError, std.Malformed } {
+    app.listen_mut(addr_str)?
 }
 
 linear struct WorkerStart {

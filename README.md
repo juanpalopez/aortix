@@ -4,10 +4,11 @@
 
 ## Highlights
 
-- **Fluent builder API** — chain `.static_text`, `.static_json`, `.static_dir`, `.get`/`.post`/`.put`/`.patch`/`.delete`/`.options`, `.group`, `.plugin`, `.with_cors`, `.with_openapi`, `.with_schema`, `.doc`, `.before`, `.after`, and `.on_not_found` on `App<S>`.
-- **Zero-allocation static & dynamic hot paths** — two-phase AOT static templates with flat `O(1)` exact-match dispatch (`3.73M req/s` on `pipe16_1w`, `99.5%` of raw `blood-http` at `2.3 MB` RSS) plus zero-allocation reusable `CtxScratch` dynamic routing (`3.21M req/s`), both enforced in tests with `@budget(max_heap_allocs: 0)`.
-- **Typed Schema validation + OpenAPI 3.1 + Scalar UI** — build schemas once with `Schema.object()` / `.string()` / `.integer()` / `.number()` / `.boolean()` / `.array()` / `.ref_name()`, get automatic `422 Unprocessable Entity` JSON validation (Unicode code-point lengths, duplicate-key rejection, strict `email`/`uri`/`uuid` formats, JSON Schema 2020-12 integers), AOT pre-rendered `/openapi.json` (OpenAPI `3.1.0`), and a built-in Scalar API Reference UI on `/docs` (`Scalar.createApiReference`).
-- **Hardened HTTP/1.1 engine** — `kqueue`/`std.sys.Poll` non-blocking server with L1-hot per-worker scratch buffers (`~2.3 MB` RSS), RFC 9110/9112 validation (`tchar` bitmask, strict single `Host`, `Content-Length` framing, `Transfer-Encoding` rejection, `HEAD` 0-byte body, `405` + `Allow`, sticky `Connection: close`, `431` graceful drain per RFC 9112 §9.6, full pipelined backpressure & `SHUT_WR` drain, idle timeout, Slowloris `header_timeout_sec` -> `408`, `max_connections` cap, accept-error backoff, and graceful `SIGINT`/`SIGTERM` shutdown on both 1-worker and multi-worker modes).
+- **Fluent builder API** — chain `.static_text`, `.static_json`, `.static_dir`, `.get`/`.post`/`.put`/`.patch`/`.delete`/`.options`, `.group`, `.plugin`, `.with_cors`, `.with_gzip`/`.with_compression`, `.with_security_headers`/`.with_default_header`, `.with_openapi`, `.with_schema`, `.doc`, `.before`, `.after`, `.on_error`, and `.on_not_found` on `App<S>`.
+- **Zero-allocation static & dynamic hot paths** — two-phase AOT static templates with flat `O(1)` exact-match dispatch (`3.75M req/s` on `pipe16_1w`, `99.9%` of raw `blood-http` at `2.3 MB` RSS) plus zero-allocation reusable `CtxScratch` dynamic routing (`3.21M req/s`) and zero-alloc AOT gzip/OpenAPI/Scalar templates, all enforced in tests with `@budget(max_heap_allocs: 0)`.
+- **Full Request Contract Validation + OpenAPI 3.1 + Scalar UI** — build schemas once with `Schema.object()` / `.string()` / `.integer()` / `.number()` / `.boolean()` / `.array()` / `.ref_name()`, get automatic `422 Unprocessable Entity` validation across **`path`, `query`, `header`, `cookie`, and JSON `body`** from one `RouteDoc` source of truth (OpenAPI 3.1 `style: form`/`simple` arrays, JSON `content` object params, scalar HPP duplicate rejection, strict percent/UTF-8 & 64-bit integer checks, Unicode code-point lengths, duplicate-key rejection, strict `email`/`uri`/`uuid` formats), AOT pre-rendered `/openapi.json` (OpenAPI `3.1.0`), and a built-in Scalar API Reference UI on `/docs` (`Scalar.createApiReference`).
+- **Hardened HTTP/1.1 engine** — `kqueue`/`std.sys.Poll` non-blocking server with L1-hot per-worker scratch buffers (`~2.3 MB` RSS), RFC 9110/9112 validation (`tchar` bitmask, strict single `Host`, `Content-Length` framing, bounded `Transfer-Encoding: chunked` request decoding with strict RFC 9112 §7.1.1 `chunk-ext`/trailer/bare-LF validation and anti-smuggling guards blocking `TE+CL`/HTTP/1.0/duplicate/unsupported codings, `HEAD` 0-byte body, `405` + `Allow`, sticky `Connection: close`, `431` graceful drain per RFC 9112 §9.6, full pipelined backpressure & `SHUT_WR` drain, idle timeout, Slowloris `header_timeout_sec` -> `408`, `max_connections` cap, accept-error backoff, and graceful `SIGINT`/`SIGTERM` shutdown on both 1-worker and multi-worker modes).
+- **AOT + dynamic gzip compression & security headers** — zero-dep `std.compress.gzip` compression honoring RFC 9110 `Accept-Encoding` `q`-values (including `identity` preference & `q=0` opt-out), `Cache-Control: no-transform` & `206`/`Content-Range` guards, multi-`Vary` merging, consistent `200`/`304` weak `ETag` (`W/"..."`), pre-compressing static/OpenAPI/Scalar templates AOT and reusing per-worker `CompressScratch` for dynamic responses; plus override-safe `.with_security_headers()` / `.with_default_header(...)` (including wire `400`/`408`/`413`/`431`/`500` error templates), `.on_error`, and `App.listen_mut` + `App.into_state()`.
 - **Batteries-included web DX** — functional `.plugin(...)` composition, scoped `.group(...)` middleware (preserving zero-alloc static routes outside groups and guarding `405`/`404`), built-in CORS (automatic `OPTIONS` preflight + `Vary: Origin`), `.static_dir(...)` with MIME table, `ETag`/`If-None-Match` (`304 Not Modified`), `Fs.resolve` symlink containment, `max_static_file_bytes` cap (`413`), and traversal/percent-decode guards (`403`), URL percent-decoding (`param_decoded`/`query_decoded`), form body parsing (`form`/`form_or`), multi-header reading (`headers_all`), cookie parsing/setting (`cookie`/`with_cookie`), and declarative `AccessLogger` service (`AccessLogger.Stderr` / `AccessLogger.None`).
 - **Host I/O without breaking purity** — declarative `file(path, content_type)` responses plus custom `HostHandler` shareable services for `std.sys.Fs` and `std.sys.Clock`.
 - **In-memory testing** — test routes, params, query strings, JSON payloads, schema validation, OpenAPI/Scalar output, cookies, CORS, hooks, and mocked host layers inside `blood test` without opening TCP sockets.
@@ -17,7 +18,7 @@
 `aortix` is published as a pure library package under `packages/aortix` (separate from the CLI example so `blood pkg` capability checks pass cleanly):
 
 ```sh
-blood pkg add github:pichxyaponn/aortix@v0.1.0 --path packages/aortix --caps Clock,Fs,Net,Process,Scheduler,Stdio
+blood pkg add github:pichxyaponn/aortix@v0.2.0 --path packages/aortix --caps Clock,Fs,Net,Process,Scheduler,Stdio
 ```
 
 Or inside a Blood workspace (`package.blood`):
@@ -115,7 +116,11 @@ Exact paths match in `O(1)` before dynamic segment patterns. `HEAD` automaticall
 
 - **Typed state:** `App.with_state(move my_state)` exposes `ctx.state` inside every handler (`S: std.Clone + std.Storable` for `App.listen`).
 - **Order-independent config:** `.with_config(AppConfig { ... })` can be called before or after registering static routes; `App.compile()` sanitizes `server_name`, floors `max_read_buf >= max_body_bytes + 8192`, and builds all static/error templates once. `AppConfig` configures `server_name`, `backlog`, `max_read_buf` (128 KiB), `max_write_buf` (256 KiB), `max_body_bytes` (64 KiB), `max_static_file_bytes` (16 MiB), `max_connections` (`4096`), `idle_timeout_sec` (`60`), `header_timeout_sec` (`10`, Slowloris guard returning `408`), `shutdown_timeout_sec` (`5`), and `access_log` (`false`, enabled via `.with_access_log()`).
-- **CORS:** `.with_cors(CorsConfig { ... })` automatically answers unmatched `OPTIONS` preflight requests with `204 No Content`, attaches `Access-Control-Allow-Origin` (+ `Vary: Origin` when `allow_origin != "*"` and `Access-Control-Allow-Credentials` when enabled).
+- **CORS, compression & security headers:**
+  - `.with_cors(CorsConfig { ... })` automatically answers unmatched `OPTIONS` preflight requests with `204 No Content`, attaches `Access-Control-Allow-Origin` (+ `Vary: Origin` merged cleanly with `Accept-Encoding` when compression is also enabled).
+  - `.with_gzip()` / `.with_compression(CompressionConfig { level, min_bytes, .. })` pre-compresses eligible static, `/openapi.json`, and `/docs` templates AOT and reuses a lazy per-worker `CompressScratch` for dynamic responses (honoring `Accept-Encoding` `q=0`, skipping incompressible binary MIME types, and weakening strong `ETag`s to `W/"..."`).
+  - `.with_security_headers()` and `.with_default_header(name, value)` bake default headers AOT into static/OpenAPI templates and apply override-safely across dynamic, `404`, and `405` responses.
+- **Error & state lifecycle:** `.on_error { ctx, err => ... }` customizes `HostHandler` `HttpError` responses (with `err.status_code()` and `err.message()`); `app.listen_mut(addr)?` paired with `app.into_state()` lets apps reclaim owned state after graceful shutdown.
 - **Middleware hooks & access logging:**
   - `.before { mut ctx => ... }` and `.after { ctx, mut res => ... }` are global at the root and **automatically scoped to the group prefix** when registered inside `.group("/prefix") { ... }`. Scoped hooks guard matched routes, `405`, and `404` under their prefix while keeping static routes outside that prefix on the zero-alloc fast path.
   - Access logging uses the declarative `AccessLogger` service (`aortix.AccessLogger.Stderr`, `aortix.AccessLogger.None`, or a custom layer) enabled via `.with_access_log()`.
@@ -151,7 +156,7 @@ let app = aortix.App.new()
     )
 ```
 
-- **Runtime validation:** checks Unicode code-point string lengths (not UTF-8 bytes), rejects duplicate JSON object keys (`422` parser-differential defense), validates JSON Schema integers (`1.0`, `1e2`, `u64`), strict `email` / `uri` / `uuid` formats, arrays, `$ref`, and `strict()` unknown-key rejection, while keeping unvalidated routes on the zero-alloc `CtxScratch` fast path.
+- **Runtime validation:** validates `path`, `query`, `header`, `cookie`, and JSON `body` (including decoded `Transfer-Encoding: chunked` bodies) from one `RouteDoc` source of truth (opt out with `.with_params_doc_only()` / `.with_body_doc_only()`), checking Unicode code-point string lengths, duplicate JSON object keys (`422` parser-differential defense), JSON Schema integers, strict `email`/`uri`/`uuid` formats, arrays, `$ref`, and `strict()` unknown-key rejection, while keeping unvalidated routes on the zero-alloc `CtxScratch` fast path.
 - **OpenAPI 3.1 & Scalar:** `/openapi.json` and `/docs` are compiled once in `App.compile()` as pre-rendered `StaticTemplate`s (zero runtime serialization overhead, zero impact on user static route caps), with URL scheme allowlisting and inline script escaping on Scalar's `Scalar.createApiReference('#app', ...)` mount.
 
 ### Host I/O in handlers
@@ -208,7 +213,7 @@ blood run aortix_tasks_api.main -- 127.0.0.1:8081 tasks_db.json
 ## Build, run & verify
 
 ```sh
-# Unit tests (21/21 across aortix + all examples), type check, and linter (0 lint findings)
+# Unit tests (27/27 across aortix + all examples), type check, and linter (0 lint findings)
 blood test
 blood check && blood lint
 
@@ -219,11 +224,12 @@ BLOOD_CPU=native blood build aortix_cli.main --opt 3 --lto thin -o aortix
 ./aortix --self-check
 ./aortix 127.0.0.1:8080 1 demo
 
-# Live HTTP/1.1 compliance, hardening, ETag/304, OpenAPI/Scalar/422, burst & SIGTERM suite (12 suites)
+# Live HTTP/1.1 compliance, hardening, chunked, full 422 contract, gzip, ETag/304, OpenAPI/Scalar, burst, SIGTERM & showcase examples suite (14 suites)
 python3 verify_aortix.py
 
-# Release hygiene and external `blood pkg` consumer installability checks
+# Release hygiene, hot-path register spill gate, and external `blood pkg` consumer installability checks
 ./scripts/check_release_hygiene.sh
+./scripts/check_hotpath_spills.sh
 ./scripts/check_pkg_consumer.sh
 
 # Interleaved 5-round Blood-framework benchmark runner with regression gate (set AORTIX_BENCH_DIR)
@@ -232,7 +238,7 @@ python3 bench_aortix.py 5 2 --cooldown 60 --round-cooldown 5 --min-static-ratio 
 
 ## Measured performance (Blood `0.0.26` frameworks)
 
-Measured on Apple M2 (macOS arm64), **1 worker / 1 core saturated**, **5 interleaved rounds** (2s/run + 1s warmup, 60s scenario cooldown + 5s round cooldown, `thermal_drift.detected: false` — `-0.02%` median drop on `pipe16_1w`, `1.14%` median drop on `oha_ka_1w` with 1 single-target r5 dip), **0 errors across all 50 runs**, with exact **126-byte HTTP/1.1 response parity** (`200 OK`, RFC 7231 `Date`, `Server`, `Content-Type: text/plain`, `Content-Length: 13`, body `"Hello, World!"`; raw data in [`bench_results.json`](bench_results.json)):
+Measured on Apple M2 (macOS arm64), **1 worker / 1 core saturated**, **5 interleaved rounds** (2s/run + 1s warmup, 20s scenario cooldown + 5s round cooldown, `thermal_drift.detected: false` — `-0.31%` median drop on `pipe16_1w`, `0.08%` median drop on `oha_ka_1w`, `0/5` affected targets), **0 errors across all 50 runs**, with exact **126-byte HTTP/1.1 response parity** (`200 OK`, RFC 7231 `Date`, `Server`, `Content-Type: text/plain`, `Content-Length: 13`, body `"Hello, World!"`; raw data in [`bench_results.json`](bench_results.json)):
 
 - **Workloads:**
   - `pipe16_1w` — HTTP/1.1 pipelined plaintext (`64` connections, pipeline depth `16`, `2` load-generator threads)
@@ -240,42 +246,45 @@ Measured on Apple M2 (macOS arm64), **1 worker / 1 core saturated**, **5 interle
 
 | Blood `0.0.26` Framework | `pipe16_1w` median (req/s) | `oha_ka_1w` median (req/s) | `oha` p50 / p99 | RSS |
 |---|---:|---:|---|---:|
-| **`aortix` static** (`.static_text`) | **3,734,750** | **185,812** | **0.284 / 0.613 ms** | **2.3 MB** |
-| **`aortix` dynamic** (`.get` closure, 0 allocs) | **3,214,899** | **185,855** | **0.285 / 0.611 ms** | **2.3 MB** |
-| Blood `pkg/http` (`0.0.26`, first-party) | 2,508,108 | 180,469 | 0.294 / 0.628 ms | 2.0 MB |
-| `Blust` `v0.4.0` | 1,507,733 | 170,801 | 0.316 / 0.673 ms | 2.0 MB |
+| **`aortix` static** (`.static_text`) | **3,751,940** | **187,613** | **0.283 / 0.594 ms** | **2.3 MB** |
+| **`aortix` dynamic** (`.get` closure, 0 allocs) | **3,213,794** | **186,318** | **0.285 / 0.599 ms** | **2.3 MB** |
+| Blood `pkg/http` (`0.0.26`, first-party) | 2,470,523 | 179,844 | 0.296 / 0.652 ms | 2.0 MB |
+| `Blust` `v0.4.0` | 1,513,044 | 171,379 | 0.316 / 0.673 ms | 2.0 MB |
 
-*Reference ceiling — raw hardcoded Blood TCP loop (`blood-http`, no router): `3,753,083 req/s` (`pipe16_1w`), `189,728 req/s` (`oha_ka_1w`), `0.279 / 0.571 ms` (`p50/p99`), `6.1 MB` RSS.*
+*Reference ceiling — raw hardcoded Blood TCP loop (`blood-http`, no router): `3,755,064 req/s` (`pipe16_1w`), `188,839 req/s` (`oha_ka_1w`), `0.280 / 0.584 ms` (`p50/p99`), `6.1 MB` RSS.*
 
 Key takeaways (same machine, same compiler `blood 0.0.26`, same interleaved harness):
-- **`aortix` static** runs **1.49x** faster than Blood's first-party `pkg/http` and **2.48x** faster than `Blust v0.4.0` on `pipe16_1w` (**+3.0%** / **+8.8%** on `oha_ka_1w`), reaching **99.5%** of our raw TCP baseline at **2.3 MB RSS** (thanks to L1-hot per-worker scratch buffers and bitmask wire parsing).
-- **`aortix` dynamic** (`.get` closure with full `O(1)` `ExactSlot` routing and zero-allocation `CtxScratch` reuse) runs **1.28x** faster than `Blood pkg/http` and **2.13x** faster than `Blust v0.4.0` on `pipe16_1w` (**+3.0%** / **+8.8%** on `oha_ka_1w`).
+- **`aortix` static** runs **1.52x** faster than Blood's first-party `pkg/http` and **2.48x** faster than `Blust v0.4.0` on `pipe16_1w` (**+4.3%** / **+9.5%** on `oha_ka_1w`), reaching **99.9%** of our raw TCP baseline at **2.3 MB RSS** (thanks to L1-hot per-worker scratch buffers and bitmask wire parsing).
+- **`aortix` dynamic** (`.get` closure with full `O(1)` `ExactSlot` routing and zero-allocation `CtxScratch` reuse) runs **1.30x** faster than `Blood pkg/http` and **2.12x** faster than `Blust v0.4.0` on `pipe16_1w` (**+3.6%** / **+8.7%** on `oha_ka_1w`).
 
 ## Workspace structure
 
 | Path | Responsibility |
 |---|---|
 | `workspace.blood` | Workspace manifest (`packages/*`, `examples/*`, pinned to Blood `0.0.26`) |
-| `packages/aortix/package.blood` | Pure library package manifest (`aortix` v0.1.0, no `entry`, explicit `caps`) |
-| `packages/aortix/wire.blood` | RFC 9110/9112 bitmask parser, URL percent-decode, cookie parser, `DateCache`, `StaticTemplate`, `Allow` |
+| `packages/aortix/package.blood` | Pure library package manifest (`aortix`, no `entry`, explicit `caps`) |
+| `packages/aortix/wire.blood` | RFC 9110/9112 bitmask parser, bounded chunked request decoder, URL percent-decode, cookie parser, `DateCache`, `StaticTemplate`, `Allow` |
 | `packages/aortix/router.blood` | `O(1)` zero-alloc `ExactSlot` route map plus `:param` / `*wildcard` segment matcher |
 | `packages/aortix/response.blood` | `Res`, `HttpError`, MIME table, `resolve_file_body`, response helpers, fast wire encoder |
-| `packages/aortix/context.blood` | `Ctx<S>`, reusable `CtxScratch`, `HostCtx`, `HostHandler` shareable service, `parse_json` |
-| `packages/aortix/schema.blood` | JSON Schema Draft 2020-12 DSL, runtime `422` validator (Unicode code points, dup-key guard, formats), JSON emitter |
+| `packages/aortix/context.blood` | `Ctx<S>`, reusable `CtxScratch` (+ lazy `CompressScratch`), `HostCtx`, `HostHandler` shareable service, `parse_json` |
+| `packages/aortix/pipeline.blood` | `CompressionConfig`, RFC 9110 `Accept-Encoding` parser, AOT + dynamic `gzip`, `Vary` merge, `ETag` weakening, default/security headers |
+| `packages/aortix/schema.blood` | JSON Schema Draft 2020-12 DSL, runtime `422` validator (`path`/`query`/`header`/`cookie`/`body`), Unicode code points, dup-key guard, formats |
 | `packages/aortix/openapi.blood` | OpenAPI 3.1.0 spec builder, `RouteDoc` helpers, and hardened Scalar API Reference HTML generator |
-| `packages/aortix/app.blood` | Two-phase `App<S>`, `AppConfig`, `CorsConfig`, plugins, static dir, AOT OpenAPI/Scalar, fast paths, test client |
-| `packages/aortix/server.blood` | `kqueue`/`std.sys.Poll` engine with L1-hot shared scratch buffers, timeouts, graceful `SIGINT`/`SIGTERM` (1w & Nw) |
+| `packages/aortix/app.blood` | Two-phase `App<S>`, `AppConfig`, `CorsConfig`, `RouteValidator`, plugins, static dir, AOT OpenAPI/Scalar/gzip, `.on_error`, fast paths |
+| `packages/aortix/test_client.blood` | In-memory `TestResponse`, `handle_raw` / `test_*` helpers, and core unit/budget test suite |
+| `packages/aortix/server.blood` | `kqueue`/`std.sys.Poll` engine with L1-hot shared scratch buffers, timeouts, graceful `SIGINT`/`SIGTERM` (1w & Nw), `listen_mut` |
 | `examples/cli/` | Standalone workspace binary (`aortix_cli`) demonstrating `static`, `dynamic`, `demo`, `cap`, `--self-check` |
 | `examples/url_shortener/` | Real-world URL shortener with Web UI, `ETag`/`304`, thread-safe clicks, scoped admin auth, Schema + Scalar `/docs` |
-| `examples/tasks_api/` | Full REST CRUD API (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`) with Schema `422` validation, atomic JSON, Scalar `/docs` |
-| `verify_aortix.py` | End-to-end live TCP compliance, hardening, ETag/304, OpenAPI/Scalar/422, burst & SIGTERM test suite (12 suites) |
-| `scripts/check_release_hygiene.sh` | Pre-release hygiene check (unprovisioned URLs, `dbg`, release files) |
-| `scripts/check_pkg_consumer.sh` | External `blood pkg` consumer smoke check against `packages/aortix` |
+| `examples/tasks_api/` | Full REST CRUD API (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`) with full contract `422` validation, gzip, security headers, `.on_error`, Scalar `/docs` |
+| `verify_aortix.py` | End-to-end live TCP compliance, hardening, chunked, contract `422`, gzip, ETag/304, OpenAPI/Scalar, burst, SIGTERM & showcase examples suite (14 suites) |
+| `scripts/check_release_hygiene.sh` | Pre-release hygiene, toolchain pin parity, and README-vs-`bench_results.json` parity gate |
+| `scripts/check_hotpath_spills.sh` | Static register-spill gate (`spills=0` on `aortix.App.dispatch_slow` via `blood profile --static`) |
+| `scripts/check_pkg_consumer.sh` | External `blood pkg` consumer smoke check (v0.1 + v0.2 public APIs) against `packages/aortix` |
 | `bench_aortix.py` | Interleaved Blood-framework benchmark harness with thermal-drift check and `--min-static-ratio` gate (`bench_results.json`) |
 | `.github/workflows/ci.yml` | GitHub Actions CI matrix (`macos-15` + `ubuntu-latest`) running tests, lint, live suite, and consumer check |
 | `LICENSE` | MIT License |
 
-## Known limitations (v0.1.0)
+## Known limitations
 
-- **Multi-worker `AppFactory`** returns `App<()>`; use `App.listen` for typed `App<S>`, or share cross-worker state through a user-defined `shareable service`.
-- **HTTP/1.1 only:** chunked request `Transfer-Encoding`, TLS termination, WebSockets, and HTTP/2 are out of scope for v0.1 (run behind a TLS/reverse proxy or add in a future milestone).
+- **Multi-worker `AppFactory`** returns `App<()>`; use `App.listen` / `App.listen_mut` for typed `App<S>`, or share cross-worker state through a user-defined `shareable service`.
+- **HTTP/1.1 buffered responses:** TLS termination, SSE/chunked response streaming, WebSockets, and HTTP/2 are out of scope for core v0.2 (run behind a TLS/reverse proxy; SSE streaming is planned as a dedicated milestone).

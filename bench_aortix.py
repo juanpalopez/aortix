@@ -317,6 +317,13 @@ def main() -> None:
     blood_ver = subprocess.check_output(["blood", "--version"], text=True).strip()
     m_ver = re.search(r"blood\s+(\d+\.\d+\.\d+)", blood_ver)
     blood_short = m_ver.group(1) if m_ver else "unknown"
+    aortix_ver = "unknown"
+    aortix_pkg = os.path.join(AORTIX_DIR, "packages", "aortix", "package.blood")
+    if os.path.isfile(aortix_pkg):
+        with open(aortix_pkg, encoding="utf-8") as af:
+            m_aortix = re.search(r'version:\s*"([^"]+)"', af.read())
+            if m_aortix:
+                aortix_ver = m_aortix.group(1)
     blust_ver = "unknown"
     blust_pkg = os.path.join(BENCH_DIR, "blood-blust", "package.blood")
     if os.path.isfile(blust_pkg):
@@ -331,7 +338,7 @@ def main() -> None:
         "secs_per_run": secs,
         "versions": {
             "blood": blood_ver,
-            "aortix": "0.1.0",
+            "aortix": aortix_ver,
             "blood_pkg_http": f"{blood_short} (first-party)",
             "blust": blust_ver,
         },

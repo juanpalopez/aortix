@@ -64,6 +64,7 @@ pub struct WireRequest {
     pub body: Span
     pub next_pos: u64
     pub keep_alive: bool
+    pub is_chunked: bool = false
 }
 
 @derive(std.Eq)
@@ -188,6 +189,295 @@ priv fn parse_decimal_u64(data: [u8], start: u64, end: u64) -> Option<u64> {
         i += 1u64
     }
     .Some(acc)
+}
+
+@derive(Copy, std.Eq)
+priv enum HexChunkSize {
+    Ok { v: u64 }
+    TooLarge
+    Bad
+}
+
+// RFC 9112 §7.1.1:
+// chunk-ext      = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )
+// chunk-ext-name = token (1*tchar)
+// chunk-ext-val  = token / quoted-string
+@inline(never)
+priv fn validate_chunk_ext(data: [u8], start: u64, end: u64) -> bool {
+    let pos = start
+    while pos < end {
+        while pos < end && (data[pos] == 32u8 || data[pos] == 9u8) {
+            pos += 1u64
+        }
+        if pos >= end || data[pos] != 59u8 {
+            return false
+        }
+        pos += 1u64
+        while pos < end && (data[pos] == 32u8 || data[pos] == 9u8) {
+            pos += 1u64
+        }
+        let name_start = pos
+        while pos < end && is_tchar(data[pos]) {
+            pos += 1u64
+        }
+        if pos == name_start {
+            return false
+        }
+        let ws_start = pos
+        while pos < end && (data[pos] == 32u8 || data[pos] == 9u8) {
+            pos += 1u64
+        }
+        if pos >= end {
+            return pos == ws_start
+        }
+        if data[pos] == 59u8 {
+            continue
+        }
+        if data[pos] != 61u8 {
+            return false
+        }
+        pos += 1u64
+        while pos < end && (data[pos] == 32u8 || data[pos] == 9u8) {
+            pos += 1u64
+        }
+        if pos >= end {
+            return false
+        }
+        if data[pos] == 34u8 {
+            pos += 1u64
+            let closed = false
+            while pos < end {
+                let qb = data[pos]
+                if qb == 34u8 {
+                    pos += 1u64
+                    closed = true
+                    break
+                } else if qb == 92u8 {
+                    pos += 1u64
+                    if pos >= end {
+                        return false
+                    }
+                    let eb = data[pos]
+                    if !(eb == 9u8 || (eb >= 32u8 && eb <= 126u8) || eb >= 128u8) {
+                        return false
+                    }
+                    pos += 1u64
+                } else if qb == 9u8 || (qb >= 32u8 && qb <= 126u8) || qb >= 128u8 {
+                    pos += 1u64
+                } else {
+                    return false
+                }
+            }
+            if !closed {
+                return false
+            }
+        } else {
+            let val_start = pos
+            while pos < end && is_tchar(data[pos]) {
+                pos += 1u64
+            }
+            if pos == val_start {
+                return false
+            }
+        }
+    }
+    true
+}
+
+@inline(never)
+priv fn parse_hex_chunk_size(data: [u8], start: u64, end: u64) -> HexChunkSize {
+    if start >= end {
+        return .Bad
+    }
+    let acc: u64 = 0u64
+    let digits: u64 = 0u64
+    let overflowed = false
+    let i = start
+    while i < end {
+        let b = data[i]
+        let v: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u64()
+        } else if b == 59u8 || b == 32u8 || b == 9u8 {
+            if digits == 0u64 {
+                return .Bad
+            }
+            if !validate_chunk_ext(data, i, end) {
+                return .Bad
+            }
+            break
+        } else {
+            return .Bad
+        }
+        if acc > 67_108_864u64 {
+            overflowed = true
+        } else {
+            acc = (acc << 4u64) | v
+        }
+        digits += 1u64
+        i += 1u64
+    }
+    if digits == 0u64 {
+        return .Bad
+    }
+    if overflowed {
+        return .TooLarge
+    }
+    .Ok { v: acc }
+}
+
+@derive(Copy, std.Eq)
+priv enum ChunkScan {
+    Incomplete
+    BadRequest
+    PayloadTooLarge
+    HeaderFieldsTooLarge
+    Done { next_pos: u64 }
+}
+
+@inline(never)
+priv fn parse_chunked_body(data: [u8], body_start: u64, max_body: u64) -> ChunkScan {
+    let len = data.len()
+    let pos = body_start
+    let total: u64 = 0u64
+    let chunks: u64 = 0u64
+
+    while true {
+        if pos >= len {
+            return .Incomplete
+        }
+        let line_start = pos
+        while pos < len && data[pos] != 13u8 {
+            let b = data[pos]
+            if (b < 32u8 && b != 9u8) || b == 127u8 {
+                return .BadRequest
+            }
+            pos += 1u64
+        }
+        if pos + 1u64 >= len {
+            return .Incomplete
+        }
+        if data[pos + 1u64] != 10u8 {
+            return .BadRequest
+        }
+        let line_end = pos
+        let chunk_size: u64 = match parse_hex_chunk_size(data, line_start, line_end) {
+            .Ok { v } => v
+            .TooLarge => { return .PayloadTooLarge }
+            .Bad => { return .BadRequest }
+        }
+        pos = line_end + 2u64
+
+        if chunk_size == 0u64 {
+            // Optional trailer fields terminated by empty CRLF line (RFC 9112 §7.1.2)
+            let trailers: u64 = 0u64
+            while true {
+                if pos >= len {
+                    return .Incomplete
+                }
+                if data[pos] == 13u8 {
+                    if pos + 1u64 >= len {
+                        return .Incomplete
+                    }
+                    if data[pos + 1u64] != 10u8 {
+                        return .BadRequest
+                    }
+                    return .Done { next_pos: pos + 2u64 }
+                }
+                if !is_tchar(data[pos]) {
+                    return .BadRequest
+                }
+                if trailers >= 32u64 {
+                    return .HeaderFieldsTooLarge
+                }
+                let tname_start = pos
+                while pos < len && data[pos] != 58u8 {
+                    if !is_tchar(data[pos]) {
+                        return .BadRequest
+                    }
+                    pos += 1u64
+                }
+                if pos >= len {
+                    return .Incomplete
+                }
+                if pos == tname_start {
+                    return .BadRequest
+                }
+                pos += 1u64
+                while pos < len && data[pos] != 13u8 {
+                    let tb = data[pos]
+                    if (tb < 32u8 && tb != 9u8) || tb == 127u8 {
+                        return .BadRequest
+                    }
+                    pos += 1u64
+                }
+                if pos + 1u64 >= len {
+                    return .Incomplete
+                }
+                if data[pos + 1u64] != 10u8 {
+                    return .BadRequest
+                }
+                pos += 2u64
+                trailers += 1u64
+            }
+        }
+
+        if chunk_size > max_body || total > max_body - chunk_size {
+            return .PayloadTooLarge
+        }
+        if chunks >= 65536u64 {
+            return .BadRequest
+        }
+        let cr_pos = pos + chunk_size
+        if cr_pos >= len {
+            return .Incomplete
+        }
+        if data[cr_pos] != 13u8 {
+            return .BadRequest
+        }
+        if cr_pos + 1u64 >= len {
+            return .Incomplete
+        }
+        if data[cr_pos + 1u64] != 10u8 {
+            return .BadRequest
+        }
+        total += chunk_size
+        pos = cr_pos + 2u64
+        chunks += 1u64
+    }
+    .BadRequest
+}
+
+@inline(never)
+pub fn decode_chunked_into(chunked_wire: [u8], mut out: std.bytes.Bytes) {
+    let len = chunked_wire.len()
+    let pos: u64 = 0u64
+    while pos < len {
+        let line_start = pos
+        while pos < len && chunked_wire[pos] != 13u8 {
+            pos += 1u64
+        }
+        let line_end = pos
+        let chunk_size: u64 = match parse_hex_chunk_size(chunked_wire, line_start, line_end) {
+            .Ok { v } => v
+            _ => { return }
+        }
+        if pos + 2u64 > len {
+            return
+        }
+        pos += 2u64
+        if chunk_size == 0u64 {
+            return
+        }
+        if pos + chunk_size + 2u64 > len {
+            return
+        }
+        out.push_bytes(chunked_wire[pos..pos + chunk_size])
+        pos += chunk_size + 2u64
+    }
 }
 
 @inline(never)
@@ -324,15 +614,19 @@ pub fn parse_wire_request(data: [u8], start: u64, max_body: u64) -> WireParse {
     let headers_start = i
     let has_host = false
     let has_cl = false
+    let has_te = false
     let seen_close = false
     let content_length: u64 = 0u64
     let headers: u64 = 0u64
 
     while true {
-        if i + 1u64 >= len {
+        if i >= len {
             return .Incomplete
         }
         if data[i] == 13u8 {
+            if i + 1u64 >= len {
+                return .Incomplete
+            }
             if data[i + 1u64] != 10u8 {
                 return .BadRequest
             }
@@ -341,6 +635,28 @@ pub fn parse_wire_request(data: [u8], start: u64, max_body: u64) -> WireParse {
             }
             let headers_end = i
             let body_start = i + 2u64
+            if has_te {
+                match parse_chunked_body(data, body_start, max_body) {
+                    .Done { next_pos } => {
+                        return .Ready {
+                            req: WireRequest {
+                                method: method
+                                path: path_span
+                                query: query_span
+                                headers: Span { start: headers_start, end: headers_end }
+                                body: Span { start: body_start, end: next_pos }
+                                next_pos: next_pos
+                                keep_alive: keep_alive
+                                is_chunked: true
+                            }
+                        }
+                    }
+                    .Incomplete => { return .Incomplete }
+                    .BadRequest => { return .BadRequest }
+                    .PayloadTooLarge => { return .PayloadTooLarge }
+                    .HeaderFieldsTooLarge => { return .HeaderFieldsTooLarge }
+                }
+            }
             if content_length > max_body {
                 return .PayloadTooLarge
             }
@@ -356,6 +672,7 @@ pub fn parse_wire_request(data: [u8], start: u64, max_body: u64) -> WireParse {
                     body: Span { start: body_start, end: body_start + content_length }
                     next_pos: body_start + content_length
                     keep_alive: keep_alive
+                    is_chunked: false
                 }
             }
         }
@@ -427,6 +744,9 @@ pub fn parse_wire_request(data: [u8], start: u64, max_body: u64) -> WireParse {
                 keep_alive = true
             }
         } else if name_len == 14u64 && eq_ignore_ascii_case(data, name_start, name_end, "content-length") {
+            if has_te {
+                return .BadRequest
+            }
             match parse_decimal_u64(data, val_start, val_end) {
                 .Some(v) => {
                     if has_cl && v != content_length {
@@ -440,13 +760,81 @@ pub fn parse_wire_request(data: [u8], start: u64, max_body: u64) -> WireParse {
                 }
             }
         } else if name_len == 17u64 && eq_ignore_ascii_case(data, name_start, name_end, "transfer-encoding") {
-            return .BadRequest
+            if !is_http11 || has_te || has_cl {
+                return .BadRequest
+            }
+            if !eq_ignore_ascii_case(data, val_start, val_end, "chunked") {
+                return .BadRequest
+            }
+            has_te = true
         }
 
         i += 2u64
         headers += 1u64
     }
     .BadRequest
+}
+
+// Determine whether request headers have already terminated in an incomplete read buffer
+// and return (headers_done, effective_wire_read_limit). Chunked bodies get a bounded framing
+// allowance so valid small-chunk bodies <= max_body fit and oversized bodies return 413, not 431.
+@inline(never)
+pub fn incomplete_read_budget(data: [u8], max_read: u64, max_body: u64) -> (bool, u64) {
+    let len = data.len()
+    if len < 4u64 {
+        return (false, max_read)
+    }
+    let hdr_end = len
+    let i: u64 = 0u64
+    while i + 3u64 < len {
+        if data[i] == 13u8 && data[i + 1u64] == 10u8 && data[i + 2u64] == 13u8 && data[i + 3u64] == 10u8 {
+            hdr_end = i
+            break
+        }
+        i += 1u64
+    }
+    if hdr_end == len {
+        return (false, max_read)
+    }
+    // Check whether a Transfer-Encoding header is present in the completed header block
+    let is_chunked = false
+    let p: u64 = 0u64
+    while p < hdr_end && data[p] != 13u8 {
+        p += 1u64
+    }
+    if p + 2u64 <= hdr_end {
+        p += 2u64
+    }
+    while p < hdr_end {
+        let ns = p
+        while p < hdr_end && data[p] != 58u8 && data[p] != 13u8 {
+            p += 1u64
+        }
+        if p < hdr_end && data[p] == 58u8 {
+            if p - ns == 17u64 && eq_ignore_ascii_case(data, ns, p, "transfer-encoding") {
+                is_chunked = true
+                break
+            }
+        }
+        while p < hdr_end && data[p] != 13u8 {
+            p += 1u64
+        }
+        if p + 2u64 <= hdr_end {
+            p += 2u64
+        } else {
+            break
+        }
+    }
+    if !is_chunked {
+        return (true, max_read)
+    }
+    let chunked_cap = if max_body <= 1_048_576u64 {
+        max_body * 6u64 + 16384u64
+    } else {
+        max_body + 5_259_264u64
+    }
+    let eff = if chunked_cap > max_read { chunked_cap } else { max_read }
+    (true, eff)
 }
 
 pub fn find_header_span(data: [u8], headers: Span, target_lower: [u8]) -> Option<Span> {
@@ -484,8 +872,8 @@ pub fn find_header_span(data: [u8], headers: Span, target_lower: [u8]) -> Option
     .None
 }
 
-pub fn find_all_headers(data: [u8], headers: Span, target_lower: [u8]) -> Vec<str> {
-    let out: Vec<str> = []
+pub fn find_all_headers_opt(data: [u8], headers: Span, target_lower: [u8]) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
     let i = headers.start
     while i < headers.end {
         let name_start = i
@@ -509,9 +897,7 @@ pub fn find_all_headers(data: [u8], headers: Span, target_lower: [u8]) -> Vec<st
             val_end -= 1u64
         }
         if eq_ignore_ascii_case(data, name_start, name_end, target_lower) {
-            if (try std.text.from_utf8_slice(data[val_start..val_end])).ok() is .Some(v) {
-                out.push(v)
-            }
+            out.push((try std.text.from_utf8_slice(data[val_start..val_end])).ok())
         }
         if i + 2u64 <= headers.end {
             i += 2u64
@@ -520,6 +906,68 @@ pub fn find_all_headers(data: [u8], headers: Span, target_lower: [u8]) -> Vec<st
         }
     }
     out
+}
+
+pub fn find_all_headers(data: [u8], headers: Span, target_lower: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let all = find_all_headers_opt(data, headers, target_lower)
+    let i: u64 = 0u64
+    while i < all.len() {
+        if all[i] is .Some(v) {
+            out.push(v.clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn query_key_matches(data: [u8], start: u64, end: u64, target: [u8]) -> bool {
+    let has_enc = false
+    let k = start
+    while k < end {
+        let ch = data[k]
+        if ch == 37u8 || ch == 43u8 {
+            has_enc = true
+            break
+        }
+        k += 1u64
+    }
+    if !has_enc {
+        return eq_bytes(data, start, end, target)
+    }
+    let tlen = target.len()
+    let ti: u64 = 0u64
+    let i = start
+    while i < end {
+        let dec: u8 = if data[i] == 43u8 {
+            i += 1u64
+            32u8
+        } else if data[i] == 37u8 && i + 2u64 < end {
+            if hex_val(data[i + 1u64]) is .Some(hi) {
+                if hex_val(data[i + 2u64]) is .Some(lo) {
+                    i += 3u64
+                    (hi << 4u8) | lo
+                } else {
+                    let b = data[i]
+                    i += 1u64
+                    b
+                }
+            } else {
+                let b = data[i]
+                i += 1u64
+                b
+            }
+        } else {
+            let b = data[i]
+            i += 1u64
+            b
+        }
+        if ti >= tlen || target[ti] != dec {
+            return false
+        }
+        ti += 1u64
+    }
+    ti == tlen
 }
 
 pub fn find_query_span(data: [u8], query: Span, key: [u8]) -> Option<Span> {
@@ -535,7 +983,7 @@ pub fn find_query_span(data: [u8], query: Span, key: [u8]) -> Option<Span> {
         }
         let pair_end = i
         let k_end = if eq_pos < pair_end { eq_pos } else { pair_end }
-        if eq_bytes(data, pair_start, k_end, key) {
+        if query_key_matches(data, pair_start, k_end, key) {
             if eq_pos < pair_end {
                 return .Some(Span { start: eq_pos + 1u64, end: pair_end })
             }
@@ -546,6 +994,70 @@ pub fn find_query_span(data: [u8], query: Span, key: [u8]) -> Option<Span> {
         }
     }
     .None
+}
+
+pub fn find_all_query_values_opt(data: [u8], query: Span, key: [u8]) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    let i = query.start
+    while i < query.end {
+        let pair_start = i
+        let eq_pos = query.end
+        while i < query.end && data[i] != 38u8 {
+            if data[i] == 61u8 && eq_pos == query.end {
+                eq_pos = i
+            }
+            i += 1u64
+        }
+        let pair_end = i
+        let k_end = if eq_pos < pair_end { eq_pos } else { pair_end }
+        if query_key_matches(data, pair_start, k_end, key) {
+            if eq_pos < pair_end {
+                match (try std.text.from_utf8_slice(data[eq_pos + 1u64..pair_end])).ok() {
+                    .Some(raw_s) => {
+                        out.push(try_url_decode_query(raw_s))
+                    }
+                    .None => {
+                        out.push(.None)
+                    }
+                }
+            } else {
+                out.push(.Some(""))
+            }
+        }
+        if i < query.end && data[i] == 38u8 {
+            i += 1u64
+        }
+    }
+    out
+}
+
+pub fn find_all_query_values(data: [u8], query: Span, key: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = query.start
+    while i < query.end {
+        let pair_start = i
+        let eq_pos = query.end
+        while i < query.end && data[i] != 38u8 {
+            if data[i] == 61u8 && eq_pos == query.end {
+                eq_pos = i
+            }
+            i += 1u64
+        }
+        let pair_end = i
+        let k_end = if eq_pos < pair_end { eq_pos } else { pair_end }
+        if query_key_matches(data, pair_start, k_end, key) {
+            let val_s = if eq_pos < pair_end {
+                std.text.from_utf8_slice(data[eq_pos + 1u64..pair_end]) ?? ""
+            } else {
+                ""
+            }
+            out.push(url_decode_query(val_s))
+        }
+        if i < query.end && data[i] == 38u8 {
+            i += 1u64
+        }
+    }
+    out
 }
 
 pub struct DateCache {
@@ -638,14 +1150,15 @@ pub struct StaticTemplate {
     pub date_offset: u64
 }
 
-pub fn build_static_template(
+pub fn build_static_template_with_headers(
     status: u16,
     server_name: str,
     content_type: str,
+    extra_headers: str,
     body: [u8],
 ) -> StaticTemplate {
     let body_text = std.text.from_utf8_slice(body) ?? ""
-    let prefix = std.bytes.Bytes.with_capacity(96u64)
+    let prefix = std.bytes.Bytes.with_capacity(96u64 + extra_headers.len())
     prefix.push_str("HTTP/1.1 ")
     prefix.push_u64(status.to_u64())
     prefix.push_byte(32u8)
@@ -659,6 +1172,9 @@ pub fn build_static_template(
     prefix.push_str("\r\nContent-Type: ")
     prefix.push_str(content_type)
     prefix.push_str("\r\n")
+    if !extra_headers.is_empty() {
+        prefix.push_str(extra_headers)
+    }
 
     let ka = std.bytes.Bytes.with_capacity(prefix.len() + 2u64 + body.len())
     ka.push_bytes(prefix.view_of())
@@ -687,6 +1203,15 @@ pub fn build_static_template(
         head_close_bytes: h_cl
         date_offset: date_offset
     }
+}
+
+pub fn build_static_template(
+    status: u16,
+    server_name: str,
+    content_type: str,
+    body: [u8],
+) -> StaticTemplate {
+    build_static_template_with_headers(status, server_name, content_type, "", body)
 }
 
 pub fn StaticTemplate.stamp_date(mut t: StaticTemplate, date29: [u8]) {
@@ -747,6 +1272,44 @@ priv fn hex_val(b: u8) -> Option<u8> {
     .None
 }
 
+priv fn try_url_decode_impl(s: str, plus_as_space: bool) -> Option<str> {
+    let b: [u8] = s
+    let len = b.len()
+    let out = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        let ch = b[i]
+        if plus_as_space && ch == 43u8 {
+            out.push_byte(32u8)
+            i += 1u64
+        } else if ch == 37u8 {
+            if i + 2u64 >= len {
+                return .None
+            }
+            let .Some(hi) = hex_val(b[i + 1u64]) else {
+                return .None
+            }
+            let .Some(lo) = hex_val(b[i + 2u64]) else {
+                return .None
+            }
+            out.push_byte((hi << 4u8) | lo)
+            i += 3u64
+        } else {
+            out.push_byte(ch)
+            i += 1u64
+        }
+    }
+    (try out.to_str()).ok()
+}
+
+pub fn try_url_decode_path(s: str) -> Option<str> {
+    try_url_decode_impl(s, false)
+}
+
+pub fn try_url_decode_query(s: str) -> Option<str> {
+    try_url_decode_impl(s, true)
+}
+
 priv fn url_decode_impl(s: str, plus_as_space: bool) -> str {
     let b: [u8] = s
     let len = b.len()
@@ -783,12 +1346,10 @@ pub fn url_decode_query(s: str) -> str {
     url_decode_impl(s, true)
 }
 
-pub fn find_cookie_value(cookie_header: str, name: str) -> Option<str> {
-    if cookie_header.is_empty() || name.is_empty() {
+priv fn find_cookie_value_bytes(b: [u8], target: [u8]) -> Option<str> {
+    if b.is_empty() || target.is_empty() {
         return .None
     }
-    let b: [u8] = cookie_header
-    let target: [u8] = name
     let len = b.len()
     let i: u64 = 0u64
     while i < len {
@@ -828,12 +1389,19 @@ pub fn find_cookie_value(cookie_header: str, name: str) -> Option<str> {
     .None
 }
 
+pub fn find_cookie_value(cookie_header: str, name: str) -> Option<str> {
+    let b: [u8] = cookie_header
+    let target: [u8] = name
+    find_cookie_value_bytes(b, target)
+}
+
 pub fn find_cookie_in_header_bytes(hb: [u8], name: str) -> Option<str> {
     if hb.is_empty() || name.is_empty() {
         return .None
     }
     let len = hb.len()
     let cookie_hdr: [u8] = "cookie"
+    let target: [u8] = name
     let i: u64 = 0u64
     while i < len {
         let name_start = i
@@ -857,8 +1425,7 @@ pub fn find_cookie_in_header_bytes(hb: [u8], name: str) -> Option<str> {
             val_end -= 1u64
         }
         if name_end - name_start == 6u64 && eq_ignore_ascii_case(hb, name_start, name_end, cookie_hdr) {
-            let line = std.text.from_utf8_slice(hb[val_start..val_end]) ?? ""
-            if find_cookie_value(line, name) is .Some(v) {
+            if find_cookie_value_bytes(hb[val_start..val_end], target) is .Some(v) {
                 return .Some(v)
             }
         }
@@ -869,6 +1436,100 @@ pub fn find_cookie_in_header_bytes(hb: [u8], name: str) -> Option<str> {
         }
     }
     .None
+}
+
+priv fn collect_cookie_values_opt_bytes(b: [u8], target: [u8], mut out: Vec<Option<str>>) {
+    let len = b.len()
+    let i: u64 = 0u64
+    while i < len {
+        while i < len && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 59u8) {
+            i += 1u64
+        }
+        let k_start = i
+        let eq_pos = len
+        while i < len && b[i] != 59u8 {
+            if b[i] == 61u8 && eq_pos == len {
+                eq_pos = i
+            }
+            i += 1u64
+        }
+        let pair_end = i
+        if eq_pos < pair_end {
+            let k_end = eq_pos
+            while k_end > k_start && (b[k_end - 1u64] == 32u8 || b[k_end - 1u64] == 9u8) {
+                k_end -= 1u64
+            }
+            if eq_bytes(b, k_start, k_end, target) {
+                let v_start = eq_pos + 1u64
+                while v_start < pair_end && (b[v_start] == 32u8 || b[v_start] == 9u8) {
+                    v_start += 1u64
+                }
+                let v_end = pair_end
+                while v_end > v_start && (b[v_end - 1u64] == 32u8 || b[v_end - 1u64] == 9u8) {
+                    v_end -= 1u64
+                }
+                out.push((try std.text.from_utf8_slice(b[v_start..v_end])).ok())
+            }
+        }
+        if i < len && b[i] == 59u8 {
+            i += 1u64
+        }
+    }
+}
+
+pub fn find_all_cookies_opt_in_header_bytes(hb: [u8], name: str) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    if hb.is_empty() || name.is_empty() {
+        return out
+    }
+    let len = hb.len()
+    let cookie_hdr: [u8] = "cookie"
+    let target: [u8] = name
+    let i: u64 = 0u64
+    while i < len {
+        let name_start = i
+        while i < len && hb[i] != 58u8 {
+            i += 1u64
+        }
+        if i >= len {
+            return out
+        }
+        let name_end = i
+        i += 1u64
+        while i < len && (hb[i] == 32u8 || hb[i] == 9u8) {
+            i += 1u64
+        }
+        let val_start = i
+        while i < len && hb[i] != 13u8 {
+            i += 1u64
+        }
+        let val_end = i
+        while val_end > val_start && (hb[val_end - 1u64] == 32u8 || hb[val_end - 1u64] == 9u8) {
+            val_end -= 1u64
+        }
+        if name_end - name_start == 6u64 && eq_ignore_ascii_case(hb, name_start, name_end, cookie_hdr) {
+            collect_cookie_values_opt_bytes(hb[val_start..val_end], target, mut out)
+        }
+        if i + 2u64 <= len {
+            i += 2u64
+        } else {
+            break
+        }
+    }
+    out
+}
+
+pub fn find_all_cookies_in_header_bytes(hb: [u8], name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let all = find_all_cookies_opt_in_header_bytes(hb, name)
+    let i: u64 = 0u64
+    while i < all.len() {
+        if all[i] is .Some(v) {
+            out.push(v.clone())
+        }
+        i += 1u64
+    }
+    out
 }
 
 pub fn find_cookie_in_headers(headers_raw: str, name: str) -> Option<str> {
@@ -912,14 +1573,68 @@ test "wire parser rejects missing host, duplicate host, space before colon, tran
     let sp_colon: [u8] = "GET /plaintext HTTP/1.1\r\nHost : a\r\n\r\n"
     assert parse_wire_request(sp_colon, 0u64, 65536u64) == .BadRequest
 
-    let te: [u8] = "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
-    assert parse_wire_request(te, 0u64, 65536u64) == .BadRequest
+    let te_cl: [u8] = "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n"
+    assert parse_wire_request(te_cl, 0u64, 65536u64) == .BadRequest
+
+    let cl_te: [u8] = "POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+    assert parse_wire_request(cl_te, 0u64, 65536u64) == .BadRequest
+
+    let te_bad: [u8] = "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"
+    assert parse_wire_request(te_bad, 0u64, 65536u64) == .BadRequest
+
+    let te_dup: [u8] = "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+    assert parse_wire_request(te_dup, 0u64, 65536u64) == .BadRequest
 
     let empty_host: [u8] = "GET /plaintext HTTP/1.1\r\nHost:\r\n\r\n"
     assert parse_wire_request(empty_host, 0u64, 65536u64) == .BadRequest
 
     let space_host: [u8] = "GET /plaintext HTTP/1.1\r\nHost: evil host\r\n\r\n"
     assert parse_wire_request(space_host, 0u64, 65536u64) == .BadRequest
+}
+
+test "wire parser decodes RFC 9112 chunked requests, trailers, extensions, pipelining, and size limits" {
+    let raw: [u8] = "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: Chunked\r\n\r\n5;ext=1\r\nHello\r\n7\r\n, World\r\n0\r\nX-Trailer: ok\r\n\r\nGET /next HTTP/1.1\r\nHost: a\r\n\r\n"
+    match parse_wire_request(raw, 0u64, 65536u64) {
+        .Ready { req } => {
+            assert req.method == .Post && req.is_chunked
+            let out = std.bytes.Bytes.new()
+            decode_chunked_into(raw[req.body.start..req.body.end], mut out)
+            assert (out.to_str() ?? "") == "Hello, World"
+            // Second pipelined request starts immediately after chunked trailer CRLF
+            match parse_wire_request(raw, req.next_pos, 65536u64) {
+                .Ready { req: req2 } => {
+                    assert req2.method == .Get && !req2.is_chunked
+                    assert eq_bytes(raw, req2.path.start, req2.path.end, "/next")
+                }
+                _ => { assert false }
+            }
+        }
+        _ => { assert false }
+    }
+
+    // Incremental byte-by-byte completeness
+    let single: [u8] = "POST /c HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+    let k: u64 = 1u64
+    while k < single.len() {
+        assert parse_wire_request(single[0u64..k], 0u64, 65536u64) == .Incomplete
+        k += 1u64
+    }
+    assert parse_wire_request(single, 0u64, 65536u64) is .Ready { .. }
+
+    // Enforce max_body -> 413 PayloadTooLarge (including huge hex sizes > 64MiB)
+    assert parse_wire_request(single, 0u64, 2u64) == .PayloadTooLarge
+    let huge_hex: [u8] = "POST /c HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n100000000\r\n"
+    assert parse_wire_request(huge_hex, 0u64, 65536u64) == .PayloadTooLarge
+    let huge_bad: [u8] = "POST /c HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n100000000ZZ\r\n"
+    assert parse_wire_request(huge_bad, 0u64, 65536u64) == .BadRequest
+
+    // Reject malformed chunk framing (bad hex, leading space, bad CRLF)
+    let bad_hex: [u8] = "POST /c HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\nab\r\n0\r\n\r\n"
+    assert parse_wire_request(bad_hex, 0u64, 65536u64) == .BadRequest
+    let bad_sp: [u8] = "POST /c HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n 3\r\nabc\r\n0\r\n\r\n"
+    assert parse_wire_request(bad_sp, 0u64, 65536u64) == .BadRequest
+    let bad_term: [u8] = "POST /c HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXX0\r\n\r\n"
+    assert parse_wire_request(bad_term, 0u64, 65536u64) == .BadRequest
 }
 
 test "date cache formats RFC 7231 exact 29 bytes" {

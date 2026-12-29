@@ -36,30 +36,102 @@ struct PingResp {
     pub size: u64
 }
 
+@derive(std.Json)
+struct ConsumerErr {
+    pub status: u16
+    pub msg: str
+}
+
+struct ConsumerState {
+    pub tag: str
+}
+
+layer ConsumerHost: aortix.HostHandler {
+    fn handle(tag: u64, _ctx: aortix.HostCtx) -> aortix.Res fails { aortix.HttpError } {
+        if tag == 1u64 {
+            fail .Custom { status: 418u16, msg: "teapot" }
+        }
+        aortix.text("host-ok")
+    }
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, aortix.HostHandler.None, aortix.AccessLogger.None } {
-        let _ = aortix.App.new().static_text("/plaintext", "Hello, World!")
+    provide { std.sys.Host, ConsumerHost, aortix.AccessLogger.None } {
+        let app = aortix.App.with_state(ConsumerState { tag: "v02" })
+            .static_text("/plaintext", "Hello, World!")
+        if false {
+            let _: Option<()> = try app.listen_mut("127.0.0.1:0")
+        }
+        let st = app.into_state()
+        if st.tag != "v02" {
+            return 1u8
+        }
     }
     0u8
 }
 
-test "external aortix package consumer smoke" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, aortix.HostHandler.None, aortix.AccessLogger.None } {
-        let app = aortix.App.new()
+test "external aortix package consumer smoke (v0.1 + v0.2 public API)" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ConsumerHost, aortix.AccessLogger.None } {
+        let app = aortix.App.with_state(ConsumerState { tag: "ext" })
             .static_text("/plaintext", "Hello, World!")
             .with_config(aortix.AppConfig { server_name: "Consumer", ..aortix.AppConfig {} })
             .with_cors(aortix.CorsConfig { allow_origin: "https://example.com", ..aortix.CorsConfig {} })
+            .with_compression(aortix.CompressionConfig { min_bytes: 32u64, ..aortix.CompressionConfig {} })
+            .with_security_headers()
+            .with_default_header("X-Consumer", "ok")
+            .with_openapi(aortix.OpenApiConfig { title: "Consumer API", version: "0.2.0", ..aortix.OpenApiConfig {} })
             .post("/ping") { ctx =>
                 aortix.json(PingResp { ok: true, size: ctx.body_len() })
+            }
+            .get("/items/:id") { ctx =>
+                let id = ctx.param_decoded("id") ?? ""
+                let tags = ctx.query_all_decoded("tag")
+                let cks = ctx.cookies_all("theme")
+                let q = ctx.query_decoded("q") ?? ""
+                aortix.text("${ctx.state.tag}:$id:$q:${tags.len()}:${cks.len()}")
+            }
+            .doc(
+                aortix.RouteDoc.new("Get item")
+                    .with_path_param("id", "ID", aortix.Schema.string().min_len(1u64))
+                    .with_query_param("tag", "Tags", false, aortix.Schema.array(aortix.Schema.string()))
+                    .with_cookie_param("theme", "Theme", false, aortix.Schema.string().enum_values(["dark", "light"]))
+            )
+            .get("/doc-only/:id") { ctx => aortix.text(ctx.param_decoded("id") ?? "") }
+            .doc(aortix.RouteDoc.new("Doc only").with_path_param("id", "ID", aortix.Schema.integer()).with_params_doc_only())
+            .get("/big") { _ =>
+                aortix.text("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            }
+            .host_get("/err", 1u64)
+            .on_error { _ctx, err =>
+                aortix.json(ConsumerErr { status: err.status_code(), msg: err.message() }).with_status(err.status_code())
             }
 
         let r1 = app.test_get("/plaintext")
         assert r1.status == 200u16 && r1.body == "Hello, World!"
         assert r1.raw.contains("Server: Consumer\r\n")
-        assert r1.raw.contains("Vary: Origin\r\n")
+        assert r1.raw.contains("Vary: Origin, Accept-Encoding\r\n")
+        assert r1.raw.contains("X-Content-Type-Options: nosniff\r\n")
+        assert r1.raw.contains("X-Consumer: ok\r\n")
 
-        let r2 = app.test_post("/ping", "hello")
+        let r2 = app.handle_raw("POST /ping HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
         assert r2.status == 200u16 && r2.body == r#"{"ok":true,"size":5}"#
+
+        let r3 = app.handle_raw("GET /items/hello%20world?q=a+b&tag=x&tag=y HTTP/1.1\r\nHost: localhost\r\nCookie: theme=dark\r\n\r\n")
+        assert r3.status == 200u16 && r3.body == "ext:hello world:a b:2:1"
+
+        let r3_bad = app.handle_raw("GET /items/ok HTTP/1.1\r\nHost: localhost\r\nCookie: theme=neon\r\n\r\n")
+        assert r3_bad.status == 422u16
+
+        assert app.test_get("/doc-only/abc").status == 200u16
+
+        let r_gz = app.handle_raw("GET /big HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n")
+        assert r_gz.status == 200u16 && r_gz.raw.contains("Content-Encoding: gzip\r\n")
+
+        let r_err = app.test_get("/err")
+        assert r_err.status == 418u16 && r_err.body == r#"{"status":418,"msg":"teapot"}"#
+
+        let st = app.into_state()
+        assert st.tag == "ext"
     }
 }
 EOF

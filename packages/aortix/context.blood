@@ -61,6 +61,7 @@ pub struct CtxScratch {
     pub headers_buf: std.bytes.Bytes
     pub body_buf: std.bytes.Bytes
     pub params: Vec<KeyVal>
+    pub gzip_scratch: Option<std.compress.deflate.CompressScratch>
 }
 
 pub fn CtxScratch.new() -> CtxScratch {
@@ -69,6 +70,7 @@ pub fn CtxScratch.new() -> CtxScratch {
         headers_buf: std.bytes.Bytes.with_capacity(512u64)
         body_buf: std.bytes.Bytes.with_capacity(512u64)
         params: Vec.with_capacity<KeyVal>(8u64)
+        gzip_scratch: .None
     }
 }
 
@@ -126,7 +128,7 @@ priv fn lookup_form_in(body_raw: std.bytes.Bytes, key: str) -> Option<str> {
     if find_query_span(bb, Span { start: 0u64, end: bb.len() }, kb) is .Some(sp) {
         let raw_val = (try std.text.from_utf8_slice(bb[sp.start..sp.end])).ok()
         if raw_val is .Some(s) {
-            return .Some(url_decode_query(s))
+            return try_url_decode_query(s)
         }
     }
     .None
@@ -165,14 +167,17 @@ pub fn Ctx.param_u64<S>(c: Ctx<S>, name: str) -> Option<u64> {
     let .Some(v) = lookup_kv(c.params.view_of(), name) else {
         return .None
     }
-    (try std.num.parse_u64(v)).ok()
+    let .Some(dec) = try_url_decode_path(v) else {
+        return .None
+    }
+    (try std.num.parse_u64(dec)).ok()
 }
 
 pub fn Ctx.param_decoded<S>(c: Ctx<S>, name: str) -> Option<str> {
     let .Some(v) = lookup_kv(c.params.view_of(), name) else {
         return .None
     }
-    .Some(url_decode_path(v))
+    try_url_decode_path(v)
 }
 
 pub fn Ctx.query<S>(c: Ctx<S>, key: str) -> Option<str> {
@@ -187,14 +192,35 @@ pub fn Ctx.query_decoded<S>(c: Ctx<S>, key: str) -> Option<str> {
     let .Some(v) = lookup_query_in(c.query_raw, key) else {
         return .None
     }
-    .Some(url_decode_query(v))
+    try_url_decode_query(v)
 }
 
 pub fn Ctx.query_u64<S>(c: Ctx<S>, key: str) -> Option<u64> {
     let .Some(v) = lookup_query_in(c.query_raw, key) else {
         return .None
     }
-    (try std.num.parse_u64(v)).ok()
+    let .Some(dec) = try_url_decode_query(v) else {
+        return .None
+    }
+    (try std.num.parse_u64(dec)).ok()
+}
+
+pub fn Ctx.query_all_decoded<S>(c: Ctx<S>, key: str) -> Vec<str> {
+    if c.query_raw.is_empty() {
+        return []
+    }
+    let qb = c.query_raw.view_of()
+    let kb: [u8] = key
+    find_all_query_values(qb, Span { start: 0u64, end: qb.len() }, kb)
+}
+
+pub fn Ctx.query_all_decoded_opt<S>(c: Ctx<S>, key: str) -> Vec<Option<str>> {
+    if c.query_raw.is_empty() {
+        return []
+    }
+    let qb = c.query_raw.view_of()
+    let kb: [u8] = key
+    find_all_query_values_opt(qb, Span { start: 0u64, end: qb.len() }, kb)
 }
 
 pub fn Ctx.header<S>(c: Ctx<S>, name_lower: str) -> Option<str> {
@@ -205,8 +231,29 @@ pub fn Ctx.headers_all<S>(c: Ctx<S>, name_lower: str) -> Vec<str> {
     lookup_headers_all_in(c.headers_raw, name_lower)
 }
 
+pub fn Ctx.headers_all_opt<S>(c: Ctx<S>, name_lower: str) -> Vec<Option<str>> {
+    if c.headers_raw.is_empty() {
+        return []
+    }
+    let hb = c.headers_raw.view_of()
+    let nb: [u8] = name_lower
+    find_all_headers_opt(hb, Span { start: 0u64, end: hb.len() }, nb)
+}
+
+pub fn Ctx.headers_view<S>(c: Ctx<S>) -> [u8] from { c } {
+    c.headers_raw.view_of()
+}
+
 pub fn Ctx.cookie<S>(c: Ctx<S>, name: str) -> Option<str> {
     find_cookie_in_header_bytes(c.headers_raw.view_of(), name)
+}
+
+pub fn Ctx.cookies_all<S>(c: Ctx<S>, name: str) -> Vec<str> {
+    find_all_cookies_in_header_bytes(c.headers_raw.view_of(), name)
+}
+
+pub fn Ctx.cookies_all_opt<S>(c: Ctx<S>, name: str) -> Vec<Option<str>> {
+    find_all_cookies_opt_in_header_bytes(c.headers_raw.view_of(), name)
 }
 
 pub fn Ctx.form<S>(c: Ctx<S>, key: str) -> Option<str> {
@@ -219,6 +266,10 @@ pub fn Ctx.form_or<S>(c: Ctx<S>, key: str, fallback: str) -> str {
 
 pub fn Ctx.body_bytes<S>(c: Ctx<S>) -> std.bytes.Bytes {
     c.body_raw.clone()
+}
+
+pub fn Ctx.body_view<S>(c: Ctx<S>) -> [u8] from { c } {
+    c.body_raw.view_of()
 }
 
 pub fn Ctx.body_str<S>(c: Ctx<S>) -> str {
@@ -269,14 +320,17 @@ pub fn HostCtx.param_u64(c: HostCtx, name: str) -> Option<u64> {
     let .Some(v) = lookup_kv(c.params.view_of(), name) else {
         return .None
     }
-    (try std.num.parse_u64(v)).ok()
+    let .Some(dec) = try_url_decode_path(v) else {
+        return .None
+    }
+    (try std.num.parse_u64(dec)).ok()
 }
 
 pub fn HostCtx.param_decoded(c: HostCtx, name: str) -> Option<str> {
     let .Some(v) = lookup_kv(c.params.view_of(), name) else {
         return .None
     }
-    .Some(url_decode_path(v))
+    try_url_decode_path(v)
 }
 
 pub fn HostCtx.query(c: HostCtx, key: str) -> Option<str> {
@@ -291,14 +345,17 @@ pub fn HostCtx.query_decoded(c: HostCtx, key: str) -> Option<str> {
     let .Some(v) = lookup_query_in(c.query_raw, key) else {
         return .None
     }
-    .Some(url_decode_query(v))
+    try_url_decode_query(v)
 }
 
 pub fn HostCtx.query_u64(c: HostCtx, key: str) -> Option<u64> {
     let .Some(v) = lookup_query_in(c.query_raw, key) else {
         return .None
     }
-    (try std.num.parse_u64(v)).ok()
+    let .Some(dec) = try_url_decode_query(v) else {
+        return .None
+    }
+    (try std.num.parse_u64(dec)).ok()
 }
 
 pub fn HostCtx.header(c: HostCtx, name_lower: str) -> Option<str> {
@@ -381,7 +438,11 @@ pub fn build_host_ctx(
     }
     let body_raw = if req.body.len() > 0u64 {
         let b = std.bytes.Bytes.with_capacity(req.body.len())
-        b.push_bytes(raw[req.body.start..req.body.end])
+        if req.is_chunked {
+            decode_chunked_into(raw[req.body.start..req.body.end], mut b)
+        } else {
+            b.push_bytes(raw[req.body.start..req.body.end])
+        }
         b
     } else {
         std.bytes.Bytes.new()
@@ -440,7 +501,11 @@ pub fn build_ctx_reused<S>(
     }
     let body_raw = if req.body.len() > 0u64 {
         scratch.body_buf.clear()
-        scratch.body_buf.push_bytes(raw[req.body.start..req.body.end])
+        if req.is_chunked {
+            decode_chunked_into(raw[req.body.start..req.body.end], mut scratch.body_buf)
+        } else {
+            scratch.body_buf.push_bytes(raw[req.body.start..req.body.end])
+        }
         std.mem.replace(mut scratch.body_buf, std.bytes.Bytes.new())
     } else {
         std.bytes.Bytes.new()

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
+import gzip
 import json
 import os
 import re
 import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -34,6 +36,38 @@ def start_aortix(port: int, workers: int = 1, mode: str = "static") -> subproces
             time.sleep(0.05)
     p.terminate()
     raise RuntimeError(f"aortix failed to open port {port}")
+
+
+def start_cmd(cmd: list, port: int) -> subprocess.Popen:
+    env = os.environ.copy()
+    env["BLOOD_THREADS"] = "4"
+    p = subprocess.Popen(
+        cmd,
+        cwd=ROOT,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    t0 = time.time()
+    while time.time() - t0 < 5.0:
+        if p.poll() is not None:
+            raise RuntimeError(f"{cmd[0]} exited early: {p.stderr.read().decode()}")
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+                return p
+        except OSError:
+            time.sleep(0.05)
+    p.terminate()
+    raise RuntimeError(f"{cmd[0]} failed to open port {port}")
+
+
+def resolve_example_bin(env_key: str, default_path: str, entry: str, tmp_dir: str) -> str:
+    cand = os.environ.get(env_key, default_path)
+    if os.path.isfile(cand) and os.access(cand, os.X_OK):
+        return cand
+    out = os.path.join(tmp_dir, entry.replace(".", "_"))
+    subprocess.run(["blood", "build", entry, "--opt", "2", "-o", out], cwd=ROOT, check=True)
+    return out
 
 
 def stop_aortix(p: subprocess.Popen) -> None:
@@ -322,7 +356,9 @@ def main() -> None:
         assert b"X-Powered-By: aortix\r\n" in r_ok
         assert b"Set-Cookie: checked=1; Path=/\r\n" in r_ok
         assert b"Access-Control-Allow-Credentials: true\r\n" in r_ok
-        assert b"Vary: Origin\r\n" in r_ok
+        assert b"Vary: Origin, Accept-Encoding\r\n" in r_ok
+        assert b"X-Content-Type-Options: nosniff\r\n" in r_ok
+        assert b"X-Frame-Options: DENY\r\n" in r_ok
         assert b"\r\n\r\nrole=admin sid=tok99" in r_ok
 
         # Binary non-UTF-8 POST preserved in /echo-bytes
@@ -391,6 +427,123 @@ def main() -> None:
         r_vdup = probe(18502, f"POST /validated HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {len(dup_body)}\r\n\r\n".encode() + dup_body)
         assert r_vdup.startswith(b"HTTP/1.1 422 Unprocessable Entity\r\n") and b"duplicate key" in r_vdup
         print("PASS 7: multi-worker (2w) demo mode hooks, auth, multi-Cookie, binary body, CORS Vary, static_dir, symlink/413/redirect guards, OpenAPI+Scalar+422+dup-key, custom 404")
+
+        # Test 13 (v0.2): live chunked POST + anti-smuggling, full path/query/header 422 contract, gzip compression, security headers & on_error
+        # 13a. Chunked POST + chunk ext + trailers + pipelined GET
+        chunked_req = (
+            b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+            b"5;ext=1\r\nHello\r\n7\r\n, Chunk\r\n0\r\nX-Trail: yes\r\n\r\n"
+            b"GET /plaintext HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        )
+        r_chk = probe(18502, chunked_req)
+        assert r_chk.count(b"HTTP/1.1 200 OK\r\n") == 2, f"Expected 2 pipelined 200s after chunked: {r_chk!r}"
+        assert b"\r\n\r\nHello, Chunk" in r_chk and b"\r\n\r\nHello, World!" in r_chk
+        # Chunked JSON through Schema 422 validator ('{"name":"chunk",' = 16B = 0x10, '"score":77}' = 11B = 0xb)
+        r_chk_vok = probe(
+            18502,
+            b'POST /validated HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n'
+            b'10\r\n{"name":"chunk",\r\n'
+            b'b\r\n"score":77}\r\n0\r\n\r\n',
+        )
+        assert r_chk_vok.startswith(b"HTTP/1.1 201 Created\r\n") and b'"score":77' in r_chk_vok, f"Chunked validated failed: {r_chk_vok!r}"
+        # Chunked anti-smuggling & size limit (including huge hex -> 413, dup TE -> 400, empty chunked -> 200)
+        assert probe(18502, b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n").startswith(b"HTTP/1.1 400 ")
+        assert probe(18502, b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n").startswith(b"HTTP/1.1 400 ")
+        assert probe(18502, b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n").startswith(b"HTTP/1.1 400 ")
+        assert probe(18502, b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n").startswith(b"HTTP/1.1 400 ")
+        assert probe(18502, b"POST /echo HTTP/1.0\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n").startswith(b"HTTP/1.1 400 ")
+        assert probe(18502, b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n10001\r\n").startswith(b"HTTP/1.1 413 ")
+        assert probe(18502, b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n100000000\r\n").startswith(b"HTTP/1.1 413 ")
+        r_empty_chk = probe(18502, b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+        assert r_empty_chk.startswith(b"HTTP/1.1 200 OK\r\n") and b"Content-Length: 0\r\n" in r_empty_chk
+        # Multi-recv > 32 KiB chunked body (40 KiB in two 20 KiB chunks)
+        big_c = b"A" * 20480
+        r_big_chk = probe(
+            18502,
+            b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+            + f"{len(big_c):x}\r\n".encode() + big_c + b"\r\n"
+            + f"{len(big_c):x}\r\n".encode() + big_c + b"\r\n0\r\n\r\n",
+        )
+        assert r_big_chk.startswith(b"HTTP/1.1 200 OK\r\n") and b"Content-Length: 40960\r\n" in r_big_chk
+
+        # 13b. Full Request Contract Validation (path + query + header + duplicate rejection + %31 decoding)
+        r_c_bad = probe(18502, b"GET /contract/0?mode=bad HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Trace-Id: nope\r\n\r\n")
+        assert r_c_bad.startswith(b"HTTP/1.1 422 Unprocessable Entity\r\n")
+        assert b"path.id" in r_c_bad and b"query.mode" in r_c_bad and b"header.X-Trace-Id" in r_c_bad
+        r_c_dup = probe(18502, b"GET /contract/7?mode=fast&mode=evil HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Trace-Id: 550e8400-e29b-41d4-a716-446655440000\r\n\r\n")
+        assert r_c_dup.startswith(b"HTTP/1.1 422 Unprocessable Entity\r\n") and b"query.mode" in r_c_dup
+        r_c_ok = probe(18502, b"GET /contract/7?mode=fast HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Trace-Id: 550e8400-e29b-41d4-a716-446655440000\r\n\r\n")
+        assert r_c_ok.startswith(b"HTTP/1.1 200 OK\r\n") and b"\r\n\r\n7:fast" in r_c_ok
+
+        # 13c. Live gzip compression on /openapi.json + q=0 opt-out + OPTIONS/405 security headers
+        r_gz = probe(18502, b"GET /openapi.json HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip\r\n\r\n")
+        assert r_gz.startswith(b"HTTP/1.1 200 OK\r\n") and b"Content-Encoding: gzip\r\n" in r_gz
+        assert b"Vary: Origin, Accept-Encoding\r\n" in r_gz
+        gz_sep = r_gz.find(b"\r\n\r\n")
+        gz_body = r_gz[gz_sep + 4 : -6] if r_gz.endswith(b"<OPEN>") else r_gz[gz_sep + 4 : -5]
+        dec_oa = gzip.decompress(gz_body).decode("utf-8")
+        assert '"openapi":"3.1.0"' in dec_oa and "/contract/{id}" in dec_oa
+        r_gz_q0 = probe(18502, b"GET /openapi.json HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip;q=0\r\n\r\n")
+        assert r_gz_q0.startswith(b"HTTP/1.1 200 OK\r\n") and b"Content-Encoding:" not in r_gz_q0 and b'"openapi":"3.1.0"' in r_gz_q0
+        assert b"X-Content-Type-Options: nosniff\r\n" in r_opt
+        assert b"X-Content-Type-Options: nosniff\r\n" in probe(18502, b"POST /openapi.json HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n")
+
+        # 13d. Security headers on 404 + custom on_error JSON response + wire error templates (400/413/431)
+        assert b"X-Content-Type-Options: nosniff\r\n" in r_nf and b"Referrer-Policy: no-referrer\r\n" in r_nf
+        r_err = probe(18502, b"GET /demo-err HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        assert r_err.startswith(b"HTTP/1.1 404 Not Found\r\n") and b"Content-Type: application/json\r\n" in r_err
+        assert b'{"path":"/demo-err","error":"unknown host route"}' in r_err
+        assert b"X-Content-Type-Options: nosniff\r\n" in probe(18502, b"GET /plaintext HTTP/1.1\r\n\r\n")
+        assert b"X-Content-Type-Options: nosniff\r\n" in probe(18502, b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n10001\r\n")
+
+        # 13e. Interrogate v0.2 live regressions:
+        # - F1: malformed chunk-ext rejected with 400
+        assert probe(18502, b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5;foo=\"unterm\r\nhello\r\n0\r\n\r\n").startswith(b"HTTP/1.1 400 ")
+        assert probe(18502, b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0;===junk\r\n\r\n").startswith(b"HTTP/1.1 400 ")
+        # - F2: small-chunk valid <=64KiB body succeeds (200) and >64KiB chunked body returns 413 (not 431)
+        chk_hdr = b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+        r_f2_1b = probe(18502, chk_hdr + (b"1\r\na\r\n" * 25000) + b"0\r\n\r\n", timeout=2.0)
+        assert r_f2_1b.startswith(b"HTTP/1.1 200 OK\r\n") and b"Content-Length: 25000\r\n" in r_f2_1b
+        r_f2_4b = probe(18502, chk_hdr + (b"4\r\nabcd\r\n" * 16384) + b"0\r\n\r\n", timeout=2.0)
+        assert r_f2_4b.startswith(b"HTTP/1.1 200 OK\r\n") and b"Content-Length: 65536\r\n" in r_f2_4b
+        r_f2_over = probe(18502, chk_hdr + (b"4\r\nabcd\r\n" * 17500) + b"0\r\n\r\n", timeout=2.0)
+        assert r_f2_over.startswith(b"HTTP/1.1 413 Payload Too Large\r\n")
+        # - F3: bare-LF chunked terminators return 400 immediately (not 2s 408)
+        t_lf = time.time()
+        r_lf1 = probe(18502, chk_hdr + b"0\r\n\n", timeout=2.0)
+        r_lf2 = probe(18502, chk_hdr + b"5\r\nhello\n", timeout=2.0)
+        assert r_lf1.startswith(b"HTTP/1.1 400 ") and r_lf2.startswith(b"HTTP/1.1 400 ") and (time.time() - t_lf) < 1.0
+        # - F4 & F13 & F17: percent-decoded /contract/%34%32?mode=%66ast, obs-text dup header 422, scalar HPP 422
+        r_c_pct = probe(18502, b"GET /contract/%34%32?mode=%66ast HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Trace-Id: 550e8400-e29b-41d4-a716-446655440000\r\n\r\n")
+        assert r_c_pct.startswith(b"HTTP/1.1 200 OK\r\n") and b"\r\n\r\n42:fast" in r_c_pct
+        r_c_obs = probe(18502, b"GET /contract/7?mode=fast HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Trace-Id: 550e8400-e29b-41d4-a716-446655440000\r\nX-Trace-Id: bad-\xff\r\n\r\n")
+        assert r_c_obs.startswith(b"HTTP/1.1 422 ")
+        r_c_hpp = probe(18502, b"GET /contract/7?mode=fast&mode=safe HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Trace-Id: 550e8400-e29b-41d4-a716-446655440000\r\n\r\n")
+        assert r_c_hpp.startswith(b"HTTP/1.1 422 ")
+        # - F10: identity q-value preference beats lower-q gzip
+        r_id_q = probe(18502, b"GET /openapi.json HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: identity;q=1.0, gzip;q=0.1\r\n\r\n")
+        assert r_id_q.startswith(b"HTTP/1.1 200 OK\r\n") and b"Content-Encoding:" not in r_id_q
+        # - F11: live static_dir 304 preserves weak ETag on compressible txt and omits Vary: Accept-Encoding on png
+        tmp_304 = os.path.join(ROOT, ".tmp_verify_static")
+        shutil.rmtree(tmp_304, ignore_errors=True)
+        os.makedirs(tmp_304, exist_ok=True)
+        try:
+            with open(os.path.join(tmp_304, "doc.txt"), "w") as f:
+                f.write("aortix-static-etag-consistency " * 80)
+            with open(os.path.join(tmp_304, "pic.png"), "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n" + b"X" * 2000)
+            r_d200 = probe(18502, b"GET /tmp-static/doc.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip\r\n\r\n")
+            et_d = r_d200.split(b"ETag: ", 1)[1].split(b"\r\n", 1)[0]
+            assert et_d.startswith(b'W/"')
+            r_d304 = probe(18502, b"GET /tmp-static/doc.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip\r\nIf-None-Match: " + et_d + b"\r\n\r\n")
+            assert r_d304.startswith(b"HTTP/1.1 304 Not Modified\r\n") and (b"ETag: " + et_d + b"\r\n") in r_d304
+            r_p200 = probe(18502, b"GET /tmp-static/pic.png HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip\r\n\r\n")
+            et_p = r_p200.split(b"ETag: ", 1)[1].split(b"\r\n", 1)[0]
+            r_p304 = probe(18502, b"GET /tmp-static/pic.png HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip\r\nIf-None-Match: " + et_p + b"\r\n\r\n")
+            assert r_p304.startswith(b"HTTP/1.1 304 Not Modified\r\n") and b"Accept-Encoding" not in r_p304
+        finally:
+            shutil.rmtree(tmp_304, ignore_errors=True)
+        print("PASS 13: v0.2 live chunked POST + anti-smuggling + F1-F19 hardening, contract 422, gzip/304/identity-q, security headers, on_error")
 
         # Test 12 (F1 regression): pipelined burst > 2 * max_write_buf on both keep-alive and SHUT_WR
         for half_close in (False, True):
@@ -521,6 +674,46 @@ def main() -> None:
             print(f"PASS 11 ({w_cnt}w): graceful SIGTERM shutdown exited rc=0 in {dt:.2f}s with idle keep-alive socket")
         finally:
             stop_aortix(pg)
+
+    # 5. Live showcase examples smoke check (tasks_api + url_shortener)
+    ex_tmp = tempfile.mkdtemp(prefix="aortix_ex_verify_")
+    try:
+        tasks_bin = resolve_example_bin("AORTIX_TASKS_BIN", "/tmp/aortix_tasks_api", "aortix_tasks_api.main", ex_tmp)
+        url_bin = resolve_example_bin("AORTIX_URL_BIN", "/tmp/aortix_url_shortener", "aortix_url_shortener.main", ex_tmp)
+
+        db_path = os.path.join(ex_tmp, "tasks.json")
+        pt = start_cmd([tasks_bin, "127.0.0.1:18506", db_path], 18506)
+        try:
+            cb = b'{"title":"ship v0.2"}'
+            r_cr = probe(18506, f"POST /api/v1/tasks HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {len(cb)}\r\n\r\n".encode() + cb)
+            assert r_cr.startswith(b"HTTP/1.1 201 Created\r\n") and b'"title":"ship v0.2"' in r_cr
+            assert probe(18506, b"GET /api/v1/tasks/1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").startswith(b"HTTP/1.1 200 OK\r\n")
+            assert probe(18506, b"GET /api/v1/tasks/18446744073709551616 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").startswith(b"HTTP/1.1 422 ")
+            assert probe(18506, b"GET /api/v1/tasks/18446744073709551615 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").startswith(b"HTTP/1.1 404 ")
+            assert probe(18506, b"GET /api/v1/tasks?done=true&done=false HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").startswith(b"HTTP/1.1 422 ")
+            r_oa = probe(18506, b"GET /openapi.json HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip\r\n\r\n")
+            assert r_oa.startswith(b"HTTP/1.1 200 OK\r\n") and b"Content-Encoding: gzip\r\n" in r_oa and b"X-Content-Type-Options: nosniff\r\n" in r_oa
+            pt.terminate()
+            assert pt.wait(timeout=3.0) == 0
+        finally:
+            stop_aortix(pt)
+
+        pu = start_cmd([url_bin, "127.0.0.1:18507"], 18507)
+        try:
+            lb = b'{"url":"https://example.com","code":"home"}'
+            r_lb = probe(18507, f"POST /api/links HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {len(lb)}\r\n\r\n".encode() + lb)
+            assert r_lb.startswith(b"HTTP/1.1 201 Created\r\n")
+            r_red = probe(18507, b"GET /%68ome HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert r_red.startswith(b"HTTP/1.1 302 Found\r\n") and b"Location: https://example.com\r\n" in r_red
+            r_st = probe(18507, b"GET /api/links/%68ome HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert r_st.startswith(b"HTTP/1.1 200 OK\r\n") and b'"clicks":1' in r_st
+            pu.terminate()
+            assert pu.wait(timeout=3.0) == 0
+        finally:
+            stop_aortix(pu)
+        print("PASS 14: live showcase examples (tasks_api 422/HPP/gzip/SIGTERM + url_shortener %68ome redirect/stats/SIGTERM)")
+    finally:
+        shutil.rmtree(ex_tmp, ignore_errors=True)
 
     print("\nALL AORTIX LIVE COMPLIANCE & FEATURE CHECKS PASSED!")
 

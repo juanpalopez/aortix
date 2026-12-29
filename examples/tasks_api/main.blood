@@ -35,6 +35,11 @@ struct PatchTaskReq {
     pub done: Option<bool> = .None
 }
 
+@derive(std.Json)
+struct TaskErrorResp {
+    pub error: str
+}
+
 const TAG_LIST: u64 = 1u64
 const TAG_CREATE: u64 = 2u64
 const TAG_GET: u64 = 3u64
@@ -83,7 +88,7 @@ layer TasksHost(db_path: str): aortix.HostHandler needs { std.sys.Fs } {
     fn handle(tag: u64, ctx: aortix.HostCtx) -> aortix.Res fails { aortix.HttpError } {
         if tag == TAG_LIST {
             let db = load_db(db_path)?
-            let done_filter = ctx.query("done")
+            let done_filter = ctx.query_decoded("done")
             let q_filter = ctx.query_decoded("q") ?? ""
             let out: Vec<TaskItem> = []
             let i: u64 = 0u64
@@ -234,6 +239,11 @@ priv fn build_tasks_app() -> aortix.App<()> {
             allow_origin: "*"
             ..aortix.CorsConfig {}
         })
+        .with_gzip()
+        .with_security_headers()
+        .on_error { _ctx, err =>
+            aortix.json(TaskErrorResp { error: err.message() }).with_status(err.status_code())
+        }
         .with_openapi(aortix.OpenApiConfig {
             title: "Aortix Tasks API"
             version: "1.0.0"
@@ -358,9 +368,15 @@ test "tasks_api full CRUD with atomic JSON persistence on MemFs" {
         let saved = std.sys.Fs.read_text("tasks.json")?
         assert saved.contains("Write great docs") && !saved.contains("Ship v0.1.0")
 
-        // Automatic Schema 422 validation + OpenAPI 3.1 + Scalar docs
+        // Automatic Schema 422 validation (body + path + query) + OpenAPI 3.1 + Scalar docs
         let r_bad = app.test_post("/api/v1/tasks", r#"{"title":"","unknown":1}"#)
         assert r_bad.status == 422u16 && r_bad.body.contains("validation_failed")
+        let r_bad_id = app.test_get("/api/v1/tasks/0")
+        assert r_bad_id.status == 422u16 && r_bad_id.body.contains("path.id")
+        let r_bad_id2 = app.test_get("/api/v1/tasks/abc")
+        assert r_bad_id2.status == 422u16 && r_bad_id2.body.contains("path.id")
+        let r_bad_q = app.test_get("/api/v1/tasks?done=banana")
+        assert r_bad_q.status == 422u16 && r_bad_q.body.contains("query.done")
         let r_spec = app.test_get("/openapi.json")
         assert r_spec.status == 200u16 && r_spec.body.contains(r#""openapi":"3.1.0""#) && r_spec.body.contains("/api/v1/tasks/{id}")
         let r_docs = app.test_get("/docs")
