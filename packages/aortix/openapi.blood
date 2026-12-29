@@ -225,6 +225,32 @@ pub fn RouteDoc.with_response_empty(move d: RouteDoc, status: u16, desc: str) ->
     d
 }
 
+pub fn RouteDoc.with_response_sse(move d: RouteDoc, status: u16, desc: str) -> RouteDoc {
+    upsert_response_doc(mut d.responses, ResponseDoc {
+        status: status
+        description: desc.clone()
+        content_type: "text/event-stream"
+        schema: .Some(Schema.string())
+    })
+    d
+}
+
+pub fn RouteDoc.with_response_content(
+    move d: RouteDoc,
+    status: u16,
+    desc: str,
+    content_type: str,
+    move schema: Schema,
+) -> RouteDoc {
+    upsert_response_doc(mut d.responses, ResponseDoc {
+        status: status
+        description: desc.clone()
+        content_type: content_type.clone()
+        schema: .Some(move schema)
+    })
+    d
+}
+
 pub fn RouteDoc.with_security(move d: RouteDoc, scheme: str) -> RouteDoc {
     d.security_scheme = scheme.clone()
     d

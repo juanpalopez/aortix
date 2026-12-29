@@ -1,0 +1,292 @@
+namespace aortix_live_events
+
+@derive(std.Json)
+struct PublishReq {
+    pub event: str = "message"
+    pub text: str
+}
+
+@derive(std.Json)
+struct PublishResp {
+    pub queued: bool
+    pub room: str
+}
+
+@derive(std.Json)
+struct RoomStats {
+    pub room: str
+    pub subscribers: u64
+    pub total_subscribers: u64
+    pub topics: u64
+}
+
+const TAG_STATS: u64 = 1u64
+
+layer EventsHost(move hub: aortix.SseHub): aortix.HostHandler {
+    defer release_hub(move hub)
+    fn handle(tag: u64, ctx: aortix.HostCtx) -> aortix.Res fails { aortix.HttpError } {
+        if tag == TAG_STATS {
+            let room = ctx.param_decoded("room") ?? "lobby"
+            return aortix.json(RoomStats {
+                room: room.clone()
+                subscribers: hub.subscriber_count(room)
+                total_subscribers: hub.total_subscribers()
+                topics: hub.topic_count()
+            })
+        }
+        fail .NotFound { msg: "unknown host route" }
+    }
+}
+
+priv fn index_html() -> str {
+    """
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Aortix Live Events (SSE)</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; background: #0f1117; color: #e6edf3; }
+    pre { background: #161b22; padding: 1rem; border-radius: 8px; overflow: auto; min-height: 180px; }
+    input, button { padding: 0.5rem 0.75rem; font-size: 1rem; }
+  </style>
+</head>
+<body>
+  <h1>Aortix Native SSE Live Events</h1>
+  <p>Subscribes to <code>/api/rooms/lobby/events</code> with automatic <code>Last-Event-ID</code> replay and <code>/docs</code> Scalar OpenAPI 3.1 UI.</p>
+  <form id="f">
+    <input id="msg" placeholder="Broadcast a live message..." required>
+    <button type="submit">Publish</button>
+  </form>
+  <pre id="log"></pre>
+  <script>
+    const log = document.getElementById('log');
+    const es = new EventSource('/api/rooms/lobby/events');
+    const append = (line) => { log.textContent += line + '\n'; };
+    es.addEventListener('connected', (e) => append('[connected] ' + e.data));
+    es.addEventListener('message', (e) => append('[id=' + e.lastEventId + '] ' + e.data));
+    es.addEventListener('tick', (e) => append('[tick id=' + e.lastEventId + '] ' + e.data));
+    document.getElementById('f').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const input = document.getElementById('msg');
+      await fetch('/api/rooms/lobby/events', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ event: 'message', text: input.value }),
+      });
+      input.value = '';
+    });
+  </script>
+</body>
+</html>
+"""
+}
+
+priv fn build_events_app() -> aortix.App<()> {
+    let publish_schema = aortix.Schema.object()
+        .optional("event", aortix.Schema.string().min_len(1u64).max_len(64u64))
+        .prop("text", aortix.Schema.string().min_len(1u64).max_len(4096u64).example("Hello from aortix v0.3!"))
+        .strict()
+
+    let stats_schema = aortix.Schema.object()
+        .prop("room", aortix.Schema.string())
+        .prop("subscribers", aortix.Schema.integer().min_i64(0i64))
+        .prop("total_subscribers", aortix.Schema.integer().min_i64(0i64))
+        .prop("topics", aortix.Schema.integer().min_i64(0i64))
+
+    aortix.App.new()
+        .with_config(aortix.AppConfig {
+            server_name: "AortixEvents"
+            sse_heartbeat_sec: 5i64
+            ..aortix.AppConfig {}
+        })
+        .with_cors(aortix.CorsConfig {
+            allow_origin: "*"
+            ..aortix.CorsConfig {}
+        })
+        .with_gzip()
+        .with_security_headers()
+        .with_openapi(aortix.OpenApiConfig {
+            title: "Aortix Live Events API"
+            version: "0.3.0"
+            description: "Native Server-Sent Events pub/sub with Last-Event-ID replay, chunked streaming, and background ticker"
+            ..aortix.OpenApiConfig {}
+        })
+        .with_schema("PublishEvent", move publish_schema)
+        .with_schema("RoomStats", move stats_schema)
+        .static_json("/health", r#"{"ok":true,"service":"live_events"}"#)
+        .doc(aortix.RouteDoc.new("Health check").with_tag("system"))
+        .get("/") { _ => aortix.html(index_html()) }
+        .hide_doc()
+        .group("/api") { move g =>
+            g.get("/rooms/:room/events") { ctx =>
+                let room = ctx.param_decoded("room") ?? "lobby"
+                let last_id = ctx.header("last-event-id") ?? ""
+                aortix.sse_subscribe(room)
+                    .with_last_event_id(last_id)
+                    .with_retry_ms(2000u64)
+                    .with_sse_event(aortix.SseEvent.named("connected", room))
+            }
+            .doc(
+                aortix.RouteDoc.new("Subscribe to room SSE stream")
+                    .with_tag("events")
+                    .with_path_param("room", "Room topic name", aortix.Schema.string().min_len(1u64).max_len(64u64))
+                    .with_response_sse(200u16, "Live text/event-stream")
+            )
+            .post("/rooms/:room/events") { ctx =>
+                let room = ctx.param_decoded("room") ?? "lobby"
+                let .Ok(req) = aortix.parse_json<PublishReq>(ctx.body_str()) else {
+                    return aortix.bad_request("invalid json")
+                }
+                let ev_name = if req.event.is_empty() { "message" } else { req.event }
+                aortix.json(PublishResp { queued: true, room: room.clone() })
+                    .with_status(202u16)
+                    .with_sse_publish(room, aortix.SseEvent.named(ev_name, req.text))
+            }
+            .doc(
+                aortix.RouteDoc.new("Publish an event to a room")
+                    .with_tag("events")
+                    .with_path_param("room", "Room topic name", aortix.Schema.string().min_len(1u64).max_len(64u64))
+                    .with_body(aortix.Schema.ref_name("PublishEvent"))
+                    .with_response_content(202u16, "Queued", "application/json", aortix.Schema.object().prop("queued", aortix.Schema.boolean()).prop("room", aortix.Schema.string()))
+            )
+            .host_get("/rooms/:room/stats", TAG_STATS)
+            .doc(
+                aortix.RouteDoc.new("Inspect live subscriber counts")
+                    .with_tag("events")
+                    .with_path_param("room", "Room topic name", aortix.Schema.string().min_len(1u64).max_len(64u64))
+                    .with_response(200u16, "Room subscriber stats", aortix.Schema.ref_name("RoomStats"))
+            )
+            .get("/stream/tokens/:n") { ctx =>
+                let n = ctx.param_u64("n") ?? 5u64
+                let capped = if n > 1000u64 { 1000u64 } else { n }
+                aortix.sse_stream_with(capped, "token") { mut sc, mut out =>
+                    if sc.step >= sc.tag {
+                        return false
+                    }
+                    aortix.write_sse_event(
+                        mut out,
+                        aortix.SseEvent.named("token", "${sc.seed}-${sc.step}").with_id("${sc.step + 1u64}"),
+                    )
+                    sc.step += 1u64
+                    sc.step < sc.tag
+                }
+            }
+            .doc(
+                aortix.RouteDoc.new("Stream finite SSE tokens incrementally")
+                    .with_tag("streaming")
+                    .with_path_param("n", "Number of tokens", aortix.Schema.integer().min_i64(1i64).max_i64(1000i64))
+                    .with_response_sse(200u16, "Generated SSE token stream")
+            )
+        }
+}
+
+priv fn release_hub(move h: aortix.SseHub) {
+    h.release()
+}
+
+priv fn release_stop(move s: std.sync.Shared<std.sync.Atomic<bool>>) {
+    std.sync.Shared.release_atomic(move s)
+}
+
+priv fn is_stopped(s: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(s) { a => a.load(.Acquire) }
+}
+
+pub fn main() -> u8 {
+    let exit_code: u8 = 0u8
+    let hub = aortix.SseHub.default()
+    defer release_hub(move hub)
+    let hub_host = hub.share()
+    let stop_flag = std.sync.Shared.new_atomic(false)
+    defer release_stop(move stop_flag)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, EventsHost(move hub_host), aortix.AccessLogger.Stderr } {
+        let args = std.os.args()
+        let addr_str = if args.len() > 0u64 { args[0u64] } else { "127.0.0.1:8082" }
+        let tick_ms: i64 = if args.len() > 1u64 {
+            (std.num.parse_u64(args[1u64]) ?? 1000u64).to_i64()
+        } else {
+            1000i64
+        }
+
+        let app = build_events_app().with_access_log()
+        scope {
+            let ticker = fork {
+                let seq: u64 = 1u64
+                while !is_stopped(stop_flag) {
+                    std.sys.Clock.sleep(std.time.Duration { ns: tick_ms * 1_000_000i64 })
+                    if is_stopped(stop_flag) {
+                        break
+                    }
+                    let _ = hub.publish("ticks", aortix.SseEvent.named("tick", "seq=$seq"))
+                    seq += 1u64
+                }
+            }
+
+            exit_code = try {
+                app.listen_with_hub(addr_str, hub)?
+                0u8
+            } catch {
+                std.sys.IoError { path, .. } => {
+                    std.sys.Stdio.eprintln("live_events io error: $path")
+                    1u8
+                }
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("live_events invalid address: $addr_str")
+                    2u8
+                }
+            }
+
+            std.sync.Shared.with(stop_flag) { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move ticker)
+        }
+    }
+    exit_code
+}
+
+test "live_events end-to-end: SSE pub/sub, Last-Event-ID replay, token stream, 422 validation, and OpenAPI 3.1" {
+    let hub = aortix.SseHub.default()
+    defer release_hub(move hub)
+    let hub_host = hub.share()
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, EventsHost(move hub_host), aortix.AccessLogger.None } {
+        let app = build_events_app()
+
+        assert app.test_get("/health").status == 200u16
+        assert app.test_get("/").body.contains("EventSource('/api/rooms/lobby/events')")
+
+        // Publish two events to room "lobby"
+        let p1 = app.test_post_with_hub("/api/rooms/lobby/events", r#"{"text":"first"}"#, hub)
+        let p2 = app.test_post_with_hub("/api/rooms/lobby/events", r#"{"event":"alert","text":"second"}"#, hub)
+        assert p1.status == 202u16 && p2.status == 202u16
+
+        // Invalid payload blocked by 422
+        assert app.test_post_with_hub("/api/rooms/lobby/events", r#"{"text":""}"#, hub).status == 422u16
+
+        // Subscribe with Last-Event-ID: 1 replays event 2
+        let sub = app.handle_raw_with_hub(
+            "GET /api/rooms/lobby/events HTTP/1.1\r\nHost: localhost\r\nLast-Event-ID: 1\r\n\r\n",
+            hub,
+        )
+        assert sub.status == 200u16
+        let wire = sub.decoded_chunked_body()
+        assert wire.contains("event: connected\ndata: lobby\n\n")
+        assert wire.contains("event: alert\nid: 2\ndata: second\n\n")
+        assert !wire.contains("first")
+
+        // Incremental SSE token stream
+        let tok = app.test_get("/api/stream/tokens/3")
+        assert tok.status == 200u16
+        assert tok.decoded_chunked_body().contains("event: token\nid: 3\ndata: token-2\n\n")
+
+        // Room stats endpoint
+        let st = app.test_get("/api/rooms/lobby/stats")
+        assert st.status == 200u16 && st.body.contains("\"room\":\"lobby\"")
+
+        // OpenAPI 3.1 + Scalar docs
+        let oa = app.test_get("/openapi.json")
+        assert oa.status == 200u16 && oa.body.contains("text/event-stream")
+        assert app.test_get("/docs").status == 200u16
+    }
+}

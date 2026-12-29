@@ -269,6 +269,9 @@ pub fn is_compressible_content_type(ct: str) -> bool {
     if n == 0u64 {
         return false
     }
+    if eq_ignore_ascii_case(b, i, end, "text/event-stream") {
+        return false
+    }
     if n >= 5u64 && eq_ignore_ascii_case(b, i, i + 5u64, "text/") {
         return true
     }
@@ -549,6 +552,9 @@ pub fn apply_gzip_compression_resolved(
     if !cfg.enabled {
         return
     }
+    if res.is_streaming_body() {
+        return
+    }
     if res_has_no_transform(res) {
         return
     }
@@ -587,7 +593,7 @@ pub fn apply_gzip_compression_resolved(
     let body_len: u64 = match res.body {
         .Text { text } => text.len()
         .Raw { bytes } => bytes.len()
-        .File { .. } => 0u64
+        _ => 0u64
     }
     if body_len < cfg.min_bytes {
         return
@@ -607,7 +613,7 @@ pub fn apply_gzip_compression_resolved(
         .Raw { bytes } => {
             let _ = std.compress.gzip.compress_level_with_scratch_into(bytes.view_of(), level, mut gz_scratch, mut out_vec)
         }
-        .File { .. } => ()
+        _ => ()
     }
     scratch.gzip_scratch = .Some(move gz_scratch)
 

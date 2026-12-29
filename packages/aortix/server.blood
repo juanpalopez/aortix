@@ -2,7 +2,8 @@ namespace aortix
 
 const SPECIAL_TOKEN_RAW: u64 = 0u64
 const SIGNAL_TOKEN_RAW: u64 = 1u64
-const CONN_TOKEN_BASE: u64 = 2u64
+const SSE_WAKE_TOKEN_RAW: u64 = 2u64
+const CONN_TOKEN_BASE: u64 = 3u64
 const SHUTDOWN_FD_SENTINEL: i32 = -1i32
 const BUF_CAP: u64 = 32768u64
 
@@ -10,8 +11,17 @@ pub shareable service AppFactory {
     fn build() -> App<()>
 }
 
+@derive(Copy, std.Eq)
+enum ConnMode {
+    Http
+    Stream
+    Sse
+}
+
 struct ConnSlot {
     fd_raw: i32
+    gen: u64
+    mode: ConnMode
     read_buf: std.bytes.Bytes
     write_buf: std.bytes.Bytes
     write_pos: u64
@@ -19,13 +29,24 @@ struct ConnSlot {
     want_write: bool
     peer_eof: bool
     close_after_write: bool
+    shutdown_pending: bool
     last_active_sec: i64
     req_start_sec: i64
+    stream_chunked: bool
+    stream_close_after: bool
+    stream_eof_sent: bool
+    sse_subscribed: bool
+    stream_ctx: StreamCtx
+    stream_next: Option<fn(mut StreamCtx, mut std.bytes.Bytes) -> bool>
+    stream_max_chunks: u64
+    stream_chunks_sent: u64
 }
 
 priv fn new_conn_slot(fd_raw: i32, now_sec: i64) -> ConnSlot {
     ConnSlot {
         fd_raw: fd_raw
+        gen: 1u64
+        mode: .Http
         read_buf: std.bytes.Bytes.new()
         write_buf: std.bytes.Bytes.new()
         write_pos: 0u64
@@ -33,8 +54,17 @@ priv fn new_conn_slot(fd_raw: i32, now_sec: i64) -> ConnSlot {
         want_write: false
         peer_eof: false
         close_after_write: false
+        shutdown_pending: false
         last_active_sec: now_sec
         req_start_sec: 0i64
+        stream_chunked: false
+        stream_close_after: false
+        stream_eof_sent: false
+        sse_subscribed: false
+        stream_ctx: StreamCtx {}
+        stream_next: .None
+        stream_max_chunks: 0u64
+        stream_chunks_sent: 0u64
     }
 }
 
@@ -53,11 +83,21 @@ priv fn close_slot(
     mut conns: Vec<ConnSlot>,
     mut free_slots: Vec<u64>,
     slot_idx: u64,
+    hub: SseHub,
+    worker_id: u64,
     mut scratch_read: std.bytes.Bytes,
 ) needs { std.sys.Poll, std.sys.Net } {
     let raw = conns[slot_idx].fd_raw
     if raw < 0i32 {
         return
+    }
+    if conns[slot_idx].sse_subscribed {
+        hub.unsubscribe_conn(SseConnId {
+            worker_id: worker_id
+            slot_idx: slot_idx
+            gen: conns[slot_idx].gen
+        })
+        conns[slot_idx].sse_subscribed = false
     }
     let dereg = try std.sys.Poll.deregister(mut poller, raw)
     let _ = dereg.is_ok()
@@ -84,6 +124,8 @@ priv fn close_slot(
     }
     std.sys.Net.close_quiet(move fd)
     conns[slot_idx].fd_raw = -1i32
+    conns[slot_idx].gen += 1u64
+    conns[slot_idx].mode = .Http
     if conns[slot_idx].read_buf.cap() > 0u64 {
         conns[slot_idx].read_buf = std.bytes.Bytes.new()
     }
@@ -97,23 +139,102 @@ priv fn close_slot(
     conns[slot_idx].close_after_write = false
     conns[slot_idx].last_active_sec = 0i64
     conns[slot_idx].req_start_sec = 0i64
+    conns[slot_idx].stream_chunked = false
+    conns[slot_idx].stream_close_after = false
+    conns[slot_idx].stream_eof_sent = false
+    conns[slot_idx].sse_subscribed = false
+    conns[slot_idx].stream_ctx = StreamCtx {}
+    conns[slot_idx].stream_next = .None
+    conns[slot_idx].stream_max_chunks = 0u64
+    conns[slot_idx].stream_chunks_sent = 0u64
     free_slots.push(slot_idx)
+}
+
+priv fn compact_slot_write_buf(mut conns: Vec<ConnSlot>, slot_idx: u64, force_if_add: u64) {
+    let wp = conns[slot_idx].write_pos
+    if wp == 0u64 {
+        return
+    }
+    let wlen = conns[slot_idx].write_buf.len()
+    if wp >= wlen {
+        conns[slot_idx].write_buf = std.bytes.Bytes.new()
+        conns[slot_idx].write_pos = 0u64
+        return
+    }
+    if wp >= 4096u64 || wp * 2u64 >= wlen || (force_if_add > 0u64 && wlen + force_if_add > conns[slot_idx].write_buf.cap()) {
+        conns[slot_idx].write_buf.consume(wp)
+        conns[slot_idx].write_pos = 0u64
+        let cap = conns[slot_idx].write_buf.cap()
+        let rem = conns[slot_idx].write_buf.len()
+        if cap > 65536u64 && rem * 4u64 <= cap {
+            let new_cap = if rem < 4096u64 { 4096u64 } else { rem }
+            let shrunk = std.bytes.Bytes.with_capacity(new_cap)
+            shrunk.push_bytes(conns[slot_idx].write_buf.view_of())
+            conns[slot_idx].write_buf = move shrunk
+        }
+    }
+}
+
+@inline(never)
+priv fn finish_sse_slot_gracefully(
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ConnSlot>,
+    mut free_slots: Vec<u64>,
+    slot_idx: u64,
+    max_write: u64,
+    now_sec: i64,
+    hub: SseHub,
+    worker_id: u64,
+    mut scratch_read: std.bytes.Bytes,
+) needs { std.sys.Poll, std.sys.Net } {
+    if conns[slot_idx].fd_raw < 0i32 {
+        return
+    }
+    if conns[slot_idx].sse_subscribed {
+        hub.unsubscribe_conn(SseConnId {
+            worker_id: worker_id
+            slot_idx: slot_idx
+            gen: conns[slot_idx].gen
+        })
+        conns[slot_idx].sse_subscribed = false
+    }
+    if !conns[slot_idx].close_after_write {
+        if conns[slot_idx].stream_chunked && !conns[slot_idx].stream_eof_sent {
+            compact_slot_write_buf(mut conns, slot_idx, 5u64)
+            write_chunk_terminator(mut conns[slot_idx].write_buf)
+            conns[slot_idx].stream_eof_sent = true
+        }
+        conns[slot_idx].close_after_write = true
+    }
+    flush_slot(mut poller, mut conns, mut free_slots, slot_idx, max_write, now_sec, hub, worker_id, mut scratch_read)
 }
 
 priv fn begin_graceful_drain(
     mut poller: std.sys.Poller,
     mut conns: Vec<ConnSlot>,
     mut free_slots: Vec<u64>,
+    hub: SseHub,
+    worker_id: u64,
+    max_write: u64,
+    now_sec: i64,
     mut scratch_read: std.bytes.Bytes,
 ) needs { std.sys.Poll, std.sys.Net } {
     let i: u64 = 0u64
     let n = conns.len()
     while i < n {
         if conns[i].fd_raw >= 0i32 {
-            if conns[i].write_buf.len() <= conns[i].write_pos && conns[i].read_buf.is_empty() {
-                close_slot(mut poller, mut conns, mut free_slots, i, mut scratch_read)
+            if conns[i].mode == .Sse {
+                finish_sse_slot_gracefully(mut poller, mut conns, mut free_slots, i, max_write, now_sec, hub, worker_id, mut scratch_read)
+            } else if conns[i].mode == .Stream {
+                // Let the bounded generator finish; the shutdown deadline closes it without a terminator.
+                conns[i].stream_close_after = true
+            } else if conns[i].write_buf.len() <= conns[i].write_pos && conns[i].read_buf.is_empty() {
+                close_slot(mut poller, mut conns, mut free_slots, i, hub, worker_id, mut scratch_read)
+            } else if !conns[i].read_buf.is_empty() {
+                conns[i].shutdown_pending = true
             } else {
                 conns[i].close_after_write = true
+                flush_slot(mut poller, mut conns, mut free_slots, i, max_write, now_sec, hub, worker_id, mut scratch_read)
             }
         }
         i += 1u64
@@ -124,13 +245,15 @@ priv fn close_all_slots(
     mut poller: std.sys.Poller,
     mut conns: Vec<ConnSlot>,
     mut free_slots: Vec<u64>,
+    hub: SseHub,
+    worker_id: u64,
     mut scratch_read: std.bytes.Bytes,
 ) needs { std.sys.Poll, std.sys.Net } {
     let i: u64 = 0u64
     let n = conns.len()
     while i < n {
         if conns[i].fd_raw >= 0i32 {
-            close_slot(mut poller, mut conns, mut free_slots, i, mut scratch_read)
+            close_slot(mut poller, mut conns, mut free_slots, i, hub, worker_id, mut scratch_read)
         }
         i += 1u64
     }
@@ -142,31 +265,64 @@ priv fn sweep_timeouts<S>(
     mut free_slots: Vec<u64>,
     app: App<S>,
     now_sec: i64,
+    hub: SseHub,
+    worker_id: u64,
     mut scratch_read: std.bytes.Bytes,
 ) needs { std.sys.Poll, std.sys.Net } {
     let idle_timeout_sec = app.config.idle_timeout_sec
     let header_timeout_sec = app.config.header_timeout_sec
-    if idle_timeout_sec <= 0i64 && header_timeout_sec <= 0i64 {
+    let sse_heartbeat_sec = app.config.sse_heartbeat_sec
+    if idle_timeout_sec <= 0i64 && header_timeout_sec <= 0i64 && sse_heartbeat_sec <= 0i64 {
         return
     }
     let max_write = app.config.max_write_buf
+    let max_sse_write = if app.config.max_sse_write_buf > 0u64 { app.config.max_sse_write_buf } else { max_write }
     let i: u64 = 0u64
     let n = conns.len()
     while i < n {
         if conns[i].fd_raw >= 0i32 {
-            if header_timeout_sec > 0i64
+            if conns[i].mode == .Sse {
+                if conns[i].close_after_write {
+                    if idle_timeout_sec > 0i64 && (now_sec - conns[i].last_active_sec) >= idle_timeout_sec {
+                        close_slot(mut poller, mut conns, mut free_slots, i, hub, worker_id, mut scratch_read)
+                    }
+                } else if sse_heartbeat_sec > 0i64
+                    && (now_sec - conns[i].last_active_sec) >= sse_heartbeat_sec
+                {
+                    compact_slot_write_buf(mut conns, i, 24u64)
+                    let unsent = conns[i].write_buf.len() - conns[i].write_pos
+                    if unsent + 24u64 > max_sse_write {
+                        close_slot(mut poller, mut conns, mut free_slots, i, hub, worker_id, mut scratch_read)
+                    } else {
+                        write_sse_keepalive_wire(mut conns[i].write_buf, conns[i].stream_chunked)
+                        conns[i].last_active_sec = now_sec
+                        flush_slot(mut poller, mut conns, mut free_slots, i, max_write, now_sec, hub, worker_id, mut scratch_read)
+                    }
+                } else if sse_heartbeat_sec <= 0i64
+                    && conns[i].write_pos < conns[i].write_buf.len()
+                    && idle_timeout_sec > 0i64
+                    && (now_sec - conns[i].last_active_sec) >= idle_timeout_sec
+                {
+                    close_slot(mut poller, mut conns, mut free_slots, i, hub, worker_id, mut scratch_read)
+                }
+            } else if conns[i].mode == .Stream {
+                if idle_timeout_sec > 0i64 && (now_sec - conns[i].last_active_sec) >= idle_timeout_sec {
+                    close_slot(mut poller, mut conns, mut free_slots, i, hub, worker_id, mut scratch_read)
+                }
+            } else if header_timeout_sec > 0i64
                 && conns[i].req_start_sec > 0i64
                 && !conns[i].read_buf.is_empty()
                 && !conns[i].close_after_write
+                && conns[i].write_pos >= conns[i].write_buf.len()
                 && (now_sec - conns[i].req_start_sec) >= header_timeout_sec
             {
                 conns[i].write_buf.push_bytes(app.errors.request_timeout.close_bytes.view_of())
                 conns[i].close_after_write = true
                 conns[i].read_buf = std.bytes.Bytes.new()
                 conns[i].req_start_sec = 0i64
-                flush_slot(mut poller, mut conns, mut free_slots, i, max_write, now_sec, mut scratch_read)
+                flush_slot(mut poller, mut conns, mut free_slots, i, max_write, now_sec, hub, worker_id, mut scratch_read)
             } else if idle_timeout_sec > 0i64 && (now_sec - conns[i].last_active_sec) >= idle_timeout_sec {
-                close_slot(mut poller, mut conns, mut free_slots, i, mut scratch_read)
+                close_slot(mut poller, mut conns, mut free_slots, i, hub, worker_id, mut scratch_read)
             }
         }
         i += 1u64
@@ -180,6 +336,8 @@ priv fn update_interest(
     slot_idx: u64,
     need_read: bool,
     need_write: bool,
+    hub: SseHub,
+    worker_id: u64,
     mut scratch_read: std.bytes.Bytes,
 ) needs { std.sys.Poll, std.sys.Net } {
     let raw = conns[slot_idx].fd_raw
@@ -187,7 +345,7 @@ priv fn update_interest(
         return
     }
     if !need_read && !need_write {
-        close_slot(mut poller, mut conns, mut free_slots, slot_idx, mut scratch_read)
+        close_slot(mut poller, mut conns, mut free_slots, slot_idx, hub, worker_id, mut scratch_read)
         return
     }
     if conns[slot_idx].want_read == need_read && conns[slot_idx].want_write == need_write {
@@ -208,7 +366,7 @@ priv fn update_interest(
         std.sys.IoError { .. } => false
     }
     if !ok {
-        close_slot(mut poller, mut conns, mut free_slots, slot_idx, mut scratch_read)
+        close_slot(mut poller, mut conns, mut free_slots, slot_idx, hub, worker_id, mut scratch_read)
         return
     }
     conns[slot_idx].want_read = need_read
@@ -230,6 +388,7 @@ priv fn register_new_fd(
     let slot_idx: u64 = if !free_slots.is_empty() {
         let idx = free_slots.pop() ?? 0u64
         conns[idx].fd_raw = fd_raw
+        conns[idx].mode = .Http
         conns[idx].read_buf.clear()
         conns[idx].write_buf.clear()
         conns[idx].write_pos = 0u64
@@ -237,8 +396,17 @@ priv fn register_new_fd(
         conns[idx].want_write = false
         conns[idx].peer_eof = false
         conns[idx].close_after_write = false
+        conns[idx].shutdown_pending = false
         conns[idx].last_active_sec = now_sec
         conns[idx].req_start_sec = 0i64
+        conns[idx].stream_chunked = false
+        conns[idx].stream_close_after = false
+        conns[idx].stream_eof_sent = false
+        conns[idx].sse_subscribed = false
+        conns[idx].stream_ctx = StreamCtx {}
+        conns[idx].stream_next = .None
+        conns[idx].stream_max_chunks = 0u64
+        conns[idx].stream_chunks_sent = 0u64
         idx
     } else {
         let idx = conns.len()
@@ -255,6 +423,7 @@ priv fn register_new_fd(
     if !ok {
         std.sys.Net.close_quiet(std.os.from_raw(fd_raw))
         conns[slot_idx].fd_raw = -1i32
+        conns[slot_idx].gen += 1u64
         free_slots.push(slot_idx)
     }
 }
@@ -265,6 +434,8 @@ priv fn try_send_slot(
     mut free_slots: Vec<u64>,
     slot_idx: u64,
     now_sec: i64,
+    hub: SseHub,
+    worker_id: u64,
     mut scratch_read: std.bytes.Bytes,
 ) -> bool needs { std.sys.Poll, std.sys.Net } {
     let raw = conns[slot_idx].fd_raw
@@ -297,7 +468,7 @@ priv fn try_send_slot(
     let _ = std.os.into_raw(move fd)
 
     if failed {
-        close_slot(mut poller, mut conns, mut free_slots, slot_idx, mut scratch_read)
+        close_slot(mut poller, mut conns, mut free_slots, slot_idx, hub, worker_id, mut scratch_read)
         return false
     }
 
@@ -308,6 +479,8 @@ priv fn try_send_slot(
     if conns[slot_idx].write_pos >= conns[slot_idx].write_buf.len() {
         conns[slot_idx].write_buf = std.bytes.Bytes.new()
         conns[slot_idx].write_pos = 0u64
+    } else if conns[slot_idx].write_pos > 0u64 {
+        compact_slot_write_buf(mut conns, slot_idx, 0u64)
     }
     true
 }
@@ -319,26 +492,343 @@ priv fn flush_slot(
     slot_idx: u64,
     max_write_buf: u64,
     now_sec: i64,
+    hub: SseHub,
+    worker_id: u64,
     mut scratch_read: std.bytes.Bytes,
 ) needs { std.sys.Poll, std.sys.Net } {
-    if !try_send_slot(mut poller, mut conns, mut free_slots, slot_idx, now_sec, mut scratch_read) {
+    if !try_send_slot(mut poller, mut conns, mut free_slots, slot_idx, now_sec, hub, worker_id, mut scratch_read) {
         return
     }
     if conns[slot_idx].write_pos >= conns[slot_idx].write_buf.len() {
         if conns[slot_idx].close_after_write {
-            close_slot(mut poller, mut conns, mut free_slots, slot_idx, mut scratch_read)
+            close_slot(mut poller, mut conns, mut free_slots, slot_idx, hub, worker_id, mut scratch_read)
             return
         }
-        if conns[slot_idx].peer_eof && !conns[slot_idx].read_buf.is_empty() {
+        if conns[slot_idx].mode == .Http && conns[slot_idx].peer_eof && !conns[slot_idx].read_buf.is_empty() {
             return
         }
     }
 
     let need_write = conns[slot_idx].write_pos < conns[slot_idx].write_buf.len()
-    let need_read = !conns[slot_idx].peer_eof
-        && !conns[slot_idx].close_after_write
-        && conns[slot_idx].write_buf.len() < max_write_buf
-    update_interest(mut poller, mut conns, mut free_slots, slot_idx, need_read, need_write, mut scratch_read)
+        || conns[slot_idx].mode == .Stream
+    let need_read = if conns[slot_idx].mode == .Sse {
+        !conns[slot_idx].close_after_write
+    } else if conns[slot_idx].mode == .Stream {
+        false
+    } else {
+        !conns[slot_idx].peer_eof
+            && !conns[slot_idx].close_after_write
+            && conns[slot_idx].write_buf.len() < max_write_buf
+    }
+    update_interest(mut poller, mut conns, mut free_slots, slot_idx, need_read, need_write, hub, worker_id, mut scratch_read)
+}
+
+@inline(never)
+priv fn pull_stream_batch_into(
+    mut conns: Vec<ConnSlot>,
+    slot_idx: u64,
+    mut out: std.bytes.Bytes,
+    target_cap: u64,
+) {
+    let chunk_buf = std.bytes.Bytes.with_capacity(1024u64)
+    let empty_steps: u64 = 0u64
+    let batch_chunks: u64 = 0u64
+    while conns[slot_idx].mode == .Stream && out.len() < target_cap && batch_chunks < 64u64 {
+        let .Some(next_fn) = conns[slot_idx].stream_next else {
+            if conns[slot_idx].stream_chunked && !conns[slot_idx].stream_eof_sent {
+                write_chunk_terminator(mut out)
+                conns[slot_idx].stream_eof_sent = true
+            }
+            if conns[slot_idx].stream_close_after {
+                conns[slot_idx].close_after_write = true
+            }
+            conns[slot_idx].mode = .Http
+            return
+        }
+        chunk_buf.clear()
+        let keep_going = next_fn(mut conns[slot_idx].stream_ctx, mut chunk_buf)
+        if !chunk_buf.is_empty() {
+            if conns[slot_idx].stream_chunked {
+                write_chunk_frame(mut out, chunk_buf.view_of())
+            } else {
+                out.push_bytes(chunk_buf.view_of())
+            }
+            conns[slot_idx].stream_chunks_sent += 1u64
+            empty_steps = 0u64
+            batch_chunks += 1u64
+        } else {
+            empty_steps += 1u64
+        }
+        let max_c = conns[slot_idx].stream_max_chunks
+        let hit_cap = max_c > 0u64 && conns[slot_idx].stream_chunks_sent >= max_c
+        if keep_going && hit_cap {
+            // Truncated: close without the terminator so the client sees an incomplete message (RFC 9112 §8).
+            conns[slot_idx].close_after_write = true
+            conns[slot_idx].mode = .Http
+            conns[slot_idx].stream_next = .None
+            conns[slot_idx].stream_ctx = StreamCtx {}
+            return
+        }
+        if keep_going && empty_steps >= 8u64 {
+            return
+        }
+        if !keep_going {
+            if conns[slot_idx].stream_chunked && !conns[slot_idx].stream_eof_sent {
+                write_chunk_terminator(mut out)
+                conns[slot_idx].stream_eof_sent = true
+            }
+            if conns[slot_idx].stream_close_after {
+                conns[slot_idx].close_after_write = true
+            }
+            conns[slot_idx].mode = .Http
+            conns[slot_idx].stream_next = .None
+            conns[slot_idx].stream_ctx = StreamCtx {}
+            return
+        }
+    }
+}
+
+@derive(Copy, std.Eq)
+priv struct PendingWorkOutcome {
+    upgraded: bool
+    force_close: bool
+}
+
+@inline(never)
+priv fn apply_pending_work<S>(
+    app: App<S>,
+    mut conns: Vec<ConnSlot>,
+    slot_idx: u64,
+    hub: SseHub,
+    worker_id: u64,
+    mut ctx_scratch: CtxScratch,
+    mut out: std.bytes.Bytes,
+) -> PendingWorkOutcome needs { AccessLogger } {
+    let force_close = ctx_scratch.force_close_conn
+    ctx_scratch.force_close_conn = false
+    let skip_publishes = false
+
+    let outcome = match ctx_scratch.pending_stream {
+        .None => PendingWorkOutcome { upgraded: false, force_close: force_close }
+        .Some(ps) => {
+            match ps {
+                .Pull { pull, chunked, close_after } => {
+                    conns[slot_idx].mode = .Stream
+                    conns[slot_idx].stream_chunked = chunked
+                    conns[slot_idx].stream_close_after = close_after
+                    conns[slot_idx].stream_eof_sent = false
+                    conns[slot_idx].stream_chunks_sent = 0u64
+                    conns[slot_idx].stream_ctx = StreamCtx {
+                        step: pull.ctx.step
+                        tag: pull.ctx.tag
+                        seed: pull.ctx.seed.clone()
+                    }
+                    conns[slot_idx].stream_next = .Some(pull.next)
+                    conns[slot_idx].stream_max_chunks = pull.max_chunks
+                    let batch_cap = if out.len() + BUF_CAP > app.config.max_write_buf {
+                        app.config.max_write_buf
+                    } else {
+                        out.len() + BUF_CAP
+                    }
+                    pull_stream_batch_into(mut conns, slot_idx, mut out, batch_cap)
+                    PendingWorkOutcome {
+                        upgraded: conns[slot_idx].mode == .Stream
+                        force_close: force_close || conns[slot_idx].close_after_write
+                    }
+                }
+                .Sse { head_bytes, reject_bytes, spec, chunked } => {
+                    let cid = SseConnId {
+                        worker_id: worker_id
+                        slot_idx: slot_idx
+                        gen: conns[slot_idx].gen
+                    }
+                    match hub.subscribe(cid, spec.topics.view_of(), spec.last_event_id) {
+                        .Ok { replay } => {
+                            out.push_bytes(head_bytes.view_of())
+                            let ev_buf = std.bytes.Bytes.with_capacity(256u64)
+                            if spec.retry_ms is .Some(ms) {
+                                write_sse_retry_wire(mut out, ms, chunked, mut ev_buf)
+                            }
+                            let ii: u64 = 0u64
+                            while ii < spec.initial_events.len() {
+                                write_sse_event_wire(mut out, spec.initial_events[ii], chunked, mut ev_buf)
+                                ii += 1u64
+                            }
+                            let ri: u64 = 0u64
+                            while ri < replay.len() {
+                                write_sse_event_wire(mut out, replay[ri], chunked, mut ev_buf)
+                                ri += 1u64
+                            }
+                            conns[slot_idx].mode = .Sse
+                            conns[slot_idx].stream_chunked = chunked
+                            conns[slot_idx].stream_close_after = true
+                            conns[slot_idx].stream_eof_sent = false
+                            conns[slot_idx].sse_subscribed = true
+                            emit_pending_sse_log(mut ctx_scratch, 200u16)
+                            PendingWorkOutcome { upgraded: true, force_close: false }
+                        }
+                        .Rejected => {
+                            skip_publishes = true
+                            out.push_bytes(reject_bytes.view_of())
+                            emit_pending_sse_log(mut ctx_scratch, 503u16)
+                            PendingWorkOutcome { upgraded: false, force_close: true }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ctx_scratch.pending_stream = .None
+    if !ctx_scratch.pending_publishes.is_empty() {
+        let pubs = std.mem.replace(mut ctx_scratch.pending_publishes, [])
+        if !skip_publishes {
+            let pi: u64 = 0u64
+            while pi < pubs.len() {
+                let p = pubs[pi]
+                let _ = hub.publish(p.topic, p.event.clone())
+                pi += 1u64
+            }
+        }
+    }
+    outcome
+}
+
+@inline(never)
+priv fn handle_sse_readable(
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ConnSlot>,
+    mut free_slots: Vec<u64>,
+    slot_idx: u64,
+    hangup: bool,
+    max_write: u64,
+    now_sec: i64,
+    hub: SseHub,
+    worker_id: u64,
+    mut scratch_read: std.bytes.Bytes,
+) needs { std.sys.Poll, std.sys.Net } {
+    let raw = conns[slot_idx].fd_raw
+    if raw < 0i32 {
+        return
+    }
+    scratch_read.clear()
+    let fd = std.os.from_raw(raw)
+    let peer_eof = hangup
+    let fatal_err = false
+    let res = try std.sys.Net.recv_upto(fd, mut scratch_read, 1024u64)
+    match res {
+        .Ok(n) => {
+            if n == 0u64 {
+                peer_eof = true
+            }
+        }
+        .Err(err) => {
+            if err.kind != .WouldBlock {
+                fatal_err = true
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    if fatal_err {
+        close_slot(mut poller, mut conns, mut free_slots, slot_idx, hub, worker_id, mut scratch_read)
+    } else if peer_eof {
+        conns[slot_idx].peer_eof = true
+        finish_sse_slot_gracefully(mut poller, mut conns, mut free_slots, slot_idx, max_write, now_sec, hub, worker_id, mut scratch_read)
+    }
+}
+
+@inline(never)
+priv fn drain_sse_deliveries<S>(
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ConnSlot>,
+    mut free_slots: Vec<u64>,
+    app: App<S>,
+    now_sec: i64,
+    hub: SseHub,
+    worker_id: u64,
+    mut scratch_read: std.bytes.Bytes,
+) needs { std.sys.Poll, std.sys.Net } {
+    let deliveries = hub.drain_worker(worker_id)
+    if deliveries.is_empty() {
+        return
+    }
+    let max_write = app.config.max_write_buf
+    let max_sse_write = if app.config.max_sse_write_buf > 0u64 { app.config.max_sse_write_buf } else { max_write }
+    let ev_buf = std.bytes.Bytes.with_capacity(256u64)
+    let ev_tmp = std.bytes.Bytes.with_capacity(256u64)
+
+    let i: u64 = 0u64
+    while i < deliveries.len() {
+        let d = deliveries[i]
+        let sid = d.slot_idx
+        if sid < conns.len()
+            && conns[sid].fd_raw >= 0i32
+            && conns[sid].gen == d.gen
+            && conns[sid].mode == .Sse
+            && !conns[sid].close_after_write
+        {
+            match d.kind {
+                .CloseStream => {
+                    finish_sse_slot_gracefully(mut poller, mut conns, mut free_slots, sid, max_write, now_sec, hub, worker_id, mut scratch_read)
+                }
+                .Event { event } => {
+                    ev_buf.clear()
+                    write_sse_event_wire(mut ev_buf, event, conns[sid].stream_chunked, mut ev_tmp)
+                    compact_slot_write_buf(mut conns, sid, ev_buf.len())
+                    let unsent = conns[sid].write_buf.len() - conns[sid].write_pos
+                    if unsent == 0u64 && ev_buf.len() > max_sse_write {
+                        // Healthy subscriber with empty buffer: try direct non-blocking send so
+                        // a single large valid event does not kill fast consumers while paused
+                        // consumers remain strictly capped at max_sse_write.
+                        let sfd = std.os.from_raw(conns[sid].fd_raw)
+                        let sent_pos: u64 = 0u64
+                        let send_failed = false
+                        while sent_pos < ev_buf.len() {
+                            let sres = try std.sys.Net.send_from(sfd, ev_buf, sent_pos)
+                            match sres {
+                                .Ok(n) => {
+                                    if n == 0u64 {
+                                        send_failed = true
+                                        break
+                                    }
+                                    sent_pos += n
+                                }
+                                .Err(err) => {
+                                    if err.kind == .WouldBlock {
+                                        break
+                                    }
+                                    send_failed = true
+                                    break
+                                }
+                            }
+                        }
+                        let _ = std.os.into_raw(move sfd)
+                        if send_failed {
+                            close_slot(mut poller, mut conns, mut free_slots, sid, hub, worker_id, mut scratch_read)
+                        } else {
+                            if sent_pos > 0u64 {
+                                conns[sid].last_active_sec = now_sec
+                            }
+                            if sent_pos < ev_buf.len() {
+                                let rem = ev_buf.len() - sent_pos
+                                if rem > max_sse_write {
+                                    close_slot(mut poller, mut conns, mut free_slots, sid, hub, worker_id, mut scratch_read)
+                                } else {
+                                    conns[sid].write_buf.push_bytes(ev_buf.view_of()[sent_pos..ev_buf.len()])
+                                    flush_slot(mut poller, mut conns, mut free_slots, sid, max_write, now_sec, hub, worker_id, mut scratch_read)
+                                }
+                            }
+                        }
+                    } else if unsent + ev_buf.len() > max_sse_write {
+                        close_slot(mut poller, mut conns, mut free_slots, sid, hub, worker_id, mut scratch_read)
+                    } else {
+                        conns[sid].write_buf.push_bytes(ev_buf.view_of())
+                        flush_slot(mut poller, mut conns, mut free_slots, sid, max_write, now_sec, hub, worker_id, mut scratch_read)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
 }
 
 priv fn process_read_buf<S: std.Clone + std.Storable>(
@@ -350,16 +840,19 @@ priv fn process_read_buf<S: std.Clone + std.Storable>(
     mut param_buf: Vec<ParamSpan>,
     mut ctx_scratch: CtxScratch,
     now_sec: i64,
+    hub: SseHub,
+    worker_id: u64,
     mut scratch_read: std.bytes.Bytes,
 ) needs { std.sys.Poll, std.sys.Net, HostHandler, AccessLogger, std.sys.Fs } {
     let max_read = app.config.max_read_buf
     let max_write = app.config.max_write_buf
     let max_body = app.config.max_body_bytes
 
-    while conns[slot_idx].fd_raw >= 0i32 {
+    while conns[slot_idx].fd_raw >= 0i32 && conns[slot_idx].mode == .Http {
         let pos: u64 = 0u64
         let hit_incomplete = false
         let hit_write_cap = false
+        let upgraded = false
 
         while !conns[slot_idx].close_after_write {
             if conns[slot_idx].write_buf.len() >= max_write {
@@ -370,9 +863,23 @@ priv fn process_read_buf<S: std.Clone + std.Storable>(
                 .Ready { req } => {
                     if !try_write_fast_static(app, req, conns[slot_idx].read_buf.view_of(), mut conns[slot_idx].write_buf) {
                         app.dispatch_slow(req, conns[slot_idx].read_buf.view_of(), mut param_buf, mut ctx_scratch, mut conns[slot_idx].write_buf)
+                        if ctx_scratch.has_pending_work() {
+                            let wbuf = std.mem.replace(mut conns[slot_idx].write_buf, std.bytes.Bytes.new())
+                            let out_w = apply_pending_work(app, mut conns, slot_idx, hub, worker_id, mut ctx_scratch, mut wbuf)
+                            conns[slot_idx].write_buf = move wbuf
+                            if out_w.force_close {
+                                conns[slot_idx].close_after_write = true
+                            }
+                            if out_w.upgraded {
+                                upgraded = true
+                            }
+                        }
                     }
                     pos = req.next_pos
-                    if !req.keep_alive {
+                    if upgraded {
+                        break
+                    }
+                    if !req.keep_alive || conns[slot_idx].close_after_write || conns[slot_idx].shutdown_pending {
                         conns[slot_idx].close_after_write = true
                         break
                     }
@@ -402,7 +909,10 @@ priv fn process_read_buf<S: std.Clone + std.Storable>(
             }
         }
 
-        if pos > 0u64 {
+        if conns[slot_idx].mode == .Sse {
+            conns[slot_idx].read_buf = std.bytes.Bytes.new()
+            conns[slot_idx].req_start_sec = 0i64
+        } else if pos > 0u64 {
             if pos >= conns[slot_idx].read_buf.len() {
                 conns[slot_idx].read_buf = std.bytes.Bytes.new()
                 conns[slot_idx].req_start_sec = 0i64
@@ -417,7 +927,7 @@ priv fn process_read_buf<S: std.Clone + std.Storable>(
             conns[slot_idx].req_start_sec = 0i64
         }
 
-        if hit_incomplete && !conns[slot_idx].close_after_write {
+        if hit_incomplete && !upgraded && !conns[slot_idx].close_after_write {
             let (headers_done, eff_max_read) = incomplete_read_budget(conns[slot_idx].read_buf.view_of(), max_read, max_body)
             if conns[slot_idx].read_buf.len() >= eff_max_read {
                 if headers_done {
@@ -430,34 +940,56 @@ priv fn process_read_buf<S: std.Clone + std.Storable>(
             }
         }
 
-        if conns[slot_idx].peer_eof && !hit_write_cap {
+        if conns[slot_idx].mode == .Http && conns[slot_idx].peer_eof && !hit_write_cap {
             conns[slot_idx].close_after_write = true
             conns[slot_idx].read_buf = std.bytes.Bytes.new()
         }
 
         if conns[slot_idx].write_buf.len() > conns[slot_idx].write_pos {
-            if !try_send_slot(mut poller, mut conns, mut free_slots, slot_idx, now_sec, mut scratch_read) {
+            if !try_send_slot(mut poller, mut conns, mut free_slots, slot_idx, now_sec, hub, worker_id, mut scratch_read) {
                 return
+            }
+            if conns[slot_idx].mode == .Sse {
+                let max_sse_write = if app.config.max_sse_write_buf > 0u64 { app.config.max_sse_write_buf } else { max_write }
+                let unsent = conns[slot_idx].write_buf.len() - conns[slot_idx].write_pos
+                if unsent > max_sse_write {
+                    close_slot(mut poller, mut conns, mut free_slots, slot_idx, hub, worker_id, mut scratch_read)
+                    return
+                }
+                if conns[slot_idx].peer_eof && !conns[slot_idx].close_after_write {
+                    finish_sse_slot_gracefully(mut poller, mut conns, mut free_slots, slot_idx, max_write, now_sec, hub, worker_id, mut scratch_read)
+                    return
+                }
             }
             if conns[slot_idx].write_pos >= conns[slot_idx].write_buf.len() {
                 if conns[slot_idx].close_after_write {
-                    close_slot(mut poller, mut conns, mut free_slots, slot_idx, mut scratch_read)
+                    close_slot(mut poller, mut conns, mut free_slots, slot_idx, hub, worker_id, mut scratch_read)
                     return
                 }
-                if hit_write_cap && (!conns[slot_idx].read_buf.is_empty() || conns[slot_idx].peer_eof) {
+                if conns[slot_idx].mode == .Http && hit_write_cap && (!conns[slot_idx].read_buf.is_empty() || conns[slot_idx].peer_eof) {
                     continue
                 }
             }
         } else if conns[slot_idx].close_after_write {
-            close_slot(mut poller, mut conns, mut free_slots, slot_idx, mut scratch_read)
+            close_slot(mut poller, mut conns, mut free_slots, slot_idx, hub, worker_id, mut scratch_read)
+            return
+        } else if conns[slot_idx].mode == .Sse && conns[slot_idx].peer_eof {
+            finish_sse_slot_gracefully(mut poller, mut conns, mut free_slots, slot_idx, max_write, now_sec, hub, worker_id, mut scratch_read)
             return
         }
 
         let need_write = conns[slot_idx].write_pos < conns[slot_idx].write_buf.len()
-        let need_read = !conns[slot_idx].peer_eof
-            && !conns[slot_idx].close_after_write
-            && conns[slot_idx].write_buf.len() < max_write
-        update_interest(mut poller, mut conns, mut free_slots, slot_idx, need_read, need_write, mut scratch_read)
+            || conns[slot_idx].mode == .Stream
+        let need_read = if conns[slot_idx].mode == .Sse {
+            !conns[slot_idx].close_after_write
+        } else if conns[slot_idx].mode == .Stream {
+            false
+        } else {
+            !conns[slot_idx].peer_eof
+                && !conns[slot_idx].close_after_write
+                && conns[slot_idx].write_buf.len() < max_write
+        }
+        update_interest(mut poller, mut conns, mut free_slots, slot_idx, need_read, need_write, hub, worker_id, mut scratch_read)
         return
     }
 }
@@ -472,6 +1004,8 @@ priv fn handle_readable_slow<S: std.Clone + std.Storable>(
     mut param_buf: Vec<ParamSpan>,
     mut ctx_scratch: CtxScratch,
     now_sec: i64,
+    hub: SseHub,
+    worker_id: u64,
     mut scratch_read: std.bytes.Bytes,
 ) needs { std.sys.Poll, std.sys.Net, HostHandler, AccessLogger, std.sys.Fs } {
     let raw = conns[slot_idx].fd_raw
@@ -508,11 +1042,11 @@ priv fn handle_readable_slow<S: std.Clone + std.Storable>(
     let _ = std.os.into_raw(move fd)
 
     if fatal_err {
-        close_slot(mut poller, mut conns, mut free_slots, slot_idx, mut scratch_read)
+        close_slot(mut poller, mut conns, mut free_slots, slot_idx, hub, worker_id, mut scratch_read)
         return
     }
 
-    process_read_buf(mut poller, mut conns, mut free_slots, slot_idx, app, mut param_buf, mut ctx_scratch, now_sec, mut scratch_read)
+    process_read_buf(mut poller, mut conns, mut free_slots, slot_idx, app, mut param_buf, mut ctx_scratch, now_sec, hub, worker_id, mut scratch_read)
 }
 
 @inline(never)
@@ -522,11 +1056,22 @@ priv fn handle_fast_spill_write(
     mut free_slots: Vec<u64>,
     slot_idx: u64,
     max_write: u64,
+    max_sse_write: u64,
+    now_sec: i64,
     sent_pos: u64,
+    hub: SseHub,
+    worker_id: u64,
     mut scratch_read: std.bytes.Bytes,
     mut scratch_write: std.bytes.Bytes,
 ) needs { std.sys.Poll, std.sys.Net } {
     let unsent = scratch_write.len() - sent_pos
+    if conns[slot_idx].mode == .Sse && unsent > max_sse_write {
+        if scratch_write.cap() > BUF_CAP * 2u64 {
+            scratch_write = std.bytes.Bytes.with_capacity(BUF_CAP)
+        }
+        close_slot(mut poller, mut conns, mut free_slots, slot_idx, hub, worker_id, mut scratch_read)
+        return
+    }
     let wbuf = std.bytes.Bytes.with_capacity(unsent)
     wbuf.push_bytes(scratch_write.view_of()[sent_pos..scratch_write.len()])
     conns[slot_idx].write_buf = move wbuf
@@ -534,10 +1079,20 @@ priv fn handle_fast_spill_write(
     if scratch_write.cap() > BUF_CAP * 2u64 {
         scratch_write = std.bytes.Bytes.with_capacity(BUF_CAP)
     }
-    let need_read = !conns[slot_idx].peer_eof
-        && !conns[slot_idx].close_after_write
-        && conns[slot_idx].write_buf.len() < max_write
-    update_interest(mut poller, mut conns, mut free_slots, slot_idx, need_read, true, mut scratch_read)
+    if conns[slot_idx].mode == .Sse && conns[slot_idx].peer_eof && !conns[slot_idx].close_after_write {
+        finish_sse_slot_gracefully(mut poller, mut conns, mut free_slots, slot_idx, max_write, now_sec, hub, worker_id, mut scratch_read)
+        return
+    }
+    let need_read = if conns[slot_idx].mode == .Sse {
+        !conns[slot_idx].close_after_write
+    } else if conns[slot_idx].mode == .Stream {
+        false
+    } else {
+        !conns[slot_idx].peer_eof
+            && !conns[slot_idx].close_after_write
+            && conns[slot_idx].write_buf.len() < max_write
+    }
+    update_interest(mut poller, mut conns, mut free_slots, slot_idx, need_read, true, hub, worker_id, mut scratch_read)
 }
 
 priv fn handle_readable<S: std.Clone + std.Storable>(
@@ -549,6 +1104,8 @@ priv fn handle_readable<S: std.Clone + std.Storable>(
     mut param_buf: Vec<ParamSpan>,
     mut ctx_scratch: CtxScratch,
     now_sec: i64,
+    hub: SseHub,
+    worker_id: u64,
     mut scratch_read: std.bytes.Bytes,
     mut scratch_write: std.bytes.Bytes,
 ) needs { std.sys.Poll, std.sys.Net, HostHandler, AccessLogger, std.sys.Fs } {
@@ -558,7 +1115,7 @@ priv fn handle_readable<S: std.Clone + std.Storable>(
     }
 
     if !conns[slot_idx].read_buf.is_empty() || !conns[slot_idx].write_buf.is_empty() {
-        handle_readable_slow(mut poller, mut conns, mut free_slots, slot_idx, app, mut param_buf, mut ctx_scratch, now_sec, mut scratch_read)
+        handle_readable_slow(mut poller, mut conns, mut free_slots, slot_idx, app, mut param_buf, mut ctx_scratch, now_sec, hub, worker_id, mut scratch_read)
         return
     }
 
@@ -592,7 +1149,7 @@ priv fn handle_readable<S: std.Clone + std.Storable>(
     let _ = std.os.into_raw(move fd)
 
     if fatal_err {
-        close_slot(mut poller, mut conns, mut free_slots, slot_idx, mut scratch_read)
+        close_slot(mut poller, mut conns, mut free_slots, slot_idx, hub, worker_id, mut scratch_read)
         return
     }
 
@@ -601,6 +1158,7 @@ priv fn handle_readable<S: std.Clone + std.Storable>(
     let pos: u64 = 0u64
     let hit_incomplete = false
     let hit_write_cap = false
+    let upgraded = false
     let rlen = scratch_read.len()
 
     if rlen > 0u64 {
@@ -614,9 +1172,21 @@ priv fn handle_readable<S: std.Clone + std.Storable>(
                 .Ready { req } => {
                     if !try_write_fast_static(app, req, rview, mut scratch_write) {
                         app.dispatch_slow(req, rview, mut param_buf, mut ctx_scratch, mut scratch_write)
+                        if ctx_scratch.has_pending_work() {
+                            let out_w = apply_pending_work(app, mut conns, slot_idx, hub, worker_id, mut ctx_scratch, mut scratch_write)
+                            if out_w.force_close {
+                                close_after = true
+                            }
+                            if out_w.upgraded {
+                                upgraded = true
+                            }
+                        }
                     }
                     pos = req.next_pos
-                    if !req.keep_alive {
+                    if upgraded {
+                        break
+                    }
+                    if !req.keep_alive || close_after {
                         close_after = true
                         break
                     }
@@ -646,10 +1216,10 @@ priv fn handle_readable<S: std.Clone + std.Storable>(
             }
         }
 
-        if pos < rlen && !close_after {
+        if pos < rlen && !close_after && conns[slot_idx].mode != .Sse {
             let rem = rlen - pos
             let rejected_cap = false
-            if hit_incomplete && rem >= max_read {
+            if hit_incomplete && !upgraded && rem >= max_read {
                 let (headers_done, eff_max_read) = incomplete_read_budget(scratch_read.view_of()[pos..rlen], max_read, max_body)
                 if rem >= eff_max_read {
                     if headers_done {
@@ -661,7 +1231,7 @@ priv fn handle_readable<S: std.Clone + std.Storable>(
                     rejected_cap = true
                 }
             }
-            if !rejected_cap && (!peer_eof || hit_write_cap) {
+            if !rejected_cap && (!peer_eof || hit_write_cap || upgraded) {
                 let spilled = std.bytes.Bytes.with_capacity(rem)
                 spilled.push_bytes(scratch_read.view_of()[pos..rlen])
                 conns[slot_idx].read_buf = move spilled
@@ -672,7 +1242,7 @@ priv fn handle_readable<S: std.Clone + std.Storable>(
         }
     }
 
-    if peer_eof && !hit_write_cap {
+    if conns[slot_idx].mode == .Http && peer_eof && !hit_write_cap {
         close_after = true
         if conns[slot_idx].read_buf.cap() > 0u64 {
             conns[slot_idx].read_buf = std.bytes.Bytes.new()
@@ -712,14 +1282,15 @@ priv fn handle_readable<S: std.Clone + std.Storable>(
             if scratch_write.cap() > BUF_CAP * 2u64 {
                 scratch_write = std.bytes.Bytes.with_capacity(BUF_CAP)
             }
-            close_slot(mut poller, mut conns, mut free_slots, slot_idx, mut scratch_read)
+            close_slot(mut poller, mut conns, mut free_slots, slot_idx, hub, worker_id, mut scratch_read)
             return
         }
         if sent_pos > 0u64 {
             conns[slot_idx].last_active_sec = now_sec
         }
         if sent_pos < wlen {
-            handle_fast_spill_write(mut poller, mut conns, mut free_slots, slot_idx, max_write, sent_pos, mut scratch_read, mut scratch_write)
+            let max_sse_write = if app.config.max_sse_write_buf > 0u64 { app.config.max_sse_write_buf } else { max_write }
+            handle_fast_spill_write(mut poller, mut conns, mut free_slots, slot_idx, max_write, max_sse_write, now_sec, sent_pos, hub, worker_id, mut scratch_read, mut scratch_write)
             return
         }
         if scratch_write.cap() > BUF_CAP * 2u64 {
@@ -728,15 +1299,29 @@ priv fn handle_readable<S: std.Clone + std.Storable>(
     }
 
     if close_after {
-        close_slot(mut poller, mut conns, mut free_slots, slot_idx, mut scratch_read)
+        close_slot(mut poller, mut conns, mut free_slots, slot_idx, hub, worker_id, mut scratch_read)
+        return
+    }
+    if conns[slot_idx].mode == .Stream {
+        update_interest(mut poller, mut conns, mut free_slots, slot_idx, false, true, hub, worker_id, mut scratch_read)
+        return
+    }
+    if conns[slot_idx].mode == .Sse {
+        if peer_eof {
+            finish_sse_slot_gracefully(mut poller, mut conns, mut free_slots, slot_idx, max_write, now_sec, hub, worker_id, mut scratch_read)
+            return
+        }
+        if !conns[slot_idx].want_read || conns[slot_idx].want_write {
+            update_interest(mut poller, mut conns, mut free_slots, slot_idx, true, false, hub, worker_id, mut scratch_read)
+        }
         return
     }
     if hit_write_cap && (!conns[slot_idx].read_buf.is_empty() || peer_eof) {
-        process_read_buf(mut poller, mut conns, mut free_slots, slot_idx, app, mut param_buf, mut ctx_scratch, now_sec, mut scratch_read)
+        process_read_buf(mut poller, mut conns, mut free_slots, slot_idx, app, mut param_buf, mut ctx_scratch, now_sec, hub, worker_id, mut scratch_read)
         return
     }
     if peer_eof || !conns[slot_idx].want_read || conns[slot_idx].want_write {
-        update_interest(mut poller, mut conns, mut free_slots, slot_idx, !peer_eof, false, mut scratch_read)
+        update_interest(mut poller, mut conns, mut free_slots, slot_idx, !peer_eof, false, hub, worker_id, mut scratch_read)
     }
 }
 
@@ -750,6 +1335,8 @@ priv fn handle_conn_event<S: std.Clone + std.Storable>(
     mut param_buf: Vec<ParamSpan>,
     mut ctx_scratch: CtxScratch,
     now_sec: i64,
+    hub: SseHub,
+    worker_id: u64,
     mut scratch_read: std.bytes.Bytes,
     mut scratch_write: std.bytes.Bytes,
 ) needs { std.sys.Poll, std.sys.Net, HostHandler, AccessLogger, std.sys.Fs } {
@@ -757,31 +1344,79 @@ priv fn handle_conn_event<S: std.Clone + std.Storable>(
         return
     }
     if ev.error {
-        close_slot(mut poller, mut conns, mut free_slots, slot_idx, mut scratch_read)
+        close_slot(mut poller, mut conns, mut free_slots, slot_idx, hub, worker_id, mut scratch_read)
         return
     }
     let max_write = app.config.max_write_buf
+
+    if conns[slot_idx].mode == .Sse {
+        if ev.writable && conns[slot_idx].write_buf.len() > conns[slot_idx].write_pos {
+            flush_slot(mut poller, mut conns, mut free_slots, slot_idx, max_write, now_sec, hub, worker_id, mut scratch_read)
+        }
+        if conns[slot_idx].fd_raw >= 0i32 && !conns[slot_idx].close_after_write && (ev.readable || ev.hangup) {
+            handle_sse_readable(mut poller, mut conns, mut free_slots, slot_idx, ev.hangup, max_write, now_sec, hub, worker_id, mut scratch_read)
+        }
+        return
+    }
+
+    if conns[slot_idx].mode == .Stream {
+        if ev.writable {
+            if conns[slot_idx].write_buf.len() < max_write {
+                let target = if conns[slot_idx].write_buf.len() + BUF_CAP > max_write {
+                    max_write
+                } else {
+                    conns[slot_idx].write_buf.len() + BUF_CAP
+                }
+                let wbuf = std.mem.replace(mut conns[slot_idx].write_buf, std.bytes.Bytes.new())
+                pull_stream_batch_into(mut conns, slot_idx, mut wbuf, target)
+                conns[slot_idx].write_buf = move wbuf
+            }
+            flush_slot(mut poller, mut conns, mut free_slots, slot_idx, max_write, now_sec, hub, worker_id, mut scratch_read)
+            if conns[slot_idx].fd_raw >= 0i32
+                && conns[slot_idx].mode == .Http
+                && !conns[slot_idx].close_after_write
+                && conns[slot_idx].write_buf.len() < max_write
+                && (!conns[slot_idx].read_buf.is_empty() || conns[slot_idx].peer_eof)
+            {
+                process_read_buf(mut poller, mut conns, mut free_slots, slot_idx, app, mut param_buf, mut ctx_scratch, now_sec, hub, worker_id, mut scratch_read)
+            }
+        } else if ev.hangup {
+            close_slot(mut poller, mut conns, mut free_slots, slot_idx, hub, worker_id, mut scratch_read)
+        }
+        return
+    }
+
     if ev.writable && conns[slot_idx].write_buf.len() > conns[slot_idx].write_pos {
-        flush_slot(mut poller, mut conns, mut free_slots, slot_idx, max_write, now_sec, mut scratch_read)
+        flush_slot(mut poller, mut conns, mut free_slots, slot_idx, max_write, now_sec, hub, worker_id, mut scratch_read)
         if conns[slot_idx].fd_raw >= 0i32
+            && conns[slot_idx].mode == .Http
             && !conns[slot_idx].close_after_write
             && conns[slot_idx].write_buf.len() < max_write
             && (!conns[slot_idx].read_buf.is_empty() || conns[slot_idx].peer_eof)
         {
-            process_read_buf(mut poller, mut conns, mut free_slots, slot_idx, app, mut param_buf, mut ctx_scratch, now_sec, mut scratch_read)
+            process_read_buf(mut poller, mut conns, mut free_slots, slot_idx, app, mut param_buf, mut ctx_scratch, now_sec, hub, worker_id, mut scratch_read)
         }
     }
     if ev.readable && conns[slot_idx].fd_raw >= 0i32 && !conns[slot_idx].close_after_write {
-        handle_readable(mut poller, mut conns, mut free_slots, slot_idx, app, mut param_buf, mut ctx_scratch, now_sec, mut scratch_read, mut scratch_write)
+        if conns[slot_idx].mode == .Sse {
+            handle_sse_readable(mut poller, mut conns, mut free_slots, slot_idx, ev.hangup, max_write, now_sec, hub, worker_id, mut scratch_read)
+        } else if conns[slot_idx].mode == .Http {
+            handle_readable(mut poller, mut conns, mut free_slots, slot_idx, app, mut param_buf, mut ctx_scratch, now_sec, hub, worker_id, mut scratch_read, mut scratch_write)
+        }
     } else if ev.hangup && conns[slot_idx].fd_raw >= 0i32 {
-        conns[slot_idx].peer_eof = true
-        process_read_buf(mut poller, mut conns, mut free_slots, slot_idx, app, mut param_buf, mut ctx_scratch, now_sec, mut scratch_read)
+        if conns[slot_idx].mode == .Http {
+            conns[slot_idx].peer_eof = true
+            process_read_buf(mut poller, mut conns, mut free_slots, slot_idx, app, mut param_buf, mut ctx_scratch, now_sec, hub, worker_id, mut scratch_read)
+        } else {
+            close_slot(mut poller, mut conns, mut free_slots, slot_idx, hub, worker_id, mut scratch_read)
+        }
     }
 }
 
-pub fn App.listen_mut<S: std.Clone + std.Storable>(
+pub fn App.listen_mut_with_hub<S: std.Clone + std.Storable>(
     mut app: App<S>,
     addr_str: str,
+    hub: SseHub,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Signals, HostHandler, AccessLogger } fails { std.sys.IoError, std.Malformed } {
     app.compile()
     let addr = std.sys.SocketAddr.parse(addr_str)?
@@ -804,6 +1439,10 @@ pub fn App.listen_mut<S: std.Clone + std.Storable>(
     let list_raw = listener.borrow().raw_fd()
     std.sys.Poll.register(mut poller, list_raw, std.sys.Token { raw: SPECIAL_TOKEN_RAW }, std.sys.Interest.of(.Readable))?
 
+    let sse_waker = poller.waker(std.sys.Token { raw: SSE_WAKE_TOKEN_RAW })?
+    hub.register_worker(0u64, move sse_waker)
+    defer hub.unregister_worker(0u64)
+
     let sig_watcher = std.sys.Signals.open([.Int, .Term])?
     defer {
         let _ = try std.sys.Signals.close(move sig_watcher)
@@ -825,10 +1464,12 @@ pub fn App.listen_mut<S: std.Clone + std.Storable>(
     app.refresh_date(now_sec)
     let idle_timeout = app.config.idle_timeout_sec
     let header_timeout = app.config.header_timeout_sec
+    let sse_heartbeat = app.config.sse_heartbeat_sec
     let shutdown_timeout = if app.config.shutdown_timeout_sec > 0i64 { app.config.shutdown_timeout_sec } else { 5i64 }
-    let has_timeouts = idle_timeout > 0i64 || header_timeout > 0i64
-    let wait_timeout: Option<u64> = if has_timeouts { .Some(1_000_000_000u64) } else { .None }
+    let has_periodic = idle_timeout > 0i64 || header_timeout > 0i64 || sse_heartbeat > 0i64
+    let wait_timeout: Option<u64> = if has_periodic { .Some(1_000_000_000u64) } else { .None }
     let max_conns = app.config.max_connections
+    let max_write = app.config.max_write_buf
     let shutting_down = false
     let shutdown_deadline_sec: i64 = 0i64
     std.sys.Stdio.eprintln("aortix listening on $addr_str (1 worker)")
@@ -845,7 +1486,11 @@ pub fn App.listen_mut<S: std.Clone + std.Storable>(
             while i < count {
                 let ev = events[i]
                 if ev.token.raw >= CONN_TOKEN_BASE {
-                    handle_conn_event(mut poller, mut conns, mut free_slots, ev.token.raw - CONN_TOKEN_BASE, ev, app, mut param_buf, mut ctx_scratch, now_sec, mut scratch_read, mut scratch_write)
+                    handle_conn_event(mut poller, mut conns, mut free_slots, ev.token.raw - CONN_TOKEN_BASE, ev, app, mut param_buf, mut ctx_scratch, now_sec, hub, 0u64, mut scratch_read, mut scratch_write)
+                } else if ev.token.raw == SSE_WAKE_TOKEN_RAW {
+                    if !shutting_down {
+                        drain_sse_deliveries(mut poller, mut conns, mut free_slots, app, now_sec, hub, 0u64, mut scratch_read)
+                    }
                 } else if ev.token.raw == SPECIAL_TOKEN_RAW {
                     if !shutting_down {
                         while true {
@@ -873,7 +1518,7 @@ pub fn App.listen_mut<S: std.Clone + std.Storable>(
                         shutting_down = true
                         shutdown_deadline_sec = now_sec + shutdown_timeout
                         deregister_quiet(mut poller, list_raw)
-                        begin_graceful_drain(mut poller, mut conns, mut free_slots, mut scratch_read)
+                        begin_graceful_drain(mut poller, mut conns, mut free_slots, hub, 0u64, max_write, now_sec, mut scratch_read)
                     }
                 }
                 i += 1u64
@@ -883,13 +1528,30 @@ pub fn App.listen_mut<S: std.Clone + std.Storable>(
             if (conns.len() - free_slots.len()) == 0u64 || now_sec >= shutdown_deadline_sec {
                 break
             }
-        } else if has_timeouts && now_sec > last_sweep_sec {
+        } else if has_periodic && now_sec > last_sweep_sec {
             last_sweep_sec = now_sec
             app.refresh_date(now_sec)
-            sweep_timeouts(mut poller, mut conns, mut free_slots, app, now_sec, mut scratch_read)
+            sweep_timeouts(mut poller, mut conns, mut free_slots, app, now_sec, hub, 0u64, mut scratch_read)
         }
     }
-    close_all_slots(mut poller, mut conns, mut free_slots, mut scratch_read)
+    close_all_slots(mut poller, mut conns, mut free_slots, hub, 0u64, mut scratch_read)
+}
+
+pub fn App.listen_with_hub<S: std.Clone + std.Storable>(
+    move app: App<S>,
+    addr_str: str,
+    hub: SseHub,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Signals, HostHandler, AccessLogger } fails { std.sys.IoError, std.Malformed } {
+    app.listen_mut_with_hub(addr_str, hub)?
+}
+
+pub fn App.listen_mut<S: std.Clone + std.Storable>(
+    mut app: App<S>,
+    addr_str: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Signals, HostHandler, AccessLogger } fails { std.sys.IoError, std.Malformed } {
+    let hub = SseHub.default()
+    defer hub.release()
+    app.listen_mut_with_hub(addr_str, hub)?
 }
 
 pub fn App.listen<S: std.Clone + std.Storable>(
@@ -900,19 +1562,24 @@ pub fn App.listen<S: std.Clone + std.Storable>(
 }
 
 linear struct WorkerStart {
+    worker_id: u64
     poller: std.sys.Poller
     inbox: std.sync.Shared<std.sync.Mutex<Vec<i32>>>
+    hub: SseHub
     max_conns: u64
 }
 
 priv fn drop_worker_start(move ws: WorkerStart) {
-    let WorkerStart { poller: _, inbox, max_conns: _ } = ws
+    let WorkerStart { worker_id: _, poller: _, inbox, hub, max_conns: _ } = ws
     std.sync.Shared.release_mutex(move inbox)
+    hub.release()
 }
 
 priv fn worker_loop(
+    worker_id: u64,
     move poller: std.sys.Poller,
     move inbox: std.sync.Shared<std.sync.Mutex<Vec<i32>>>,
+    move hub: SseHub,
     max_conns: u64,
 ) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, HostHandler, AccessLogger, AppFactory } {
     let app = AppFactory.build()
@@ -922,9 +1589,11 @@ priv fn worker_loop(
     app.refresh_date(now_sec)
     let idle_timeout = app.config.idle_timeout_sec
     let header_timeout = app.config.header_timeout_sec
+    let sse_heartbeat = app.config.sse_heartbeat_sec
     let shutdown_timeout = if app.config.shutdown_timeout_sec > 0i64 { app.config.shutdown_timeout_sec } else { 5i64 }
-    let has_timeouts = idle_timeout > 0i64 || header_timeout > 0i64
-    let wait_timeout: Option<u64> = if has_timeouts { .Some(1_000_000_000u64) } else { .None }
+    let has_periodic = idle_timeout > 0i64 || header_timeout > 0i64 || sse_heartbeat > 0i64
+    let wait_timeout: Option<u64> = if has_periodic { .Some(1_000_000_000u64) } else { .None }
+    let max_write = app.config.max_write_buf
 
     let conns: Vec<ConnSlot> = Vec.with_capacity<ConnSlot>(256u64)
     let free_slots: Vec<u64> = Vec.with_capacity<u64>(256u64)
@@ -949,7 +1618,7 @@ priv fn worker_loop(
             while i < count {
                 let ev = events[i]
                 if ev.token.raw >= CONN_TOKEN_BASE {
-                    handle_conn_event(mut poller, mut conns, mut free_slots, ev.token.raw - CONN_TOKEN_BASE, ev, app, mut param_buf, mut ctx_scratch, now_sec, mut scratch_read, mut scratch_write)
+                    handle_conn_event(mut poller, mut conns, mut free_slots, ev.token.raw - CONN_TOKEN_BASE, ev, app, mut param_buf, mut ctx_scratch, now_sec, hub, worker_id, mut scratch_read, mut scratch_write)
                 } else if ev.token.raw == SPECIAL_TOKEN_RAW {
                     std.sync.Shared.with_mutex(inbox) { mut q =>
                         let j: u64 = 0u64
@@ -966,7 +1635,7 @@ priv fn worker_loop(
                             if !shutting_down {
                                 shutting_down = true
                                 shutdown_deadline_sec = now_sec + shutdown_timeout
-                                begin_graceful_drain(mut poller, mut conns, mut free_slots, mut scratch_read)
+                                begin_graceful_drain(mut poller, mut conns, mut free_slots, hub, worker_id, max_write, now_sec, mut scratch_read)
                             }
                         } else if shutting_down {
                             std.sys.Net.close_quiet(std.os.from_raw(fd_raw))
@@ -976,6 +1645,9 @@ priv fn worker_loop(
                         k += 1u64
                     }
                     incoming.clear()
+                    if !shutting_down {
+                        drain_sse_deliveries(mut poller, mut conns, mut free_slots, app, now_sec, hub, worker_id, mut scratch_read)
+                    }
                 }
                 i += 1u64
             }
@@ -984,30 +1656,33 @@ priv fn worker_loop(
             if (conns.len() - free_slots.len()) == 0u64 || now_sec >= shutdown_deadline_sec {
                 break
             }
-        } else if has_timeouts && now_sec > last_sweep_sec {
+        } else if has_periodic && now_sec > last_sweep_sec {
             last_sweep_sec = now_sec
             app.refresh_date(now_sec)
-            sweep_timeouts(mut poller, mut conns, mut free_slots, app, now_sec, mut scratch_read)
+            sweep_timeouts(mut poller, mut conns, mut free_slots, app, now_sec, hub, worker_id, mut scratch_read)
         }
     }
-    close_all_slots(mut poller, mut conns, mut free_slots, mut scratch_read)
+    close_all_slots(mut poller, mut conns, mut free_slots, hub, worker_id, mut scratch_read)
+    hub.unregister_worker(worker_id)
     close_poller_quiet(mut poller)
     std.sync.Shared.release_mutex(move inbox)
+    hub.release()
 }
 
 priv fn run_worker_start(move ws: WorkerStart) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, HostHandler, AccessLogger, AppFactory } {
-    let WorkerStart { poller, inbox, max_conns } = ws
-    worker_loop(move poller, move inbox, max_conns)
+    let WorkerStart { worker_id, poller, inbox, hub, max_conns } = ws
+    worker_loop(worker_id, move poller, move inbox, move hub, max_conns)
 }
 
-pub fn serve(
+pub fn serve_with_hub(
     addr_str: str,
     num_workers: u64,
+    hub: SseHub,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Signals, std.tasks.Tasks, HostHandler, AccessLogger, AppFactory } fails { std.sys.IoError, std.Malformed } {
     let workers = if num_workers == 0u64 { 1u64 } else { num_workers }
     let probe_app = AppFactory.build()
     if workers == 1u64 {
-        probe_app.listen(addr_str)?
+        probe_app.listen_with_hub(addr_str, hub)?
         return
     }
     let listen_backlog = probe_app.config.backlog
@@ -1044,14 +1719,33 @@ pub fn serve(
         }
     }
 
-    for _ in 0u64..workers {
+    let registered_workers: u64 = 0u64
+    errdefer {
+        let u: u64 = 0u64
+        while u < registered_workers {
+            hub.unregister_worker(u)
+            u += 1u64
+        }
+    }
+
+    for wid in 0u64..workers {
         let p = std.sys.Poll.open()?
         let w = p.waker(std.sys.Token { raw: SPECIAL_TOKEN_RAW })?
+        let sse_w = std.sys.Waker.share(w)
+        Vec.push_linear(mut wakers, move w)
+        hub.register_worker(wid, move sse_w)
+        registered_workers = wid + 1u64
         let q = std.sync.Shared.new_mutex(Vec.with_capacity<i32>(256u64))
         let q_worker = std.sync.Shared.share(q)
-        Vec.push_linear(mut wakers, move w)
+        let hub_worker = hub.share()
         Vec.push_linear(mut inboxes, move q)
-        Vec.push_linear(mut starts, WorkerStart { poller: move p, inbox: move q_worker, max_conns: per_worker_max })
+        Vec.push_linear(mut starts, WorkerStart {
+            worker_id: wid
+            poller: move p
+            inbox: move q_worker
+            hub: move hub_worker
+            max_conns: per_worker_max
+        })
     }
 
     let listener = std.sys.Net.listen(
@@ -1174,4 +1868,13 @@ pub fn serve(
     Vec.drain_with(move inboxes) { move q =>
         std.sync.Shared.release_mutex(move q)
     }
+}
+
+pub fn serve(
+    addr_str: str,
+    num_workers: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Signals, std.tasks.Tasks, HostHandler, AccessLogger, AppFactory } fails { std.sys.IoError, std.Malformed } {
+    let hub = SseHub.default()
+    defer hub.release()
+    serve_with_hub(addr_str, num_workers, hub)?
 }

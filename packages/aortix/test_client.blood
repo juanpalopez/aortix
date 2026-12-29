@@ -31,14 +31,121 @@ priv fn parse_test_response(buf: std.bytes.Bytes) -> TestResponse {
     TestResponse { status: status, raw: raw, body: body, body_bytes: body_bytes }
 }
 
-pub fn App.handle_raw_bytes<S: std.Clone + std.Storable>(mut app: App<S>, raw_req: [u8]) -> TestResponse needs { HostHandler, AccessLogger, std.sys.Fs, std.sys.Clock } {
+pub fn TestResponse.decoded_chunked_body(r: TestResponse) -> str {
+    let out = std.bytes.Bytes.with_capacity(r.body_bytes.len())
+    decode_chunked_into(r.body_bytes.view_of(), mut out)
+    out.to_str() ?? ""
+}
+
+priv fn finish_test_pending_work(
+    hub: SseHub,
+    mut scratch: CtxScratch,
+    mut out: std.bytes.Bytes,
+) needs { AccessLogger } {
+    scratch.force_close_conn = false
+    let skip_publishes = false
+    match scratch.pending_stream {
+        .None => ()
+        .Some(ps) => {
+            match ps {
+                .Pull { pull, chunked, .. } => {
+                    let sctx = StreamCtx {
+                        step: pull.ctx.step
+                        tag: pull.ctx.tag
+                        seed: pull.ctx.seed.clone()
+                    }
+                    let next_fn = pull.next
+                    let chunk_buf = std.bytes.Bytes.with_capacity(512u64)
+                    let sent: u64 = 0u64
+                    let empty_steps: u64 = 0u64
+                    while true {
+                        chunk_buf.clear()
+                        let keep_going = next_fn(mut sctx, mut chunk_buf)
+                        if !chunk_buf.is_empty() {
+                            if chunked {
+                                write_chunk_frame(mut out, chunk_buf.view_of())
+                            } else {
+                                out.push_bytes(chunk_buf.view_of())
+                            }
+                            sent += 1u64
+                            empty_steps = 0u64
+                        } else {
+                            empty_steps += 1u64
+                        }
+                        if keep_going && ((pull.max_chunks > 0u64 && sent >= pull.max_chunks) || empty_steps >= 65536u64) {
+                            break
+                        }
+                        if !keep_going {
+                            if chunked {
+                                write_chunk_terminator(mut out)
+                            }
+                            break
+                        }
+                    }
+                }
+                .Sse { head_bytes, reject_bytes, spec, chunked } => {
+                    match sse_hub_ephemeral_replay(hub, spec.topics.view_of(), spec.last_event_id) {
+                        .Ok { replay } => {
+                            out.push_bytes(head_bytes.view_of())
+                            let ev_buf = std.bytes.Bytes.with_capacity(256u64)
+                            if spec.retry_ms is .Some(ms) {
+                                write_sse_retry_wire(mut out, ms, chunked, mut ev_buf)
+                            }
+                            let ii: u64 = 0u64
+                            while ii < spec.initial_events.len() {
+                                write_sse_event_wire(mut out, spec.initial_events[ii], chunked, mut ev_buf)
+                                ii += 1u64
+                            }
+                            let ri: u64 = 0u64
+                            while ri < replay.len() {
+                                write_sse_event_wire(mut out, replay[ri], chunked, mut ev_buf)
+                                ri += 1u64
+                            }
+                            if chunked {
+                                write_chunk_terminator(mut out)
+                            }
+                            emit_pending_sse_log(mut scratch, 200u16)
+                        }
+                        .Rejected => {
+                            skip_publishes = true
+                            out.push_bytes(reject_bytes.view_of())
+                            emit_pending_sse_log(mut scratch, 503u16)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    scratch.pending_stream = .None
+    if !scratch.pending_publishes.is_empty() {
+        let pubs = std.mem.replace(mut scratch.pending_publishes, [])
+        if !skip_publishes {
+            let pi: u64 = 0u64
+            while pi < pubs.len() {
+                let p = pubs[pi]
+                let _ = hub.publish(p.topic, p.event.clone())
+                pi += 1u64
+            }
+        }
+    }
+}
+
+pub fn App.handle_raw_bytes_with_hub<S: std.Clone + std.Storable>(
+    mut app: App<S>,
+    raw_req: [u8],
+    hub: SseHub,
+) -> TestResponse needs { HostHandler, AccessLogger, std.sys.Fs, std.sys.Clock } {
     app.compile()
     app.refresh_date(std.time.wall_ns() / 1_000_000_000i64)
     let out = std.bytes.Bytes.with_capacity(512u64)
     let params: Vec<ParamSpan> = []
+    let scratch = CtxScratch.new()
     match parse_wire_request(raw_req, 0u64, app.config.max_body_bytes) {
         .Ready { req } => {
-            app.dispatch_into(req, raw_req, mut params, mut out)
+            app.dispatch_into_with_scratch(req, raw_req, mut params, mut scratch, mut out)
+            if scratch.has_pending_work() {
+                finish_test_pending_work(hub, mut scratch, mut out)
+            }
         }
         .BadRequest => {
             write_template(mut out, app.errors.bad_request, false, false)
@@ -54,6 +161,39 @@ pub fn App.handle_raw_bytes<S: std.Clone + std.Storable>(mut app: App<S>, raw_re
         }
     }
     parse_test_response(out)
+}
+
+pub fn App.handle_raw_with_hub<S: std.Clone + std.Storable>(
+    mut app: App<S>,
+    raw_req: str,
+    hub: SseHub,
+) -> TestResponse needs { HostHandler, AccessLogger, std.sys.Fs, std.sys.Clock } {
+    let rb: [u8] = raw_req
+    app.handle_raw_bytes_with_hub(rb, hub)
+}
+
+pub fn App.test_get_with_hub<S: std.Clone + std.Storable>(
+    mut app: App<S>,
+    path: str,
+    hub: SseHub,
+) -> TestResponse needs { HostHandler, AccessLogger, std.sys.Fs, std.sys.Clock } {
+    app.handle_raw_with_hub("GET $path HTTP/1.1\r\nHost: localhost\r\n\r\n", hub)
+}
+
+pub fn App.test_post_with_hub<S: std.Clone + std.Storable>(
+    mut app: App<S>,
+    path: str,
+    body: str,
+    hub: SseHub,
+) -> TestResponse needs { HostHandler, AccessLogger, std.sys.Fs, std.sys.Clock } {
+    let n = body.len()
+    app.handle_raw_with_hub("POST $path HTTP/1.1\r\nHost: localhost\r\nContent-Length: $n\r\n\r\n$body", hub)
+}
+
+pub fn App.handle_raw_bytes<S: std.Clone + std.Storable>(mut app: App<S>, raw_req: [u8]) -> TestResponse needs { HostHandler, AccessLogger, std.sys.Fs, std.sys.Clock } {
+    let hub = SseHub.default()
+    defer hub.release()
+    app.handle_raw_bytes_with_hub(raw_req, hub)
 }
 
 pub fn App.handle_raw<S: std.Clone + std.Storable>(mut app: App<S>, raw_req: str) -> TestResponse needs { HostHandler, AccessLogger, std.sys.Fs, std.sys.Clock } {
@@ -1356,5 +1496,409 @@ test "v0.2 interrogate hardening: obs-text, OpenAPI array/object/parity, int bou
         let oz = std.bytes.Bytes.with_capacity(16384u64)
         let raw_z: [u8] = "GET /big HTTP/1.1\r\nHost: localhost\r\n\r\nGET /big HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\nGET /openapi.json HTTP/1.1\r\nHost: localhost\r\n\r\nGET /openapi.json HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\nGET /docs HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n"
         assert dispatch_zero_alloc_check(app_zero, raw_z, mut pz, mut sz, mut oz) == 5u64
+    }
+}
+
+test "v0.3 chunked response streaming, incremental pull generator, HTTP/1.0 fallback, HEAD/gzip/framing guards" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, HostHandler.None, AccessLogger.None } {
+        let app = App.new()
+            .with_compression(CompressionConfig { min_bytes: 16u64, ..CompressionConfig {} })
+            .with_security_headers()
+            .with_cors(CorsConfig { allow_origin: "https://app.test", ..CorsConfig {} })
+            .get("/chunks") { _ =>
+                chunked("application/x-ndjson")
+                    .with_chunk("{\"id\":1}\n")
+                    .with_chunk("")
+                    .with_chunk("{\"id\":2}\n")
+                    .with_header("Content-Length", "9999")
+                    .with_header("X-Stream", "yes")
+            }
+            .get("/chunks-text") { _ =>
+                chunked_text(["alpha-", "beta-", "gamma"])
+            }
+            .get("/pull/:n") { ctx =>
+                let n = ctx.param_u64("n") ?? 3u64
+                let prefix = ctx.query_or("p", "row")
+                stream_with("text/plain; charset=utf-8", n, prefix) { mut sc, mut out =>
+                    if sc.step >= sc.tag {
+                        return false
+                    }
+                    out.push_str("${sc.seed}-${sc.step}\n")
+                    sc.step += 1u64
+                    sc.step < sc.tag
+                }
+            }
+            .get("/pull-sse") { _ =>
+                sse_stream_with(2u64, "tok") { mut sc, mut out =>
+                    if sc.step >= sc.tag {
+                        return false
+                    }
+                    write_sse_event(mut out, SseEvent.named("token", "${sc.seed}-${sc.step}").with_id("${sc.step + 1u64}"))
+                    sc.step += 1u64
+                    sc.step < sc.tag
+                }
+            }
+
+        // HTTP/1.1 chunked: TE: chunked, no CL, no gzip, keep-alive preserved, framing-injection stripped
+        let r1 = app.handle_raw("GET /chunks HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n")
+        assert r1.status == 200u16
+        assert r1.raw.contains("Transfer-Encoding: chunked\r\n")
+        assert !r1.raw.contains("Content-Length:")
+        assert !r1.raw.contains("Content-Encoding:")
+        assert !r1.raw.contains("Connection: close\r\n")
+        assert r1.raw.contains("X-Stream: yes\r\n")
+        assert r1.raw.contains("X-Content-Type-Options: nosniff\r\n")
+        assert r1.raw.contains("Access-Control-Allow-Origin: https://app.test\r\n")
+        assert r1.body == "9\r\n{\"id\":1}\n\r\n9\r\n{\"id\":2}\n\r\n0\r\n\r\n"
+        assert r1.decoded_chunked_body() == "{\"id\":1}\n{\"id\":2}\n"
+
+        // chunked_text helper
+        let rt = app.test_get("/chunks-text")
+        assert rt.status == 200u16 && rt.decoded_chunked_body() == "alpha-beta-gamma"
+
+        // HTTP/1.0 fallback: NO Transfer-Encoding, raw body, Connection: close
+        let r10 = app.handle_raw("GET /chunks HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+        assert r10.status == 200u16
+        assert !r10.raw.contains("Transfer-Encoding:")
+        assert r10.raw.contains("Connection: close\r\n")
+        assert r10.body == "{\"id\":1}\n{\"id\":2}\n"
+
+        // Incremental pull generator + HEAD omits body & terminator
+        let rp = app.test_get("/pull/3?p=item")
+        assert rp.status == 200u16 && rp.raw.contains("Transfer-Encoding: chunked\r\n")
+        assert rp.decoded_chunked_body() == "item-0\nitem-1\nitem-2\n"
+
+        let rp_head = app.test_method("HEAD", "/pull/3", "")
+        assert rp_head.status == 200u16 && rp_head.raw.contains("Transfer-Encoding: chunked\r\n") && rp_head.body.is_empty()
+
+        // Generated SSE stream: text/event-stream, no-cache/no-transform, X-Accel-Buffering: no, never gzipped
+        let rs = app.handle_raw("GET /pull-sse HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n")
+        assert rs.status == 200u16
+        assert rs.raw.contains("Content-Type: text/event-stream\r\n")
+        assert rs.raw.contains("Cache-Control: no-cache, no-transform\r\n")
+        assert rs.raw.contains("X-Accel-Buffering: no\r\n")
+        assert !rs.raw.contains("Content-Encoding:")
+        assert rs.decoded_chunked_body() == "event: token\nid: 1\ndata: tok-0\n\nevent: token\nid: 2\ndata: tok-1\n\n"
+    }
+}
+
+test "v0.3 SSE pub/sub, Last-Event-ID replay, auth/422/after guards, 503 capacity limit, and OpenAPI SSE docs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Poll.Test, HostHandler.None, AccessLogger.None } {
+        let poller = std.sys.Poll.open()?
+        defer {
+            let _ = try std.sys.Poll.close(mut poller)
+        }
+        let waker = poller.waker(std.sys.Token { raw: 2u64 })?
+        let hub = SseHub.new(SseConfig {
+            max_subscribers: 1u64
+            max_replay_per_topic: 8u64
+            ..SseConfig {}
+        })
+        defer hub.release()
+        hub.register_worker(1u64, move waker)
+        defer hub.unregister_worker(1u64)
+
+        let app = App.new()
+            .with_gzip()
+            .with_security_headers()
+            .with_openapi(OpenApiConfig { title: "Events API", version: "0.3.0", ..OpenApiConfig {} })
+            .group("/secure") { move g =>
+                g.before { mut ctx =>
+                    if ctx.header("x-api-key") is .Some(k) {
+                        if k == "ok" {
+                            return .Next
+                        }
+                    }
+                    .Respond { res: unauthorized("nope") }
+                }
+                .get("/events") { ctx =>
+                    sse_subscribe("news")
+                        .with_last_event_id(ctx.header("last-event-id") ?? "")
+                        .with_retry_ms(2000u64)
+                        .with_sse_event(SseEvent.named("ready", "connected"))
+                }
+                .doc(RouteDoc.new("Live events").with_response_sse(200u16, "Event stream"))
+                .post("/publish") { ctx =>
+                    json_raw(r#"{"published":true}"#)
+                        .with_status(202u16)
+                        .with_sse_publish("news", SseEvent.named("msg", ctx.body_str()))
+                }
+                .doc(
+                    RouteDoc.new("Publish message")
+                        .with_body(Schema.object().prop("text", Schema.string().min_len(1u64)).strict())
+                        .with_response_content(202u16, "Accepted", "application/json", Schema.object().prop("published", Schema.boolean()))
+                )
+            }
+            .get("/finite-sse") { _ =>
+                sse_events([SseEvent.named("ping", "1"), SseEvent.named("ping", "2")])
+            }
+            .group("/blocked") { move b =>
+                b.after { _ctx, mut res =>
+                    res.status = 403u16
+                }
+                .get("/events") { _ => sse_subscribe("news") }
+            }
+
+        // Unauthorized publish or subscribe never mutates hub or opens SSE
+        assert app.test_post_with_hub("/secure/publish", r#"{"text":"hi"}"#, hub).status == 401u16
+        assert hub.topic_count() == 0u64
+        assert app.test_get_with_hub("/secure/events", hub).status == 401u16
+
+        // Invalid schema 422 never publishes to hub
+        let r422 = app.handle_raw_with_hub(
+            "POST /secure/publish HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: ok\r\nContent-Length: 11\r\n\r\n{\"text\":\"\"}",
+            hub,
+        )
+        assert r422.status == 422u16 && hub.topic_count() == 0u64
+
+        // Authorized valid publish populates replay history with monotonic IDs 1 & 2
+        let rp1 = app.handle_raw_with_hub(
+            "POST /secure/publish HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: ok\r\nContent-Length: 14\r\n\r\n{\"text\":\"one\"}",
+            hub,
+        )
+        let rp2 = app.handle_raw_with_hub(
+            "POST /secure/publish HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: ok\r\nContent-Length: 14\r\n\r\n{\"text\":\"two\"}",
+            hub,
+        )
+        assert rp1.status == 202u16 && rp2.status == 202u16
+
+        // Subscribe with Last-Event-ID: 1 receives retry + ready initial event + replayed event 2
+        let rsub = app.handle_raw_with_hub(
+            "GET /secure/events HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: ok\r\nLast-Event-ID: 1\r\nAccept-Encoding: gzip\r\n\r\n",
+            hub,
+        )
+        assert rsub.status == 200u16
+        assert rsub.raw.contains("Content-Type: text/event-stream\r\n")
+        assert rsub.raw.contains("Transfer-Encoding: chunked\r\n")
+        assert rsub.raw.contains("Connection: close\r\n")
+        assert !rsub.raw.contains("Content-Encoding:")
+        let decoded = rsub.decoded_chunked_body()
+        assert decoded.contains("retry: 2000\n\n")
+        assert decoded.contains("event: ready\ndata: connected\n\n")
+        assert decoded.contains("event: msg\nid: 2\ndata: {\"text\":\"two\"}\n\n")
+        assert !decoded.contains("{\"text\":\"one\"}")
+
+        // HEAD on SSE returns headers only without body or subscription
+        let rhead = app.handle_raw_with_hub(
+            "HEAD /secure/events HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: ok\r\n\r\n",
+            hub,
+        )
+        assert rhead.status == 200u16 && rhead.raw.contains("Content-Type: text/event-stream\r\n") && rhead.body.is_empty()
+
+        // After hook setting status != 200 refuses SSE upgrade cleanly
+        let rblk = app.test_get_with_hub("/blocked/events", hub)
+        assert rblk.status == 403u16 && !rblk.raw.contains("Transfer-Encoding: chunked")
+
+        // Capacity refusal (max_subscribers=1 occupied) -> 503 Service Unavailable with security headers
+        let held: Vec<str> = ["news"]
+        let holder = SseConnId { worker_id: 1u64, slot_idx: 0u64, gen: 1u64 }
+        assert hub.subscribe(holder, held.view_of(), "") is .Ok { .. }
+        let r503 = app.handle_raw_with_hub(
+            "GET /secure/events HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: ok\r\n\r\n",
+            hub,
+        )
+        assert r503.status == 503u16 && r503.raw.contains("X-Content-Type-Options: nosniff\r\n")
+        hub.unsubscribe_conn(holder)
+
+        // Finite sse_events response
+        let rfin = app.test_get("/finite-sse")
+        assert rfin.status == 200u16 && rfin.decoded_chunked_body() == "event: ping\ndata: 1\n\nevent: ping\ndata: 2\n\n"
+
+        // OpenAPI 3.1 includes text/event-stream response
+        let spec = app.test_get("/openapi.json")
+        assert spec.status == 200u16 && spec.body.contains("text/event-stream")
+    }
+}
+
+layer RecordStatusesLogger(rec: std.sync.Shared<std.sync.Mutex<Vec<u16>>>): AccessLogger {
+    fn log(entry: LogEntry) {
+        std.sync.Shared.with_mutex(rec) { mut xs =>
+            xs.push(entry.status)
+        }
+    }
+}
+
+test "v0.3 interrogate hardening: framing header strip, 202 Accepted, empty topics 503, 503 AccessLogger/CORS/after/publish rollback, multi-topic replay" {
+    let statuses = std.sync.Shared.new_mutex<Vec<u16>>([])
+    defer std.sync.Shared.release_mutex(move statuses)
+    let statuses_ref = std.sync.Shared.share(statuses)
+    defer std.sync.Shared.release_mutex(move statuses_ref)
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Poll.Test, HostHandler.None, RecordStatusesLogger(statuses_ref) } {
+        let poller = std.sys.Poll.open()?
+        defer {
+            let _ = try std.sys.Poll.close(mut poller)
+        }
+        let waker = poller.waker(std.sys.Token { raw: 2u64 })?
+        let hub = SseHub.new(SseConfig { max_subscribers: 1u64, ..SseConfig {} })
+        defer hub.release()
+        hub.register_worker(1u64, move waker)
+        defer hub.unregister_worker(1u64)
+
+        let app = App.new()
+            .with_access_log()
+            .with_security_headers()
+            .with_cors(CorsConfig { allow_origin: "https://app.test", ..CorsConfig {} })
+            .after { ctx, mut res =>
+                res.add_header("X-After", "kept")
+                if ctx.path == "/blocked-pub" {
+                    res.status = 403u16
+                }
+            }
+            .get("/te-cl-strip") { _ =>
+                sse_subscribe("news")
+                    .with_header("Transfer-Encoding", "chunked")
+                    .with_header("Content-Length", "999")
+                    .with_status(403u16)
+            }
+            .post("/pub-202") { _ =>
+                text("queued").with_status(202u16).with_sse_publish("news", SseEvent.data("n1"))
+            }
+            .post("/blocked-pub") { _ =>
+                text("blocked").with_status(202u16).with_sse_publish("blocked_t", SseEvent.data("never"))
+            }
+            .get("/sub-empty") { _ =>
+                let empty: Vec<str> = []
+                sse_subscribe_many(empty.view_of())
+                    .with_sse_publish("should_not_pub", SseEvent.data("nope"))
+            }
+            .get("/sub-one") { _ =>
+                sse_subscribe("news")
+                    .with_sse_publish("should_not_pub", SseEvent.data("nope"))
+            }
+            .get("/sub-multi") { ctx =>
+                sse_subscribe_many(["news", "alerts"])
+                    .with_last_event_id(ctx.header("last-event-id") ?? "")
+            }
+
+        // F4: framing headers stripped in write_res_wire (no TE+CL smuggling) + 202 Accepted reason phrase
+        let r_strip = app.test_get_with_hub("/te-cl-strip", hub)
+        assert r_strip.status == 403u16
+        assert !r_strip.raw.contains("Transfer-Encoding:")
+        assert !r_strip.raw.contains("Content-Length: 999")
+        assert r_strip.raw.contains("Content-Length: 0\r\n")
+
+        let r_202 = app.test_post_with_hub("/pub-202", "", hub)
+        assert r_202.raw.starts_with("HTTP/1.1 202 Accepted\r\n")
+
+        // F10B: after hook changing status to 403 suppresses with_sse_publish
+        let r_blk = app.test_post_with_hub("/blocked-pub", "", hub)
+        assert r_blk.status == 403u16 && hub.topic_count() == 1u64
+
+        // F8 & F9: sse_subscribe_many([]) -> 503 with CORS/after/security headers, rolls back publish, logs 503
+        let r_emp = app.test_get_with_hub("/sub-empty", hub)
+        assert r_emp.status == 503u16
+        assert r_emp.raw.contains("Access-Control-Allow-Origin: https://app.test\r\n")
+        assert r_emp.raw.contains("X-After: kept\r\n")
+        assert r_emp.raw.contains("X-Content-Type-Options: nosniff\r\n")
+        assert hub.topic_count() == 1u64
+
+        // F9: capacity-rejected 503 preserves CORS/after/security headers, rolls back publish, logs 503 (not 200)
+        let held: Vec<str> = ["news"]
+        let holder = SseConnId { worker_id: 1u64, slot_idx: 0u64, gen: 1u64 }
+        assert hub.subscribe(holder, held.view_of(), "") is .Ok { .. }
+        let r_cap = app.test_get_with_hub("/sub-one", hub)
+        assert r_cap.status == 503u16
+        assert r_cap.raw.contains("Access-Control-Allow-Origin: https://app.test\r\n")
+        assert r_cap.raw.contains("X-After: kept\r\n")
+        assert hub.topic_count() == 1u64
+        hub.unsubscribe_conn(holder)
+
+        // F7: multi-topic Last-Event-ID replay through TestClient delivers sibling events in seq order
+        assert hub.publish("alerts", SseEvent.data("a2")) == 0u64
+        assert hub.publish("news", SseEvent.data("n3")) == 0u64
+        let r_mul = app.handle_raw_with_hub(
+            "GET /sub-multi HTTP/1.1\r\nHost: localhost\r\nLast-Event-ID: 1\r\n\r\n",
+            hub,
+        )
+        assert r_mul.status == 200u16
+        assert r_mul.decoded_chunked_body() == "id: 2\ndata: a2\n\nid: 3\ndata: n3\n\n"
+
+        // Verify AccessLogger recorded exact statuses: [403, 202, 403, 503, 503, 200]
+        std.sync.Shared.with_mutex(statuses) { xs =>
+            assert xs.len() == 6u64
+            assert xs[0u64] == 403u16
+            assert xs[1u64] == 202u16
+            assert xs[2u64] == 403u16
+            assert xs[3u64] == 503u16
+            assert xs[4u64] == 503u16
+            assert xs[5u64] == 200u16
+        }
+    }
+}
+
+test "codebase interrogate: param and unrooted group guards, content-type/header CRLF sinks, honest stream truncation, elapsed_ns" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, HostHandler.None, AccessLogger.None } {
+        std.sys.write_text("small.txt", "hi")?
+        let app = App.new()
+            .get("/orgs-public") { _ => text("open") }
+            .group("/orgs/:org") { move g =>
+                g.before { mut _c => .Respond { res: unauthorized("denied") } }
+                    .get("/secret") { ctx => text("secret ${ctx.param_or("org", "")}") }
+            }
+            .group("admin") { move g =>
+                g.before { mut _c => .Respond { res: unauthorized("denied") } }
+                    .get("/users/:id") { _ => text("admin") }
+                    .get("/plain") { _ => text("plain") }
+            }
+            .post("/raw") { ctx => raw_bytes(ctx.body_bytes(), ctx.query_decoded("ct") ?? "text/plain") }
+            .get("/file") { ctx => file("small.txt", ctx.query_decoded("ct") ?? "text/plain") }
+            .get("/direct") { _ =>
+                let r = Res {
+                    status: 200u16
+                    content_type: "text/plain\r\nX-Injected: 1"
+                    body: .Text { text: "x" }
+                    headers: []
+                }
+                r.headers.push(Header { name: "X-Bad", value: "a\r\nX-Injected: 2" })
+                r.headers.push(Header { name: "X-Good", value: "ok" })
+                r
+            }
+            .get("/capped") { _ =>
+                stream_with("text/plain", 0u64, "") { mut sc, mut out =>
+                    out.push_str("x")
+                    sc.step += 1u64
+                    true
+                }.with_max_chunks(3u64)
+            }
+            .get("/sparse") { _ =>
+                stream_with("text/plain", 10u64, "") { mut sc, mut out =>
+                    if sc.step == 0u64 || sc.step == 9u64 {
+                        out.push_str("${sc.step};")
+                    }
+                    sc.step += 1u64
+                    sc.step < sc.tag
+                }
+            }
+            .get("/elapsed") { ctx => text("${ctx.elapsed_ns()}") }
+
+        // Group guards run for `:param` prefixes and prefixes without a leading `/`, across matched and 404 routes
+        assert app.test_get("/orgs/42/secret").status == 401u16
+        assert app.test_get("/orgs/42/missing").status == 401u16
+        assert app.test_get("/orgs-public").status == 200u16
+        assert app.test_get("/admin/users/7").status == 401u16
+        assert app.test_get("/admin/plain").status == 401u16
+
+        // Unsafe Content-Type falls back to application/octet-stream; unsafe raw headers never reach the wire
+        let rr = app.handle_raw("POST /raw?ct=text/plain%0D%0AX-Injected:%201 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nhi")
+        assert rr.status == 200u16 && rr.raw.contains("Content-Type: application/octet-stream\r\n") && !rr.raw.contains("X-Injected")
+        let rf = app.test_get("/file?ct=text/plain%0D%0AX-Injected:%201")
+        assert rf.status == 200u16 && rf.raw.contains("Content-Type: application/octet-stream\r\n") && !rf.raw.contains("X-Injected")
+        let rd = app.test_get("/direct")
+        assert rd.status == 200u16 && !rd.raw.contains("X-Injected") && !rd.raw.contains("X-Bad")
+        assert rd.raw.contains("Content-Type: application/octet-stream\r\n") && rd.raw.contains("X-Good: ok\r\n")
+
+        // A capped pull stream ends without the chunked terminator; sparse generators are not cut short
+        let rc = app.test_get("/capped")
+        assert rc.status == 200u16 && rc.body == "1\r\nx\r\n1\r\nx\r\n1\r\nx\r\n"
+        let rs = app.test_get("/sparse")
+        assert rs.status == 200u16 && rs.decoded_chunked_body() == "0;9;" && rs.body.ends_with("0\r\n\r\n")
+
+        // elapsed_ns is measured without access logging on both cold and fast dynamic paths
+        assert app.test_get("/elapsed").body != "0"
+        let fast_app = App.new().get("/elapsed") { ctx => text("${ctx.elapsed_ns()}") }
+        fast_app.compile()
+        assert !fast_app.has_global_slow
+        assert fast_app.test_get("/elapsed").body != "0"
     }
 }

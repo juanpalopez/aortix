@@ -9,6 +9,9 @@ pub enum BodyKind {
     Text { text: str }
     Raw { bytes: std.bytes.Bytes }
     File { path: str, root: str }
+    Chunked { chunks: Vec<std.bytes.Bytes> }
+    Stream { pull: StreamPull }
+    Sse { spec: SseSpec }
 }
 
 pub struct Res {
@@ -16,6 +19,7 @@ pub struct Res {
     pub content_type: str
     pub body: BodyKind
     pub headers: Vec<Header>
+    pub sse_publishes: Vec<SsePublish> = []
 }
 
 pub enum HttpError {
@@ -69,6 +73,297 @@ pub fn Res.is_file(res: Res) -> bool {
 }
 
 @inline
+pub fn Res.is_streaming_body(res: Res) -> bool {
+    match res.body {
+        .Chunked { .. } | .Stream { .. } | .Sse { .. } => true
+        _ => false
+    }
+}
+
+@inline
+pub fn Res.needs_slow_finish(res: Res) -> bool {
+    if !res.sse_publishes.is_empty() {
+        return true
+    }
+    match res.body {
+        .Text { .. } | .Raw { .. } => false
+        _ => true
+    }
+}
+
+priv fn safe_content_type(content_type: str) -> str {
+    if content_type.is_empty() || is_safe_header_part(content_type) {
+        return content_type.clone()
+    }
+    "application/octet-stream"
+}
+
+pub fn chunked(content_type: str) -> Res {
+    Res {
+        status: 200u16
+        content_type: sanitize_header_value(content_type, "application/octet-stream")
+        body: .Chunked { chunks: [] }
+        headers: []
+        sse_publishes: []
+    }
+}
+
+pub fn chunked_text(chunks: [str]) -> Res {
+    let out: Vec<std.bytes.Bytes> = Vec.with_capacity<std.bytes.Bytes>(chunks.len())
+    let i: u64 = 0u64
+    while i < chunks.len() {
+        if !chunks[i].is_empty() {
+            let b = std.bytes.Bytes.with_capacity(chunks[i].len())
+            b.push_str(chunks[i])
+            out.push(move b)
+        }
+        i += 1u64
+    }
+    Res {
+        status: 200u16
+        content_type: "text/plain; charset=utf-8"
+        body: .Chunked { chunks: out }
+        headers: []
+        sse_publishes: []
+    }
+}
+
+pub fn Res.with_chunk(move r: Res, chunk: str) -> Res {
+    if chunk.is_empty() {
+        return r
+    }
+    let b = std.bytes.Bytes.with_capacity(chunk.len())
+    b.push_str(chunk)
+    r.with_chunk_bytes(move b)
+}
+
+pub fn Res.with_chunk_bytes(move r: Res, move chunk: std.bytes.Bytes) -> Res {
+    if chunk.is_empty() {
+        return r
+    }
+    let Res { status, content_type, body, headers, sse_publishes } = r
+    let next_body = match move body {
+        .Chunked { chunks } => {
+            chunks.push(move chunk)
+            BodyKind.Chunked { chunks: move chunks }
+        }
+        other => move other
+    }
+    Res {
+        status: status
+        content_type: content_type
+        body: move next_body
+        headers: headers
+        sse_publishes: sse_publishes
+    }
+}
+
+pub fn stream_with(
+    content_type: str,
+    tag: u64,
+    seed: str,
+    next: fn(mut StreamCtx, mut std.bytes.Bytes) -> bool,
+) -> Res {
+    Res {
+        status: 200u16
+        content_type: sanitize_header_value(content_type, "application/octet-stream")
+        body: .Stream {
+            pull: StreamPull {
+                ctx: StreamCtx { step: 0u64, tag: tag, seed: seed.clone() }
+                next: next
+                max_chunks: 65536u64
+            }
+        }
+        headers: []
+        sse_publishes: []
+    }
+}
+
+pub fn stream(content_type: str, next: fn(mut StreamCtx, mut std.bytes.Bytes) -> bool) -> Res {
+    stream_with(content_type, 0u64, "", next)
+}
+
+// Caps a pull stream at `max_chunks` non-empty chunks (`0` = unlimited); a capped stream is closed without the chunked terminator.
+pub fn Res.with_max_chunks(move r: Res, max_chunks: u64) -> Res {
+    let Res { status, content_type, body, headers, sse_publishes } = r
+    let next_body = match move body {
+        .Stream { pull } => {
+            pull.max_chunks = max_chunks
+            BodyKind.Stream { pull: move pull }
+        }
+        other => move other
+    }
+    Res {
+        status: status
+        content_type: content_type
+        body: move next_body
+        headers: headers
+        sse_publishes: sse_publishes
+    }
+}
+
+priv fn default_sse_headers() -> Vec<Header> {
+    let hdrs: Vec<Header> = []
+    hdrs.push(Header { name: "Cache-Control", value: "no-cache, no-transform" })
+    hdrs.push(Header { name: "X-Accel-Buffering", value: "no" })
+    hdrs
+}
+
+pub fn sse_events(events: [SseEvent]) -> Res {
+    let initial: Vec<SseEvent> = Vec.with_capacity<SseEvent>(events.len())
+    let i: u64 = 0u64
+    while i < events.len() {
+        initial.push(events[i].clone())
+        i += 1u64
+    }
+    Res {
+        status: 200u16
+        content_type: "text/event-stream"
+        body: .Sse {
+            spec: SseSpec {
+                topics: []
+                last_event_id: ""
+                retry_ms: .None
+                initial_events: initial
+                keep_open: false
+            }
+        }
+        headers: default_sse_headers()
+        sse_publishes: []
+    }
+}
+
+pub fn sse_stream_with(
+    tag: u64,
+    seed: str,
+    next: fn(mut StreamCtx, mut std.bytes.Bytes) -> bool,
+) -> Res {
+    Res {
+        status: 200u16
+        content_type: "text/event-stream"
+        body: .Stream {
+            pull: StreamPull {
+                ctx: StreamCtx { step: 0u64, tag: tag, seed: seed.clone() }
+                next: next
+                max_chunks: 65536u64
+            }
+        }
+        headers: default_sse_headers()
+        sse_publishes: []
+    }
+}
+
+pub fn sse_stream(next: fn(mut StreamCtx, mut std.bytes.Bytes) -> bool) -> Res {
+    sse_stream_with(0u64, "", next)
+}
+
+pub fn sse_subscribe(topic: str) -> Res {
+    let topics: Vec<str> = []
+    topics.push(topic.clone())
+    Res {
+        status: 200u16
+        content_type: "text/event-stream"
+        body: .Sse {
+            spec: SseSpec {
+                topics: topics
+                last_event_id: ""
+                retry_ms: .None
+                initial_events: []
+                keep_open: true
+            }
+        }
+        headers: default_sse_headers()
+        sse_publishes: []
+    }
+}
+
+pub fn sse_subscribe_many(topics: [str]) -> Res {
+    let list: Vec<str> = Vec.with_capacity<str>(topics.len())
+    let i: u64 = 0u64
+    while i < topics.len() {
+        list.push(topics[i].clone())
+        i += 1u64
+    }
+    Res {
+        status: 200u16
+        content_type: "text/event-stream"
+        body: .Sse {
+            spec: SseSpec {
+                topics: list
+                last_event_id: ""
+                retry_ms: .None
+                initial_events: []
+                keep_open: true
+            }
+        }
+        headers: default_sse_headers()
+        sse_publishes: []
+    }
+}
+
+pub fn Res.with_last_event_id(move r: Res, last_id: str) -> Res {
+    let Res { status, content_type, body, headers, sse_publishes } = r
+    let next_body = match move body {
+        .Sse { spec } => {
+            spec.last_event_id = last_id.clone()
+            BodyKind.Sse { spec: move spec }
+        }
+        other => move other
+    }
+    Res {
+        status: status
+        content_type: content_type
+        body: move next_body
+        headers: headers
+        sse_publishes: sse_publishes
+    }
+}
+
+pub fn Res.with_retry_ms(move r: Res, retry_ms: u64) -> Res {
+    let Res { status, content_type, body, headers, sse_publishes } = r
+    let next_body = match move body {
+        .Sse { spec } => {
+            spec.retry_ms = .Some(retry_ms)
+            BodyKind.Sse { spec: move spec }
+        }
+        other => move other
+    }
+    Res {
+        status: status
+        content_type: content_type
+        body: move next_body
+        headers: headers
+        sse_publishes: sse_publishes
+    }
+}
+
+pub fn Res.with_sse_event(move r: Res, move ev: SseEvent) -> Res {
+    let Res { status, content_type, body, headers, sse_publishes } = r
+    let next_body = match move body {
+        .Sse { spec } => {
+            spec.initial_events.push(move ev)
+            BodyKind.Sse { spec: move spec }
+        }
+        other => move other
+    }
+    Res {
+        status: status
+        content_type: content_type
+        body: move next_body
+        headers: headers
+        sse_publishes: sse_publishes
+    }
+}
+
+pub fn Res.with_sse_publish(move r: Res, topic: str, move ev: SseEvent) -> Res {
+    r.sse_publishes.push(SsePublish {
+        topic: topic.clone()
+        event: move ev
+    })
+    r
+}
+
+@inline
 pub fn text(body: str) -> Res {
     Res {
         status: 200u16
@@ -108,7 +403,7 @@ pub fn json<T: std.Json>(value: T) -> Res {
 pub fn raw_bytes(move data: std.bytes.Bytes, content_type: str) -> Res {
     Res {
         status: 200u16
-        content_type: content_type.clone()
+        content_type: safe_content_type(content_type)
         body: .Raw { bytes: move data }
         headers: []
     }
@@ -117,7 +412,7 @@ pub fn raw_bytes(move data: std.bytes.Bytes, content_type: str) -> Res {
 pub fn file(path: str, content_type: str) -> Res {
     Res {
         status: 200u16
-        content_type: content_type.clone()
+        content_type: safe_content_type(content_type)
         body: .File { path: path.clone(), root: "" }
         headers: []
     }
@@ -126,7 +421,7 @@ pub fn file(path: str, content_type: str) -> Res {
 pub fn file_in(root: str, path: str, content_type: str) -> Res {
     Res {
         status: 200u16
-        content_type: content_type.clone()
+        content_type: safe_content_type(content_type)
         body: .File { path: path.clone(), root: root.clone() }
         headers: []
     }
@@ -641,6 +936,62 @@ priv fn write_res_wire_fast(
     write_res_wire(mut out, res, server_name, date29, keep_alive, is_head)
 }
 
+priv fn is_framing_header_name(name: str) -> bool {
+    let b: [u8] = name
+    eq_ignore_ascii_case(b, 0u64, b.len(), "content-length")
+        || eq_ignore_ascii_case(b, 0u64, b.len(), "transfer-encoding")
+        || eq_ignore_ascii_case(b, 0u64, b.len(), "connection")
+}
+
+@inline(never)
+priv fn write_stream_head(
+    mut out: std.bytes.Bytes,
+    res: Res,
+    server_name: str,
+    date29: [u8],
+    use_chunked: bool,
+    force_close: bool,
+    keep_alive: bool,
+    omit_framing: bool,
+) {
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(res.status.to_u64())
+    out.push_byte(32u8)
+    out.push_str(reason_phrase(res.status))
+    out.push_str("\r\nServer: ")
+    out.push_str(server_name)
+    out.push_str("\r\nDate: ")
+    out.push_bytes(date29)
+    if !omit_framing && use_chunked {
+        out.push_str("\r\nTransfer-Encoding: chunked")
+    }
+    if !res.content_type.is_empty() {
+        out.push_str("\r\nContent-Type: ")
+        if is_safe_header_part(res.content_type) {
+            out.push_str(res.content_type)
+        } else {
+            out.push_str("application/octet-stream")
+        }
+    }
+    let i: u64 = 0u64
+    while i < res.headers.len() {
+        if !is_framing_header_name(res.headers[i].name)
+            && is_safe_header_name(res.headers[i].name)
+            && is_safe_header_part(res.headers[i].value)
+        {
+            out.push_str("\r\n")
+            out.push_str(res.headers[i].name)
+            out.push_str(": ")
+            out.push_str(res.headers[i].value)
+        }
+        i += 1u64
+    }
+    if force_close || !keep_alive {
+        out.push_str("\r\nConnection: close")
+    }
+    out.push_str("\r\n\r\n")
+}
+
 @inline(never)
 priv fn write_res_wire(
     mut out: std.bytes.Bytes,
@@ -653,7 +1004,7 @@ priv fn write_res_wire(
     let body_len: u64 = match res.body {
         .Text { text } => text.len()
         .Raw { bytes } => bytes.len()
-        .File { .. } => 0u64
+        _ => 0u64
     }
 
     let omit_body = is_head || res.status == 204u16 || res.status == 304u16 || (res.status >= 100u16 && res.status < 200u16)
@@ -673,14 +1024,23 @@ priv fn write_res_wire(
     }
     if !res.content_type.is_empty() {
         out.push_str("\r\nContent-Type: ")
-        out.push_str(res.content_type)
+        if is_safe_header_part(res.content_type) {
+            out.push_str(res.content_type)
+        } else {
+            out.push_str("application/octet-stream")
+        }
     }
     let i: u64 = 0u64
     while i < res.headers.len() {
-        out.push_str("\r\n")
-        out.push_str(res.headers[i].name)
-        out.push_str(": ")
-        out.push_str(res.headers[i].value)
+        if !is_framing_header_name(res.headers[i].name)
+            && is_safe_header_name(res.headers[i].name)
+            && is_safe_header_part(res.headers[i].value)
+        {
+            out.push_str("\r\n")
+            out.push_str(res.headers[i].name)
+            out.push_str(": ")
+            out.push_str(res.headers[i].value)
+        }
         i += 1u64
     }
     if !keep_alive {
@@ -697,9 +1057,40 @@ priv fn write_res_wire(
             .Raw { bytes } => {
                 out.push_bytes(bytes.view_of())
             }
-            .File { .. } => ()
+            _ => ()
         }
     }
+}
+
+@inline(never)
+priv fn write_sse_reject_503(
+    mut out: std.bytes.Bytes,
+    res: Res,
+    server_name: str,
+    date29: [u8],
+) {
+    out.push_str("HTTP/1.1 503 Service Unavailable\r\nServer: ")
+    out.push_str(server_name)
+    out.push_str("\r\nDate: ")
+    out.push_bytes(date29)
+    out.push_str("\r\nContent-Length: 19\r\nContent-Type: text/plain")
+    let i: u64 = 0u64
+    while i < res.headers.len() {
+        let name = res.headers[i].name
+        let nb: [u8] = name
+        if !is_framing_header_name(name)
+            && !eq_ignore_ascii_case(nb, 0u64, nb.len(), "x-accel-buffering")
+            && is_safe_header_name(name)
+            && is_safe_header_part(res.headers[i].value)
+        {
+            out.push_str("\r\n")
+            out.push_str(name)
+            out.push_str(": ")
+            out.push_str(res.headers[i].value)
+        }
+        i += 1u64
+    }
+    out.push_str("\r\nConnection: close\r\n\r\nService Unavailable")
 }
 
 @derive(Copy, std.Json, std.Eq)

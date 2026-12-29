@@ -56,6 +56,7 @@ jobs:
           BLOOD_CPU=native blood build aortix_cli.main --opt 3 --lto thin -o aortix
           blood build aortix_url_shortener.main --opt 2 -o /tmp/aortix_url_shortener
           blood build aortix_tasks_api.main --opt 2 -o /tmp/aortix_tasks_api
+          blood build aortix_live_events.main --opt 2 -o /tmp/aortix_live_events
           ./aortix --self-check
 
       - name: Release hygiene and README benchmark parity

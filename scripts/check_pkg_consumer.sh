@@ -70,7 +70,9 @@ pub fn main() -> u8 {
     0u8
 }
 
-test "external aortix package consumer smoke (v0.1 + v0.2 public API)" {
+test "external aortix package consumer smoke (v0.1 + v0.2 + v0.3 public API)" {
+    let hub = aortix.SseHub.default()
+    defer hub.release()
     provide { std.sys.MemFs, std.sys.Clock.Fixed, ConsumerHost, aortix.AccessLogger.None } {
         let app = aortix.App.with_state(ConsumerState { tag: "ext" })
             .static_text("/plaintext", "Hello, World!")
@@ -79,7 +81,7 @@ test "external aortix package consumer smoke (v0.1 + v0.2 public API)" {
             .with_compression(aortix.CompressionConfig { min_bytes: 32u64, ..aortix.CompressionConfig {} })
             .with_security_headers()
             .with_default_header("X-Consumer", "ok")
-            .with_openapi(aortix.OpenApiConfig { title: "Consumer API", version: "0.2.0", ..aortix.OpenApiConfig {} })
+            .with_openapi(aortix.OpenApiConfig { title: "Consumer API", version: "0.3.0", ..aortix.OpenApiConfig {} })
             .post("/ping") { ctx =>
                 aortix.json(PingResp { ok: true, size: ctx.body_len() })
             }
@@ -100,6 +102,18 @@ test "external aortix package consumer smoke (v0.1 + v0.2 public API)" {
             .doc(aortix.RouteDoc.new("Doc only").with_path_param("id", "ID", aortix.Schema.integer()).with_params_doc_only())
             .get("/big") { _ =>
                 aortix.text("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            }
+            .get("/chunks") { _ =>
+                aortix.chunked("text/plain").with_chunk("hi-").with_chunk("stream")
+            }
+            .get("/events") { ctx =>
+                aortix.sse_subscribe("news")
+                    .with_last_event_id(ctx.header("last-event-id") ?? "")
+                    .with_sse_event(aortix.SseEvent.named("ready", "ok"))
+            }
+            .doc(aortix.RouteDoc.new("Live events").with_response_sse(200u16, "SSE"))
+            .post("/events") { ctx =>
+                aortix.text("ok").with_status(202u16).with_sse_publish("news", aortix.SseEvent.named("msg", ctx.body_str()))
             }
             .host_get("/err", 1u64)
             .on_error { _ctx, err =>
@@ -126,6 +140,15 @@ test "external aortix package consumer smoke (v0.1 + v0.2 public API)" {
 
         let r_gz = app.handle_raw("GET /big HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n")
         assert r_gz.status == 200u16 && r_gz.raw.contains("Content-Encoding: gzip\r\n")
+
+        let r_chk = app.test_get("/chunks")
+        assert r_chk.status == 200u16 && r_chk.raw.contains("Transfer-Encoding: chunked\r\n") && r_chk.decoded_chunked_body() == "hi-stream"
+
+        assert app.test_post_with_hub("/events", "v03-hello", hub).status == 202u16
+        assert app.test_post_with_hub("/events", "v03-replay", hub).status == 202u16
+        let r_sse = app.handle_raw_with_hub("GET /events HTTP/1.1\r\nHost: localhost\r\nLast-Event-ID: 1\r\n\r\n", hub)
+        assert r_sse.status == 200u16 && r_sse.raw.contains("Content-Type: text/event-stream\r\n")
+        assert r_sse.decoded_chunked_body().contains("v03-replay")
 
         let r_err = app.test_get("/err")
         assert r_err.status == 418u16 && r_err.body == r#"{"status":418,"msg":"teapot"}"#

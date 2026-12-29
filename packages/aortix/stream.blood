@@ -1,0 +1,1442 @@
+namespace aortix
+
+@derive(std.Eq, std.Show)
+pub struct SseEvent {
+    pub event: str = ""
+    pub data: str = ""
+    pub id: str = ""
+    pub retry_ms: Option<u64> = .None
+}
+
+pub fn SseEvent.data(data: str) -> SseEvent {
+    SseEvent { data: data.clone(), ..SseEvent {} }
+}
+
+pub fn SseEvent.named(event: str, data: str) -> SseEvent {
+    SseEvent { event: event.clone(), data: data.clone(), ..SseEvent {} }
+}
+
+pub fn SseEvent.with_id(move e: SseEvent, id: str) -> SseEvent {
+    e.id = id.clone()
+    e
+}
+
+pub fn SseEvent.with_retry(move e: SseEvent, retry_ms: u64) -> SseEvent {
+    e.retry_ms = .Some(retry_ms)
+    e
+}
+
+pub struct SsePublish {
+    pub topic: str
+    pub event: SseEvent
+}
+
+pub struct SseSpec {
+    pub topics: Vec<str> = []
+    pub last_event_id: str = ""
+    pub retry_ms: Option<u64> = .None
+    pub initial_events: Vec<SseEvent> = []
+    pub keep_open: bool = true
+}
+
+pub struct StreamCtx {
+    pub step: u64 = 0u64
+    pub tag: u64 = 0u64
+    pub seed: str = ""
+}
+
+pub struct StreamPull {
+    pub ctx: StreamCtx
+    pub next: fn(mut StreamCtx, mut std.bytes.Bytes) -> bool
+    pub max_chunks: u64 = 65536u64
+}
+
+pub struct PendingSseLog {
+    pub enabled: bool = false
+    pub method: Method = .Get
+    pub path: str = ""
+    pub started_ns: u64 = 0u64
+}
+
+pub enum PendingStream {
+    Pull {
+        pull: StreamPull
+        chunked: bool
+        close_after: bool
+    }
+    Sse {
+        head_bytes: std.bytes.Bytes
+        reject_bytes: std.bytes.Bytes
+        spec: SseSpec
+        chunked: bool
+    }
+}
+
+@derive(Copy, std.Eq)
+pub struct SseConfig {
+    pub max_topics: u64 = 1024u64
+    pub max_subscribers: u64 = 4096u64
+    pub max_topics_per_conn: u64 = 16u64
+    pub max_pending_per_conn: u64 = 128u64
+    pub max_replay_per_topic: u64 = 64u64
+    pub max_replay_bytes_per_topic: u64 = 262144u64
+    pub max_event_wire_bytes: u64 = 131072u64
+    pub max_topic_len: u64 = 256u64
+}
+
+@derive(Copy, std.Eq)
+pub struct SseConnId {
+    pub worker_id: u64
+    pub slot_idx: u64
+    pub gen: u64
+}
+
+pub enum SseDeliveryKind {
+    Event { event: SseEvent }
+    CloseStream
+}
+
+pub struct SseDelivery {
+    pub slot_idx: u64
+    pub gen: u64
+    pub kind: SseDeliveryKind
+}
+
+pub enum SseSubscribeResult {
+    Ok { replay: Vec<SseEvent> }
+    Rejected
+}
+
+// Lowercase hex u64 with no leading zeros (RFC 9112 §7.1 chunk-size).
+@overflow(wrap)
+pub fn push_hex_lower_u64(mut out: std.bytes.Bytes, n: u64) {
+    if n == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    let tmp: [u8; 16] = [0u8; 16]
+    let len: u64 = 0u64
+    let v = n
+    while v > 0u64 {
+        let d = (v & 15u64).to_u8()
+        tmp[len] = if d < 10u8 { 48u8 + d } else { 87u8 + d }
+        len += 1u64
+        v = v >> 4u64
+    }
+    let i = len
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(tmp[i])
+    }
+}
+
+pub fn write_chunk_frame(mut out: std.bytes.Bytes, payload: [u8]) {
+    if payload.is_empty() {
+        return
+    }
+    push_hex_lower_u64(mut out, payload.len())
+    out.push_str("\r\n")
+    out.push_bytes(payload)
+    out.push_str("\r\n")
+}
+
+pub fn write_chunk_terminator(mut out: std.bytes.Bytes) {
+    out.push_str("0\r\n\r\n")
+}
+
+priv fn sanitize_sse_field_str(s: str) -> str {
+    let b: [u8] = s
+    let needs_clean = false
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch = b[i]
+        if ch == 13u8 || ch == 10u8 || ch == 0u8 {
+            needs_clean = true
+            break
+        }
+        i += 1u64
+    }
+    if !needs_clean {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let k: u64 = 0u64
+    while k < b.len() {
+        let ch = b[k]
+        if ch == 13u8 || ch == 10u8 || ch == 0u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(ch)
+        }
+        k += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+// WHATWG HTML §9.2.6: an SSE `id` containing U+0000 NULL must be ignored.
+// Strip CR/LF and trim outer ASCII OWS so HTTP `Last-Event-ID` round-trips identically.
+priv fn sanitize_sse_id(s: str) -> str {
+    let b: [u8] = s
+    let len = b.len()
+    let has_ctl = false
+    let i: u64 = 0u64
+    while i < len {
+        let ch = b[i]
+        if ch == 0u8 {
+            return ""
+        }
+        if ch == 13u8 || ch == 10u8 {
+            has_ctl = true
+        }
+        i += 1u64
+    }
+    let start: u64 = 0u64
+    let end = len
+    if !has_ctl {
+        while start < end && (b[start] == 32u8 || b[start] == 9u8) {
+            start += 1u64
+        }
+        while end > start && (b[end - 1u64] == 32u8 || b[end - 1u64] == 9u8) {
+            end -= 1u64
+        }
+        if start == 0u64 && end == len {
+            return s.clone()
+        }
+        if start >= end {
+            return ""
+        }
+        return std.text.from_utf8_slice(b[start..end]) ?? ""
+    }
+    let tmp = std.bytes.Bytes.with_capacity(len)
+    let k: u64 = 0u64
+    while k < len {
+        let ch = b[k]
+        if ch != 13u8 && ch != 10u8 {
+            tmp.push_byte(ch)
+        }
+        k += 1u64
+    }
+    let tv = tmp.view_of()
+    let ts: u64 = 0u64
+    let te = tv.len()
+    while ts < te && (tv[ts] == 32u8 || tv[ts] == 9u8) {
+        ts += 1u64
+    }
+    while te > ts && (tv[te - 1u64] == 32u8 || tv[te - 1u64] == 9u8) {
+        te -= 1u64
+    }
+    if ts >= te {
+        return ""
+    }
+    std.text.from_utf8_slice(tv[ts..te]) ?? ""
+}
+
+priv fn write_sse_single_line_field(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(name)
+    out.push_str(": ")
+    let b: [u8] = value
+    let len = b.len()
+    let i: u64 = 0u64
+    while i < len {
+        let ch = b[i]
+        if ch == 13u8 || ch == 10u8 || ch == 0u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(ch)
+        }
+        i += 1u64
+    }
+    out.push_byte(10u8)
+}
+
+// WHATWG HTML §9.2.6 Server-Sent Events wire framing.
+// Splits `data` across CRLF, CR, and LF so caller input can never inject fields,
+// ignores `id` containing U+0000 NULL, and sanitizes CR/LF/NUL in `event`.
+pub fn write_sse_event(mut out: std.bytes.Bytes, ev: SseEvent) {
+    if !ev.event.is_empty() {
+        write_sse_single_line_field(mut out, "event", ev.event)
+    }
+    if !ev.id.is_empty() {
+        let clean_id = sanitize_sse_id(ev.id)
+        if !clean_id.is_empty() {
+            out.push_str("id: ")
+            out.push_str(clean_id)
+            out.push_byte(10u8)
+        }
+    }
+    if ev.retry_ms is .Some(ms) {
+        out.push_str("retry: ")
+        out.push_u64(ms)
+        out.push_byte(10u8)
+    }
+    let db: [u8] = ev.data
+    let len = db.len()
+    let pos: u64 = 0u64
+    while true {
+        out.push_str("data: ")
+        let start = pos
+        while pos < len && db[pos] != 10u8 && db[pos] != 13u8 {
+            pos += 1u64
+        }
+        if pos > start {
+            out.push_bytes(db[start..pos])
+        }
+        out.push_byte(10u8)
+        if pos >= len {
+            break
+        }
+        if db[pos] == 13u8 && pos + 1u64 < len && db[pos + 1u64] == 10u8 {
+            pos += 2u64
+        } else {
+            pos += 1u64
+        }
+    }
+    out.push_byte(10u8)
+}
+
+pub fn write_sse_retry_only(mut out: std.bytes.Bytes, retry_ms: u64) {
+    out.push_str("retry: ")
+    out.push_u64(retry_ms)
+    out.push_str("\n\n")
+}
+
+pub fn write_sse_keepalive(mut out: std.bytes.Bytes) {
+    out.push_str(": keepalive\n\n")
+}
+
+pub fn write_sse_event_wire(mut out: std.bytes.Bytes, ev: SseEvent, chunked: bool, mut scratch: std.bytes.Bytes) {
+    if !chunked {
+        write_sse_event(mut out, ev)
+        return
+    }
+    scratch.clear()
+    write_sse_event(mut scratch, ev)
+    write_chunk_frame(mut out, scratch.view_of())
+}
+
+pub fn write_sse_retry_wire(mut out: std.bytes.Bytes, retry_ms: u64, chunked: bool, mut scratch: std.bytes.Bytes) {
+    if !chunked {
+        write_sse_retry_only(mut out, retry_ms)
+        return
+    }
+    scratch.clear()
+    write_sse_retry_only(mut scratch, retry_ms)
+    write_chunk_frame(mut out, scratch.view_of())
+}
+
+pub fn write_sse_keepalive_wire(mut out: std.bytes.Bytes, chunked: bool) {
+    let payload: [u8] = ": keepalive\n\n"
+    if chunked {
+        write_chunk_frame(mut out, payload)
+    } else {
+        out.push_bytes(payload)
+    }
+}
+
+priv fn cmp_str_bytes(a: str, b: str) -> i8 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i: u64 = 0u64
+    while i < min_len {
+        if ab[i] < bb[i] {
+            return -1i8
+        }
+        if ab[i] > bb[i] {
+            return 1i8
+        }
+        i += 1u64
+    }
+    if ab.len() < bb.len() {
+        -1i8
+    } else if ab.len() > bb.len() {
+        1i8
+    } else {
+        0i8
+    }
+}
+
+// Tight upper bound on wire-encoded SSE event size (including multi-line `data: ` expansion + chunk framing).
+pub fn sse_event_wire_bytes(ev: SseEvent) -> u64 {
+    let total: u64 = 16u64 // chunk header + CRLF + trailing blank line
+    if !ev.event.is_empty() {
+        total += 8u64 + ev.event.len()
+    }
+    if !ev.id.is_empty() {
+        total += 5u64 + ev.id.len()
+    }
+    if ev.retry_ms.is_some() {
+        total += 28u64
+    }
+    let db: [u8] = ev.data
+    let len = db.len()
+    let pos: u64 = 0u64
+    while true {
+        total += 7u64 // "data: " + "\n"
+        let start = pos
+        while pos < len && db[pos] != 10u8 && db[pos] != 13u8 {
+            pos += 1u64
+        }
+        total += pos - start
+        if pos >= len {
+            break
+        }
+        if db[pos] == 13u8 && pos + 1u64 < len && db[pos + 1u64] == 10u8 {
+            pos += 2u64
+        } else {
+            pos += 1u64
+        }
+    }
+    total
+}
+
+priv struct HistoryEntry {
+    seq: u64
+    event: SseEvent
+}
+
+priv struct TopicBucket {
+    name: str
+    subscribers: Vec<SseConnId>
+    history: Vec<HistoryEntry>
+    history_bytes: u64
+    last_touch_seq: u64
+}
+
+priv struct ConnSubRecord {
+    conn: SseConnId
+    topics: Vec<str>
+    pending_count: u64
+}
+
+priv struct WorkerQueue {
+    worker_id: u64
+    pending: Vec<SseDelivery>
+}
+
+priv linear struct WorkerWaker {
+    worker_id: u64
+    waker: std.sys.Waker
+}
+
+priv linear struct SseHubInner {
+    config: SseConfig
+    next_seq: u64
+    touch_seq: u64
+    topics: Vec<TopicBucket>
+    conn_subs: Vec<ConnSubRecord>
+    worker_queues: Vec<WorkerQueue>
+    worker_wakers: Vec<WorkerWaker>
+}
+
+pub struct SseHub {
+    priv inner: std.sync.Shared<std.sync.Mutex<SseHubInner>>
+}
+
+priv fn drop_sse_hub_inner(move st: SseHubInner) {
+    let SseHubInner {
+        config: _,
+        next_seq: _,
+        touch_seq: _,
+        topics: _,
+        conn_subs: _,
+        worker_queues: _,
+        worker_wakers,
+    } = st
+    Vec.drain_with(move worker_wakers) { move ww =>
+        let WorkerWaker { worker_id: _, waker } = ww
+        std.sys.Waker.release(move waker)
+    }
+}
+
+// Binary search on sorted topics vec -> (found, index_or_insert_pos).
+// Guaranteed O(log T) lookup without hashing, making topic lookup immune to HashDoS.
+priv fn find_topic_idx(topics: [TopicBucket], name: str) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi = topics.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = cmp_str_bytes(topics[mid].name, name)
+        if c == 0i8 {
+            return (true, mid)
+        }
+        if c < 0i8 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    (false, lo)
+}
+
+priv fn find_conn_sub_idx(subs: [ConnSubRecord], conn: SseConnId) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < subs.len() {
+        if subs[i].conn == conn {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_worker_queue_idx(queues: [WorkerQueue], worker_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < queues.len() {
+        if queues[i].worker_id == worker_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn is_valid_topic(topic: str, max_len: u64) -> bool {
+    !topic.is_empty() && (max_len == 0u64 || topic.len() <= max_len)
+}
+
+priv fn slice_contains_str(xs: [str], target: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn evict_one_idle_topic_except(mut topics: Vec<TopicBucket>, protected: [str]) -> bool {
+    let best_idx: Option<u64> = .None
+    let best_seq: u64 = std.u64.MAX
+    let i: u64 = 0u64
+    while i < topics.len() {
+        if topics[i].subscribers.is_empty()
+            && !slice_contains_str(protected, topics[i].name)
+            && topics[i].last_touch_seq <= best_seq
+        {
+            best_seq = topics[i].last_touch_seq
+            best_idx = .Some(i)
+        }
+        i += 1u64
+    }
+    if best_idx is .Some(idx) {
+        return match try Vec.remove(mut topics, idx) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+    }
+    false
+}
+
+priv fn ensure_topic_idx_except(mut inner: SseHubInner, name: str, protected: [str]) -> Option<u64> {
+    let (found, pos) = find_topic_idx(inner.topics.view_of(), name)
+    if found {
+        inner.touch_seq += 1u64
+        inner.topics[pos].last_touch_seq = inner.touch_seq
+        return .Some(pos)
+    }
+    let max_t = inner.config.max_topics
+    if max_t > 0u64 && inner.topics.len() >= max_t {
+        if !evict_one_idle_topic_except(mut inner.topics, protected) {
+            return .None
+        }
+    }
+    let (_, ins) = find_topic_idx(inner.topics.view_of(), name)
+    inner.touch_seq += 1u64
+    let bucket = TopicBucket {
+        name: name.clone()
+        subscribers: []
+        history: []
+        history_bytes: 0u64
+        last_touch_seq: inner.touch_seq
+    }
+    match try Vec.insert(mut inner.topics, ins, move bucket) {
+        .Ok(_) => .Some(ins)
+        .Err(_) => .None
+    }
+}
+
+priv fn ensure_topic_idx(mut inner: SseHubInner, name: str) -> Option<u64> {
+    let empty: Vec<str> = []
+    ensure_topic_idx_except(mut inner, name, empty.view_of())
+}
+
+priv fn remove_conn_from_topic_bucket(mut bucket: TopicBucket, conn: SseConnId) {
+    let i: u64 = 0u64
+    while i < bucket.subscribers.len() {
+        if bucket.subscribers[i] == conn {
+            let removed = try Vec.swap_remove(mut bucket.subscribers, i)
+            let _ = removed.is_ok()
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn unsubscribe_conn_inner(mut inner: SseHubInner, conn: SseConnId) {
+    let .Some(cidx) = find_conn_sub_idx(inner.conn_subs.view_of(), conn) else {
+        return
+    }
+    let rec = match try Vec.swap_remove(mut inner.conn_subs, cidx) {
+        .Ok(r) => r
+        .Err(_) => { return }
+    }
+    let i: u64 = 0u64
+    while i < rec.topics.len() {
+        let (found, tidx) = find_topic_idx(inner.topics.view_of(), rec.topics[i])
+        if found {
+            remove_conn_from_topic_bucket(mut inner.topics[tidx], conn)
+        }
+        i += 1u64
+    }
+}
+
+priv fn enqueue_worker_delivery(
+    mut queues: Vec<WorkerQueue>,
+    worker_id: u64,
+    move delivery: SseDelivery,
+    mut wake_workers: Vec<u64>,
+) -> bool {
+    let .Some(qidx) = find_worker_queue_idx(queues.view_of(), worker_id) else {
+        return false
+    }
+    queues[qidx].pending.push(move delivery)
+    if !wake_workers.contains(worker_id) {
+        wake_workers.push(worker_id)
+    }
+    true
+}
+
+priv fn slice_contains_u64(xs: [u64], target: u64) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn collect_shared_wakers(
+    wakers: Vec<WorkerWaker>,
+    wake_workers: [u64],
+) -> Vec<std.sys.Waker> {
+    let out = Vec.new_linear<std.sys.Waker>()
+    if wake_workers.is_empty() {
+        return out
+    }
+    let view = Vec.view_linear(wakers)
+    let wi: u64 = 0u64
+    while wi < view.len() {
+        if slice_contains_u64(wake_workers, view[wi].worker_id) {
+            Vec.push_linear(mut out, std.sys.Waker.share(view[wi].waker))
+        }
+        wi += 1u64
+    }
+    out
+}
+
+priv fn wake_and_release_all(move wakers: Vec<std.sys.Waker>) {
+    Vec.drain_with(move wakers) { move w =>
+        w.wake()
+        std.sys.Waker.release(move w)
+    }
+}
+
+priv fn collect_replay_from_history(history: [HistoryEntry], last_event_id: str, mut out: Vec<SseEvent>) {
+    if last_event_id.is_empty() || history.is_empty() {
+        return
+    }
+    let found_idx: Option<u64> = .None
+    let i = history.len()
+    while i > 0u64 {
+        i -= 1u64
+        if history[i].event.id == last_event_id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        return
+    }
+    let k = idx + 1u64
+    while k < history.len() {
+        out.push(history[k].event.clone())
+        k += 1u64
+    }
+}
+
+priv fn collect_multi_topic_replay(
+    topics: [TopicBucket],
+    topic_names: [str],
+    last_event_id: str,
+    mut out: Vec<SseEvent>,
+) {
+    if last_event_id.is_empty() || topic_names.is_empty() {
+        return
+    }
+    let anchor_seq: Option<u64> = .None
+    let ti: u64 = 0u64
+    while ti < topic_names.len() {
+        let (found, bidx) = find_topic_idx(topics, topic_names[ti])
+        if found {
+            let hist = topics[bidx].history.view_of()
+            let hi = hist.len()
+            while hi > 0u64 {
+                hi -= 1u64
+                if hist[hi].event.id == last_event_id {
+                    let s = hist[hi].seq
+                    match anchor_seq {
+                        .None => { anchor_seq = .Some(s) }
+                        .Some(prev) => {
+                            if s > prev {
+                                anchor_seq = .Some(s)
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+        }
+        ti += 1u64
+    }
+    let .Some(anchor) = anchor_seq else {
+        return
+    }
+    let collected: Vec<HistoryEntry> = []
+    let cj: u64 = 0u64
+    while cj < topic_names.len() {
+        let (found, bidx) = find_topic_idx(topics, topic_names[cj])
+        if found {
+            let hist = topics[bidx].history.view_of()
+            let hi: u64 = 0u64
+            while hi < hist.len() {
+                if hist[hi].seq > anchor {
+                    collected.push(hist[hi].clone())
+                }
+                hi += 1u64
+            }
+        }
+        cj += 1u64
+    }
+    // Insertion sort by global monotonic seq so multi-topic replay preserves chronological order.
+    let si: u64 = 1u64
+    while si < collected.len() {
+        let cur = collected[si].clone()
+        let pos = si
+        while pos > 0u64 && collected[pos - 1u64].seq > cur.seq {
+            collected[pos] = collected[pos - 1u64].clone()
+            pos -= 1u64
+        }
+        collected[pos] = move cur
+        si += 1u64
+    }
+    let oi: u64 = 0u64
+    while oi < collected.len() {
+        out.push(collected[oi].event.clone())
+        oi += 1u64
+    }
+}
+
+priv fn remove_str_from_vec(mut xs: Vec<str>, target: str) {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == target {
+            let removed = try Vec.swap_remove(mut xs, i)
+            let _ = removed.is_ok()
+            return
+        }
+        i += 1u64
+    }
+}
+
+pub fn SseHub.new(cfg: SseConfig) -> SseHub {
+    let inner = SseHubInner {
+        config: cfg
+        next_seq: 1u64
+        touch_seq: 0u64
+        topics: []
+        conn_subs: []
+        worker_queues: []
+        worker_wakers: Vec.new_linear<WorkerWaker>()
+    }
+    SseHub {
+        inner: std.sync.Shared.new_mutex(move inner)
+    }
+}
+
+pub fn SseHub.default() -> SseHub {
+    SseHub.new(SseConfig {})
+}
+
+pub fn SseHub.share(hub: SseHub) -> SseHub {
+    SseHub {
+        inner: std.sync.Shared.share(hub.inner)
+    }
+}
+
+pub fn SseHub.release(move hub: SseHub) {
+    let SseHub { inner } = hub
+    std.sync.Shared.release_mutex_with(move inner) { move st =>
+        drop_sse_hub_inner(move st)
+    }
+}
+
+pub fn SseHub.register_worker(hub: SseHub, worker_id: u64, move waker: std.sys.Waker) {
+    std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        if find_worker_queue_idx(st.worker_queues.view_of(), worker_id).is_none() {
+            st.worker_queues.push(WorkerQueue {
+                worker_id: worker_id
+                pending: []
+            })
+        }
+        Vec.push_linear(mut st.worker_wakers, WorkerWaker {
+            worker_id: worker_id
+            waker: move waker
+        })
+    }
+}
+
+pub fn SseHub.unregister_worker(hub: SseHub, worker_id: u64) {
+    let dropped_wakers = Vec.new_linear<std.sys.Waker>()
+    std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        // Remove all subscribers owned by this worker
+        let doomed: Vec<SseConnId> = []
+        let ci: u64 = 0u64
+        while ci < st.conn_subs.len() {
+            if st.conn_subs[ci].conn.worker_id == worker_id {
+                doomed.push(st.conn_subs[ci].conn)
+            }
+            ci += 1u64
+        }
+        let di: u64 = 0u64
+        while di < doomed.len() {
+            unsubscribe_conn_inner(mut st, doomed[di])
+            di += 1u64
+        }
+        if find_worker_queue_idx(st.worker_queues.view_of(), worker_id) is .Some(qidx) {
+            let rem = try Vec.swap_remove(mut st.worker_queues, qidx)
+            let _ = rem.is_ok()
+        }
+        let wi: u64 = 0u64
+        while wi < Vec.len_linear(st.worker_wakers) {
+            let matches = Vec.view_linear(st.worker_wakers)[wi].worker_id == worker_id
+            if matches {
+                if (try Vec.swap_remove(mut st.worker_wakers, wi)).ok() is .Some(ww) {
+                    let WorkerWaker { worker_id: _, waker } = ww
+                    Vec.push_linear(mut dropped_wakers, move waker)
+                }
+            } else {
+                wi += 1u64
+            }
+        }
+    }
+    Vec.drain_with(move dropped_wakers) { move w =>
+        std.sys.Waker.release(move w)
+    }
+}
+
+priv fn validate_and_dedup_topics(
+    st: SseHubInner,
+    topics: [str],
+) -> Option<Vec<str>> {
+    let max_len = st.config.max_topic_len
+    let max_per_conn = st.config.max_topics_per_conn
+    let dedup: Vec<str> = []
+    let i: u64 = 0u64
+    while i < topics.len() {
+        let t = topics[i]
+        if !is_valid_topic(t, max_len) {
+            return .None
+        }
+        if !dedup.contains(t) {
+            dedup.push(t.clone())
+        }
+        i += 1u64
+    }
+    if dedup.is_empty() {
+        return .None
+    }
+    if max_per_conn > 0u64 && dedup.len() > max_per_conn {
+        return .None
+    }
+    .Some(dedup)
+}
+
+priv fn has_topic_capacity_for(st: SseHubInner, dedup: [str]) -> bool {
+    if st.config.max_topics == 0u64 {
+        return true
+    }
+    let need_new: u64 = 0u64
+    let ni: u64 = 0u64
+    while ni < dedup.len() {
+        let (found, _) = find_topic_idx(st.topics.view_of(), dedup[ni])
+        if !found {
+            need_new += 1u64
+        }
+        ni += 1u64
+    }
+    if st.topics.len() + need_new <= st.config.max_topics {
+        return true
+    }
+    // Only count idle topics NOT requested in `dedup` as evictable.
+    let evictable: u64 = 0u64
+    let ti: u64 = 0u64
+    while ti < st.topics.len() {
+        if st.topics[ti].subscribers.is_empty()
+            && !slice_contains_str(dedup, st.topics[ti].name)
+        {
+            evictable += 1u64
+        }
+        ti += 1u64
+    }
+    st.topics.len() - evictable + need_new <= st.config.max_topics
+}
+
+pub fn SseHub.subscribe(
+    hub: SseHub,
+    conn: SseConnId,
+    topics: [str],
+    last_event_id: str,
+) -> SseSubscribeResult {
+    std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        if find_worker_queue_idx(st.worker_queues.view_of(), conn.worker_id).is_none() {
+            return .Rejected
+        }
+        let .Some(dedup) = validate_and_dedup_topics(st, topics) else {
+            return .Rejected
+        }
+        let max_per_conn = st.config.max_topics_per_conn
+
+        let existing_idx = find_conn_sub_idx(st.conn_subs.view_of(), conn)
+        if existing_idx.is_none()
+            && st.config.max_subscribers > 0u64
+            && st.conn_subs.len() >= st.config.max_subscribers
+        {
+            return .Rejected
+        }
+        if existing_idx is .Some(eidx) {
+            if max_per_conn > 0u64 {
+                let extra: u64 = 0u64
+                let k: u64 = 0u64
+                while k < dedup.len() {
+                    if !st.conn_subs[eidx].topics.contains(dedup[k]) {
+                        extra += 1u64
+                    }
+                    k += 1u64
+                }
+                if st.conn_subs[eidx].topics.len() + extra > max_per_conn {
+                    return .Rejected
+                }
+            }
+        }
+
+        if !has_topic_capacity_for(st, dedup.view_of()) {
+            return .Rejected
+        }
+
+        let replay: Vec<SseEvent> = []
+        let clean_last_id = sanitize_sse_id(last_event_id)
+        let cidx: u64 = match existing_idx {
+            .Some(idx) => idx
+            .None => {
+                let idx = st.conn_subs.len()
+                st.conn_subs.push(ConnSubRecord {
+                    conn: conn
+                    topics: []
+                    pending_count: 0u64
+                })
+                idx
+            }
+        }
+
+        let si: u64 = 0u64
+        while si < dedup.len() {
+            let tname = dedup[si]
+            if ensure_topic_idx_except(mut st, tname, dedup.view_of()) is .Some(tidx) {
+                if !st.topics[tidx].subscribers.contains(conn) {
+                    st.topics[tidx].subscribers.push(conn)
+                }
+                if !st.conn_subs[cidx].topics.contains(tname) {
+                    st.conn_subs[cidx].topics.push(tname.clone())
+                }
+            }
+            si += 1u64
+        }
+        if !clean_last_id.is_empty() {
+            collect_multi_topic_replay(st.topics.view_of(), dedup.view_of(), clean_last_id, mut replay)
+        }
+        .Ok { replay: replay }
+    }
+}
+
+// Atomic validation + replay helper for in-memory TestClient (no live worker poller required).
+priv fn sse_hub_ephemeral_replay(
+    hub: SseHub,
+    topics: [str],
+    last_event_id: str,
+) -> SseSubscribeResult {
+    std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        let .Some(dedup) = validate_and_dedup_topics(st, topics) else {
+            return .Rejected
+        }
+        if st.config.max_subscribers > 0u64 && st.conn_subs.len() >= st.config.max_subscribers {
+            return .Rejected
+        }
+        if !has_topic_capacity_for(st, dedup.view_of()) {
+            return .Rejected
+        }
+        let si: u64 = 0u64
+        while si < dedup.len() {
+            let _ = ensure_topic_idx_except(mut st, dedup[si], dedup.view_of())
+            si += 1u64
+        }
+        let replay: Vec<SseEvent> = []
+        let clean_last_id = sanitize_sse_id(last_event_id)
+        if !clean_last_id.is_empty() {
+            collect_multi_topic_replay(st.topics.view_of(), dedup.view_of(), clean_last_id, mut replay)
+        }
+        .Ok { replay: replay }
+    }
+}
+
+pub fn SseHub.unsubscribe_conn(hub: SseHub, conn: SseConnId) {
+    std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        unsubscribe_conn_inner(mut st, conn)
+    }
+}
+
+pub fn SseHub.publish(hub: SseHub, topic: str, move event: SseEvent) -> u64 {
+    let delivered: u64 = 0u64
+    let to_wake = std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        if !is_valid_topic(topic, st.config.max_topic_len) {
+            return Vec.new_linear<std.sys.Waker>()
+        }
+        let ev = move event
+        ev.event = sanitize_sse_field_str(ev.event)
+        let clean_id = sanitize_sse_id(ev.id)
+        let entry_seq = st.next_seq
+        if clean_id.is_empty() {
+            ev.id = "${entry_seq}"
+        } else {
+            ev.id = clean_id
+        }
+        let ev_bytes = sse_event_wire_bytes(ev)
+        if st.config.max_event_wire_bytes > 0u64 && ev_bytes > st.config.max_event_wire_bytes {
+            return Vec.new_linear<std.sys.Waker>()
+        }
+        let .Some(tidx) = ensure_topic_idx(mut st, topic) else {
+            return Vec.new_linear<std.sys.Waker>()
+        }
+        st.next_seq += 1u64
+
+        // Append to bounded per-topic replay ring for Last-Event-ID reconnects
+        let max_rep = st.config.max_replay_per_topic
+        let max_rep_bytes = st.config.max_replay_bytes_per_topic
+        if max_rep > 0u64 && (max_rep_bytes == 0u64 || ev_bytes <= max_rep_bytes) {
+            st.topics[tidx].history.push(HistoryEntry { seq: entry_seq, event: ev.clone() })
+            st.topics[tidx].history_bytes += ev_bytes
+            let drop_n: u64 = 0u64
+            let dropped_bytes: u64 = 0u64
+            let hlen = st.topics[tidx].history.len()
+            while (hlen - drop_n) > max_rep
+                || (max_rep_bytes > 0u64 && (st.topics[tidx].history_bytes - dropped_bytes) > max_rep_bytes && (hlen - drop_n) > 1u64)
+            {
+                dropped_bytes += sse_event_wire_bytes(st.topics[tidx].history[drop_n].event)
+                drop_n += 1u64
+            }
+            if drop_n > 0u64 {
+                Vec.drop_front(mut st.topics[tidx].history, drop_n)
+                st.topics[tidx].history_bytes -= dropped_bytes
+            }
+        }
+
+        let subs_snap = st.topics[tidx].subscribers.clone()
+        let max_pend = st.config.max_pending_per_conn
+        let wake_workers: Vec<u64> = []
+        let overflowed: Vec<SseConnId> = []
+
+        let i: u64 = 0u64
+        while i < subs_snap.len() {
+            let conn = subs_snap[i]
+            if find_conn_sub_idx(st.conn_subs.view_of(), conn) is .Some(cidx) {
+                if max_pend > 0u64 && st.conn_subs[cidx].pending_count >= max_pend {
+                    overflowed.push(conn)
+                    let _ = enqueue_worker_delivery(
+                        mut st.worker_queues,
+                        conn.worker_id,
+                        SseDelivery {
+                            slot_idx: conn.slot_idx
+                            gen: conn.gen
+                            kind: .CloseStream
+                        },
+                        mut wake_workers,
+                    )
+                } else {
+                    if enqueue_worker_delivery(
+                        mut st.worker_queues,
+                        conn.worker_id,
+                        SseDelivery {
+                            slot_idx: conn.slot_idx
+                            gen: conn.gen
+                            kind: .Event { event: ev.clone() }
+                        },
+                        mut wake_workers,
+                    ) {
+                        st.conn_subs[cidx].pending_count += 1u64
+                        delivered += 1u64
+                    }
+                }
+            }
+            i += 1u64
+        }
+
+        let oi: u64 = 0u64
+        while oi < overflowed.len() {
+            unsubscribe_conn_inner(mut st, overflowed[oi])
+            oi += 1u64
+        }
+
+        collect_shared_wakers(st.worker_wakers, wake_workers.view_of())
+    }
+    wake_and_release_all(move to_wake)
+    delivered
+}
+
+pub fn SseHub.close_topic(hub: SseHub, topic: str) -> u64 {
+    let closed: u64 = 0u64
+    let to_wake = std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        let (found, tidx) = find_topic_idx(st.topics.view_of(), topic)
+        if !found {
+            return Vec.new_linear<std.sys.Waker>()
+        }
+        let subs_snap = std.mem.replace(mut st.topics[tidx].subscribers, [])
+        let wake_workers: Vec<u64> = []
+        let i: u64 = 0u64
+        while i < subs_snap.len() {
+            let conn = subs_snap[i]
+            if find_conn_sub_idx(st.conn_subs.view_of(), conn) is .Some(cidx) {
+                remove_str_from_vec(mut st.conn_subs[cidx].topics, topic)
+                if st.conn_subs[cidx].topics.is_empty() {
+                    let removed = try Vec.swap_remove(mut st.conn_subs, cidx)
+                    let _ = removed.is_ok()
+                    let _ = enqueue_worker_delivery(
+                        mut st.worker_queues,
+                        conn.worker_id,
+                        SseDelivery {
+                            slot_idx: conn.slot_idx
+                            gen: conn.gen
+                            kind: .CloseStream
+                        },
+                        mut wake_workers,
+                    )
+                }
+            }
+            closed += 1u64
+            i += 1u64
+        }
+        collect_shared_wakers(st.worker_wakers, wake_workers.view_of())
+    }
+    wake_and_release_all(move to_wake)
+    closed
+}
+
+pub fn SseHub.drain_worker(hub: SseHub, worker_id: u64) -> Vec<SseDelivery> {
+    std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        let .Some(qidx) = find_worker_queue_idx(st.worker_queues.view_of(), worker_id) else {
+            return []
+        }
+        if st.worker_queues[qidx].pending.is_empty() {
+            return []
+        }
+        let drained = std.mem.replace(mut st.worker_queues[qidx].pending, [])
+        let i: u64 = 0u64
+        while i < drained.len() {
+            if drained[i].kind is .Event { .. } {
+                let conn = SseConnId {
+                    worker_id: worker_id
+                    slot_idx: drained[i].slot_idx
+                    gen: drained[i].gen
+                }
+                if find_conn_sub_idx(st.conn_subs.view_of(), conn) is .Some(cidx) {
+                    if st.conn_subs[cidx].pending_count > 0u64 {
+                        st.conn_subs[cidx].pending_count -= 1u64
+                    }
+                }
+            }
+            i += 1u64
+        }
+        drained
+    }
+}
+
+pub fn SseHub.subscriber_count(hub: SseHub, topic: str) -> u64 {
+    std.sync.Shared.with_mutex(hub.inner) { st =>
+        let (found, tidx) = find_topic_idx(st.topics.view_of(), topic)
+        if found {
+            st.topics[tidx].subscribers.len()
+        } else {
+            0u64
+        }
+    }
+}
+
+pub fn SseHub.total_subscribers(hub: SseHub) -> u64 {
+    std.sync.Shared.with_mutex(hub.inner) { st =>
+        st.conn_subs.len()
+    }
+}
+
+pub fn SseHub.topic_count(hub: SseHub) -> u64 {
+    std.sync.Shared.with_mutex(hub.inner) { st =>
+        st.topics.len()
+    }
+}
+
+pub fn SseHub.replay_since(hub: SseHub, topic: str, last_event_id: str) -> Vec<SseEvent> {
+    std.sync.Shared.with_mutex(hub.inner) { st =>
+        let out: Vec<SseEvent> = []
+        let (found, tidx) = find_topic_idx(st.topics.view_of(), topic)
+        if found {
+            let clean = sanitize_sse_id(last_event_id)
+            collect_replay_from_history(st.topics[tidx].history.view_of(), clean, mut out)
+        }
+        out
+    }
+}
+
+test "SSE wire framing, chunked hex encoding, and injection sanitization" {
+    let out = std.bytes.Bytes.new()
+    write_chunk_frame(mut out, "Hello")
+    write_chunk_frame(mut out, "")
+    write_chunk_frame(mut out, "0123456789abcdef")
+    write_chunk_terminator(mut out)
+    assert (out.to_str() ?? "") == "5\r\nHello\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n"
+
+    out.clear()
+    let ev = SseEvent.named("msg\r\ninjected: bad", "line1\r\nline2\rline3\nline4")
+        .with_id("id-1\nfake")
+        .with_retry(2500u64)
+    write_sse_event(mut out, ev)
+    let wire = out.to_str() ?? ""
+    assert wire == "event: msg  injected: bad\nid: id-1fake\nretry: 2500\ndata: line1\ndata: line2\ndata: line3\ndata: line4\n\n"
+
+    out.clear()
+    write_sse_event(mut out, SseEvent.data(""))
+    assert (out.to_str() ?? "") == "data: \n\n"
+
+    out.clear()
+    write_sse_keepalive_wire(mut out, true)
+    assert (out.to_str() ?? "") == "d\r\n: keepalive\n\n\r\n"
+}
+
+test "SseHub pub/sub, Last-Event-ID replay ring, slow-consumer eviction, and capacity limits" {
+    provide { std.sys.Poll.Test } {
+        let poller = std.sys.Poll.open()?
+        defer {
+            let _ = try std.sys.Poll.close(mut poller)
+        }
+        let waker = poller.waker(std.sys.Token { raw: 2u64 })?
+        let hub = SseHub.new(SseConfig {
+            max_topics: 2u64
+            max_subscribers: 2u64
+            max_pending_per_conn: 2u64
+            max_replay_per_topic: 3u64
+            ..SseConfig {}
+        })
+        defer hub.release()
+
+        hub.register_worker(0u64, move waker)
+        let c1 = SseConnId { worker_id: 0u64, slot_idx: 0u64, gen: 1u64 }
+        let c2 = SseConnId { worker_id: 0u64, slot_idx: 1u64, gen: 1u64 }
+        let c3 = SseConnId { worker_id: 0u64, slot_idx: 2u64, gen: 1u64 }
+
+        // Publish before subscriber joins populates replay history
+        assert hub.publish("news", SseEvent.named("u", "e1")) == 0u64
+        assert hub.publish("news", SseEvent.named("u", "e2")) == 0u64
+        assert hub.publish("news", SseEvent.named("u", "e3")) == 0u64
+
+        // Subscribe with Last-Event-ID: 1 replays e2 and e3 atomically
+        let topics_news: Vec<str> = ["news"]
+        match hub.subscribe(c1, topics_news.view_of(), "1") {
+            .Ok { replay } => {
+                assert replay.len() == 2u64
+                assert replay[0u64].id == "2" && replay[0u64].data == "e2"
+                assert replay[1u64].id == "3" && replay[1u64].data == "e3"
+            }
+            .Rejected => {
+                assert false
+            }
+        }
+        assert hub.subscriber_count("news") == 1u64
+
+        // Publishing delivers up to max_pending_per_conn (2), then 3rd evicts slow consumer with CloseStream
+        assert hub.publish("news", SseEvent.data("live1")) == 1u64
+        assert hub.publish("news", SseEvent.data("live2")) == 1u64
+        assert hub.publish("news", SseEvent.data("live3")) == 0u64
+        assert hub.subscriber_count("news") == 0u64
+
+        let drained = hub.drain_worker(0u64)
+        assert drained.len() == 3u64
+        assert drained[0u64].kind is .Event { .. }
+        assert drained[1u64].kind is .Event { .. }
+        assert drained[2u64].kind is .CloseStream
+
+        // max_subscribers=2 enforcement
+        let t_a: Vec<str> = ["a"]
+        let t_b: Vec<str> = ["b"]
+        assert hub.subscribe(c1, t_a.view_of(), "") is .Ok { .. }
+        assert hub.subscribe(c2, t_b.view_of(), "") is .Ok { .. }
+        assert hub.subscribe(c3, t_a.view_of(), "") is .Rejected
+        assert hub.total_subscribers() == 2u64
+
+        // close_topic removes subscribers and enqueues CloseStream
+        assert hub.close_topic("a") == 1u64
+        assert hub.subscriber_count("a") == 0u64
+        let d2 = hub.drain_worker(0u64)
+        assert d2.len() == 1u64 && d2[0u64].slot_idx == 0u64 && d2[0u64].kind is .CloseStream
+
+        hub.unregister_worker(0u64)
+        assert hub.total_subscribers() == 0u64
+    }
+}
+
+test "v0.3 interrogate hardening: multi-topic close_topic, max_topics atomicity/self-eviction, cross-topic replay, WHATWG NUL/OWS id, wire-size cap, unregistered worker" {
+    // WHATWG §9.2.6: NUL in id is ignored (never rewritten to space); CR/LF stripped and outer OWS trimmed
+    let mid_nul_b = std.bytes.Bytes.new()
+    mid_nul_b.push_str("a")
+    mid_nul_b.push_byte(0u8)
+    mid_nul_b.push_str("b")
+    let nul_wire = std.bytes.Bytes.new()
+    write_sse_event(mut nul_wire, SseEvent.data("hi").with_id(mid_nul_b.to_str() ?? ""))
+    assert (nul_wire.to_str() ?? "") == "data: hi\n\n"
+
+    let trail_ws = std.bytes.Bytes.new()
+    write_sse_event(mut trail_ws, SseEvent.data("ok").with_id(" custom-1\r\n "))
+    assert (trail_ws.to_str() ?? "") == "id: custom-1\ndata: ok\n\n"
+
+    // Wire-size accounting reflects 7x newline expansion
+    let nl_b = std.bytes.Bytes.with_capacity(200u64)
+    let ni: u64 = 0u64
+    while ni < 200u64 {
+        nl_b.push_byte(10u8)
+        ni += 1u64
+    }
+    assert sse_event_wire_bytes(SseEvent.data(nl_b.to_str() ?? "")) > 1400u64
+
+    provide { std.sys.Poll.Test } {
+        let poller = std.sys.Poll.open()?
+        defer {
+            let _ = try std.sys.Poll.close(mut poller)
+        }
+        let w0 = poller.waker(std.sys.Token { raw: 2u64 })?
+        let hub = SseHub.new(SseConfig {
+            max_topics: 2u64
+            max_subscribers: 4u64
+            max_event_wire_bytes: 512u64
+            max_replay_bytes_per_topic: 512u64
+            ..SseConfig {}
+        })
+        defer hub.release()
+
+        // Unregistered worker_id rejected without consuming max_subscribers
+        let unreg = SseConnId { worker_id: 99u64, slot_idx: 0u64, gen: 1u64 }
+        let t_one: Vec<str> = ["a"]
+        assert hub.subscribe(unreg, t_one.view_of(), "") is .Rejected
+        assert hub.total_subscribers() == 0u64
+
+        hub.register_worker(0u64, move w0)
+        defer hub.unregister_worker(0u64)
+        let c1 = SseConnId { worker_id: 0u64, slot_idx: 0u64, gen: 1u64 }
+
+        // Oversized newline-expanded event rejected cleanly at publish time
+        assert hub.publish("a", SseEvent.data(nl_b.to_str() ?? "")) == 0u64
+        assert hub.topic_count() == 0u64
+
+        // Multi-topic close_topic preserves remaining subscribed topics and only closes on last topic
+        let ab: Vec<str> = ["a", "b"]
+        assert hub.subscribe(c1, ab.view_of(), "") is .Ok { .. }
+        assert hub.close_topic("a") == 1u64
+        assert hub.subscriber_count("a") == 0u64
+        assert hub.subscriber_count("b") == 1u64
+        assert hub.total_subscribers() == 1u64
+        assert hub.drain_worker(0u64).is_empty()
+        assert hub.publish("b", SseEvent.data("still-alive")) == 1u64
+        let d_alive = hub.drain_worker(0u64)
+        assert d_alive.len() == 1u64 && d_alive[0u64].kind is .Event { .. }
+        assert hub.close_topic("b") == 1u64
+        assert hub.total_subscribers() == 0u64
+        let d_end = hub.drain_worker(0u64)
+        assert d_end.len() == 1u64 && d_end[0u64].kind is .CloseStream
+
+        // max_topics atomicity (no double-counting idle requested topics) + no self-eviction
+        let hub2 = SseHub.new(SseConfig { max_topics: 2u64, ..SseConfig {} })
+        defer hub2.release()
+        let poller2 = std.sys.Poll.open()?
+        defer {
+            let _ = try std.sys.Poll.close(mut poller2)
+        }
+        let w2 = poller2.waker(std.sys.Token { raw: 2u64 })?
+        hub2.register_worker(0u64, move w2)
+        defer hub2.unregister_worker(0u64)
+
+        assert hub2.publish("old1", SseEvent.data("e1")) == 0u64
+        assert hub2.publish("old1", SseEvent.data("e2")) == 0u64
+        assert hub2.publish("old2", SseEvent.data("x1")) == 0u64
+        let three: Vec<str> = ["old1", "new1", "new2"]
+        assert hub2.subscribe(c1, three.view_of(), "") is .Rejected
+        assert hub2.total_subscribers() == 0u64 && hub2.topic_count() == 2u64
+
+        // Subscribing to ["new1", "old1"] evicts "old2", preserves "old1" replay history
+        let pair: Vec<str> = ["new1", "old1"]
+        match hub2.subscribe(c1, pair.view_of(), "1") {
+            .Ok { replay } => {
+                assert replay.len() == 1u64 && replay[0u64].data == "e2"
+            }
+            .Rejected => {
+                assert false
+            }
+        }
+        hub2.unsubscribe_conn(c1)
+
+        // Cross-topic Last-Event-ID replay preserves chronological global seq order (auto & custom IDs)
+        let hub3 = SseHub.default()
+        defer hub3.release()
+        let poller3 = std.sys.Poll.open()?
+        defer {
+            let _ = try std.sys.Poll.close(mut poller3)
+        }
+        let w3 = poller3.waker(std.sys.Token { raw: 2u64 })?
+        hub3.register_worker(0u64, move w3)
+        defer hub3.unregister_worker(0u64)
+
+        let nul_id_b = std.bytes.Bytes.new()
+        nul_id_b.push_str("1")
+        nul_id_b.push_byte(0u8)
+        assert hub3.publish("news", SseEvent.data("n1").with_id(nul_id_b.to_str() ?? "")) == 0u64
+        assert hub3.publish("alerts", SseEvent.data("a2").with_id("evt-a2\n")) == 0u64
+        assert hub3.publish("news", SseEvent.data("n3")) == 0u64
+        let multi: Vec<str> = ["news", "alerts"]
+        match hub3.subscribe(c1, multi.view_of(), "1") {
+            .Ok { replay } => {
+                assert replay.len() == 2u64
+                assert replay[0u64].id == "evt-a2" && replay[0u64].data == "a2"
+                assert replay[1u64].id == "3" && replay[1u64].data == "n3"
+            }
+            .Rejected => {
+                assert false
+            }
+        }
+        hub3.unsubscribe_conn(c1)
+        match hub3.subscribe(c1, multi.view_of(), "evt-a2") {
+            .Ok { replay } => {
+                assert replay.len() == 1u64 && replay[0u64].data == "n3"
+            }
+            .Rejected => {
+                assert false
+            }
+        }
+    }
+}

@@ -1,5 +1,8 @@
 namespace aortix
 
+priv const MAX_VALIDATION_ISSUES: u64 = 64u64
+priv const MAX_UNTYPED_DEPTH: u64 = 128u64
+
 pub struct PropSpec {
     pub name: str
     pub schema: Schema
@@ -662,13 +665,39 @@ priv fn index_path(base: str, idx: u64) -> str {
     "$base[$idx]"
 }
 
+priv fn push_duplicate_issue(path: str, key: str, mut issues: Vec<ValidationIssue>) {
+    issues.push(ValidationIssue {
+        path: child_path(path, key)
+        message: "duplicate key not allowed"
+    })
+}
+
+// Reports each duplicated key once; sorts large objects so the check stays O(n log n).
 priv fn check_duplicate_keys(val: std.json.Value, path: str, mut issues: Vec<ValidationIssue>) -> bool {
     match val {
         .Object { keys, values: _ } => {
             let found_dup = false
             let n = keys.len()
+            if n > 32u64 {
+                let sorted: Vec<str> = Vec.with_capacity<str>(n)
+                let si: u64 = 0u64
+                while si < n {
+                    sorted.push(keys[si].clone())
+                    si += 1u64
+                }
+                sorted.sort()
+                let i: u64 = 1u64
+                while i < n && issues.len() <= MAX_VALIDATION_ISSUES {
+                    if sorted[i] == sorted[i - 1u64] && (i == 1u64 || sorted[i - 1u64] != sorted[i - 2u64]) {
+                        push_duplicate_issue(path, sorted[i], mut issues)
+                        found_dup = true
+                    }
+                    i += 1u64
+                }
+                return found_dup
+            }
             let i: u64 = 0u64
-            while i < n {
+            while i < n && issues.len() <= MAX_VALIDATION_ISSUES {
                 let k = keys[i]
                 let seen_before = false
                 let p: u64 = 0u64
@@ -683,10 +712,7 @@ priv fn check_duplicate_keys(val: std.json.Value, path: str, mut issues: Vec<Val
                     let j = i + 1u64
                     while j < n {
                         if keys[j] == k {
-                            issues.push(ValidationIssue {
-                                path: child_path(path, k)
-                                message: "duplicate key not allowed"
-                            })
+                            push_duplicate_issue(path, k, mut issues)
                             found_dup = true
                             break
                         }
@@ -698,6 +724,31 @@ priv fn check_duplicate_keys(val: std.json.Value, path: str, mut issues: Vec<Val
             found_dup
         }
         _ => false
+    }
+}
+
+// Duplicate-key check for values no schema describes (`Schema.any()`, undeclared fields, untyped arrays).
+priv fn check_duplicate_keys_deep(val: std.json.Value, path: str, depth: u64, mut issues: Vec<ValidationIssue>) {
+    if depth > MAX_UNTYPED_DEPTH || issues.len() > MAX_VALIDATION_ISSUES {
+        return
+    }
+    match val {
+        .Object { keys, values } => {
+            let _ = check_duplicate_keys(val, path, mut issues)
+            let i: u64 = 0u64
+            while i < values.len() && issues.len() <= MAX_VALIDATION_ISSUES {
+                check_duplicate_keys_deep(values[i], child_path(path, keys[i]), depth + 1u64, mut issues)
+                i += 1u64
+            }
+        }
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() && issues.len() <= MAX_VALIDATION_ISSUES {
+                check_duplicate_keys_deep(items[i], index_path(path, i), depth + 1u64, mut issues)
+                i += 1u64
+            }
+        }
+        _ => ()
     }
 }
 
@@ -1145,6 +1196,9 @@ priv fn validate_rec(
     depth: u64,
     mut issues: Vec<ValidationIssue>,
 ) {
+    if issues.len() > MAX_VALIDATION_ISSUES {
+        return
+    }
     if depth > 32u64 {
         issues.push(ValidationIssue { path: path.clone(), message: "schema nesting depth exceeded" })
         return
@@ -1155,6 +1209,7 @@ priv fn validate_rec(
         }
         match s.kind {
             .Any => { return }
+            .Ref { .. } => ()
             _ => {
                 issues.push(ValidationIssue { path: path.clone(), message: "must not be null" })
                 return
@@ -1164,7 +1219,7 @@ priv fn validate_rec(
 
     match s.kind {
         .Any => {
-            let _ = check_duplicate_keys(val, path, mut issues)
+            check_duplicate_keys_deep(val, path, 0u64, mut issues)
         }
         .Ref { name } => {
             if find_named_schema_idx(components, name) is .Some(idx) {
@@ -1229,17 +1284,19 @@ priv fn validate_rec(
             if max_items is .Some(hi) {
                 if n > hi {
                     issues.push(ValidationIssue { path: path.clone(), message: "must have at most $hi items" })
+                    return
                 }
             }
-            if !item.is_empty() {
-                let elem_schema = item[0u64]
-                let i: u64 = 0u64
-                while i < n {
-                    if val.at_view(i) is .Some(ev) {
-                        validate_rec(elem_schema, ev, index_path(path, i), components, depth + 1u64, mut issues)
+            let i: u64 = 0u64
+            while i < n && issues.len() <= MAX_VALIDATION_ISSUES {
+                if val.at_view(i) is .Some(ev) {
+                    if !item.is_empty() {
+                        validate_rec(item[0u64], ev, index_path(path, i), components, depth + 1u64, mut issues)
+                    } else {
+                        check_duplicate_keys_deep(ev, index_path(path, i), depth + 1u64, mut issues)
                     }
-                    i += 1u64
                 }
+                i += 1u64
             }
         }
         .Object { props, additional_properties } => {
@@ -1249,7 +1306,7 @@ priv fn validate_rec(
             }
             let _ = check_duplicate_keys(val, path, mut issues)
             let pi: u64 = 0u64
-            while pi < props.len() {
+            while pi < props.len() && issues.len() <= MAX_VALIDATION_ISSUES {
                 let p = props[pi]
                 let fp = child_path(path, p.name)
                 if val.get_view(p.name) is .Some(fv) {
@@ -1259,29 +1316,31 @@ priv fn validate_rec(
                 }
                 pi += 1u64
             }
-            if !additional_properties {
-                match val {
-                    .Object { keys, values: _ } => {
-                        let ki: u64 = 0u64
-                        while ki < keys.len() {
-                            let k = keys[ki]
-                            let known = false
-                            let pj: u64 = 0u64
-                            while pj < props.len() {
-                                if props[pj].name == k {
-                                    known = true
-                                    break
-                                }
-                                pj += 1u64
+            match val {
+                .Object { keys, values } => {
+                    let ki: u64 = 0u64
+                    while ki < keys.len() && issues.len() <= MAX_VALIDATION_ISSUES {
+                        let k = keys[ki]
+                        let known = false
+                        let pj: u64 = 0u64
+                        while pj < props.len() {
+                            if props[pj].name == k {
+                                known = true
+                                break
                             }
-                            if !known {
-                                issues.push(ValidationIssue { path: child_path(path, k), message: "unknown field not allowed" })
-                            }
-                            ki += 1u64
+                            pj += 1u64
                         }
+                        if !known {
+                            if !additional_properties {
+                                issues.push(ValidationIssue { path: child_path(path, k), message: "unknown field not allowed" })
+                            } else {
+                                check_duplicate_keys_deep(values[ki], child_path(path, k), depth + 1u64, mut issues)
+                            }
+                        }
+                        ki += 1u64
                     }
-                    _ => ()
                 }
+                _ => ()
             }
         }
     }
@@ -1290,6 +1349,16 @@ priv fn validate_rec(
 pub fn Schema.validate_value_with(s: Schema, val: std.json.Value, components: [NamedSchema]) -> Vec<ValidationIssue> {
     let issues: Vec<ValidationIssue> = []
     validate_rec(s, val, "", components, 0u64, mut issues)
+    if issues.len() > MAX_VALIDATION_ISSUES {
+        let capped: Vec<ValidationIssue> = Vec.with_capacity<ValidationIssue>(MAX_VALIDATION_ISSUES + 1u64)
+        let i: u64 = 0u64
+        while i < MAX_VALIDATION_ISSUES {
+            capped.push(issues[i].clone())
+            i += 1u64
+        }
+        capped.push(ValidationIssue { path: "", message: "too many validation issues; only the first $MAX_VALIDATION_ISSUES are listed" })
+        return capped
+    }
     issues
 }
 
@@ -1636,4 +1705,45 @@ test "schema interrogate regressions: duplicate keys, UTF-8 code points, JSON in
     assert !uri_s.validate_json("\"https://evil.com/<script>\"").is_empty()
     assert !uri_s.validate_json("\"https://example.com/สวัสดี\"").is_empty()
     assert !uri_s.validate_json("\"javascript:alert(1)\"").is_empty()
+}
+
+test "codebase interrogate: nested duplicate keys, nullable $ref target, bounded 422 issues, large-object duplicates" {
+    let any_schema = Schema.object().prop("meta", Schema.any())
+    assert !any_schema.validate_json(r#"{"meta":{"x":{"a":1,"a":2}}}"#).is_empty()
+    assert !any_schema.validate_json(r#"{"meta":[{"a":1,"a":2}]}"#).is_empty()
+    assert any_schema.validate_json(r#"{"meta":{"x":{"a":1,"b":[{"a":2}]}}}"#).is_empty()
+    let loose = Schema.object().optional("id", Schema.integer())
+    assert !loose.validate_json(r#"{"extra":{"a":1,"a":2}}"#).is_empty()
+    assert loose.validate_json(r#"{"extra":{"a":1}}"#).is_empty()
+    assert !Schema.array(Schema.any()).validate_json(r#"[{"k":1,"k":1}]"#).is_empty()
+
+    let comps: Vec<NamedSchema> = []
+    comps.push(NamedSchema { name: "MaybeName", schema: Schema.string().nullable() })
+    comps.push(NamedSchema { name: "Name", schema: Schema.string() })
+    let null_body: [u8] = r#"{"name":null}"#
+    assert Schema.object().prop("name", Schema.ref_name("MaybeName")).validate_bytes_with(null_body, comps.view_of()).is_empty()
+    let strict_ref = Schema.object().prop("name", Schema.ref_name("Name")).validate_bytes_with(null_body, comps.view_of())
+    assert strict_ref.len() == 1u64 && strict_ref[0u64].message == "must not be null"
+
+    let row = Schema.object().prop("id", Schema.integer()).prop("name", Schema.string())
+    let many = "["
+    for i in 0..1000 {
+        if i > 0 {
+            many.push(",")
+        }
+        many.push("{}")
+    }
+    many.push("]")
+    let capped_items = Schema.array(row.clone()).max_items(100u64).validate_json(many)
+    assert capped_items.len() == 1u64 && capped_items[0u64].message == "must have at most 100 items"
+    let capped_issues = Schema.array(row).validate_json(many)
+    assert capped_issues.len() == 65u64 && capped_issues[64u64].message.starts_with("too many validation issues")
+
+    let wide = "{"
+    for i in 0..200 {
+        wide.push("\"k$i\":1,")
+    }
+    wide.push("\"k5\":2,\"k5\":3}")
+    let wide_issues = Schema.any().validate_json(wide)
+    assert wide_issues.len() == 1u64 && wide_issues[0u64].path == "k5"
 }

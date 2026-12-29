@@ -665,13 +665,31 @@ def main() -> None:
             idle_sock.settimeout(2.0)
             idle_sock.sendall(b"GET /plaintext HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
             assert idle_sock.recv(4096).startswith(b"HTTP/1.1 200 OK\r\n")
+            # In-flight request (headers + half body) received before SIGTERM is finished, not dropped
+            body = b'{"message":"bye"}'
+            inflight = socket.create_connection(("127.0.0.1", port), timeout=3.0)
+            inflight.sendall(
+                f"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body[:5]
+            )
+            time.sleep(0.2)
             t0 = time.time()
             pg.terminate()
+            time.sleep(0.3)
+            inflight.sendall(body[5:])
+            r_inflight = b""
+            while True:
+                c = inflight.recv(4096)
+                if not c:
+                    break
+                r_inflight += c
+            inflight.close()
+            assert r_inflight.startswith(b"HTTP/1.1 200 OK\r\n") and b'"echoed":"bye"' in r_inflight, f"In-flight request dropped on {w_cnt}w SIGTERM: {r_inflight!r}"
             rc = pg.wait(timeout=3.0)
             dt = time.time() - t0
             idle_sock.close()
             assert rc == 0, f"Expected graceful exit code 0 for {w_cnt}w SIGTERM, got {rc}"
-            print(f"PASS 11 ({w_cnt}w): graceful SIGTERM shutdown exited rc=0 in {dt:.2f}s with idle keep-alive socket")
+            assert dt < 2.0, f"Shutdown waited {dt:.2f}s after the in-flight request finished"
+            print(f"PASS 11 ({w_cnt}w): graceful SIGTERM finished the in-flight request and exited rc=0 in {dt:.2f}s")
         finally:
             stop_aortix(pg)
 
@@ -712,6 +730,334 @@ def main() -> None:
         finally:
             stop_aortix(pu)
         print("PASS 14: live showcase examples (tasks_api 422/HPP/gzip/SIGTERM + url_shortener %68ome redirect/stats/SIGTERM)")
+
+        # 6. Live v0.3 Chunked Response Streaming & Native SSE Pub/Sub (PASS 15 & PASS 16)
+        def decode_http_chunked(body: bytes) -> tuple[bytes, bool]:
+            out = bytearray()
+            pos = 0
+            n = len(body)
+            while pos < n:
+                crlf = body.find(b"\r\n", pos)
+                if crlf < 0:
+                    return bytes(out), False
+                size = int(body[pos:crlf].split(b";", 1)[0].strip(), 16)
+                pos = crlf + 2
+                if size == 0:
+                    return bytes(out), body[pos : pos + 2] == b"\r\n"
+                if pos + size + 2 > n:
+                    return bytes(out), False
+                out.extend(body[pos : pos + size])
+                assert body[pos + size : pos + size + 2] == b"\r\n", f"Missing chunk CRLF at {pos + size}"
+                pos += size + 2
+            return bytes(out), False
+
+        def recv_until(sock: socket.socket, needle: bytes, timeout: float = 3.0) -> bytes:
+            sock.settimeout(timeout)
+            buf = b""
+            deadline = time.time() + timeout
+            while needle not in buf and time.time() < deadline:
+                try:
+                    c = sock.recv(65536)
+                    if not c:
+                        break
+                    buf += c
+                except socket.timeout:
+                    break
+            return buf
+
+        # PASS 15: Chunked streaming, incremental pull generator, pipelined keep-alive reuse, HTTP/1.0 fallback, HEAD, gzip guard
+        ps15 = start_aortix(18508, 2, "demo")
+        try:
+            # 15a. Pre-chunked NDJSON + keep-alive reuse with follow-up GET on same socket
+            with socket.create_connection(("127.0.0.1", 18508), timeout=2.0) as s:
+                s.sendall(
+                    b"GET /stream/chunks HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip\r\n\r\n"
+                    b"GET /plaintext HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                )
+                data = recv_until(s, b"Hello, World!", timeout=2.0)
+            sep1 = data.find(b"\r\n\r\n")
+            assert sep1 > 0
+            hdr1 = data[:sep1]
+            assert hdr1.startswith(b"HTTP/1.1 200 OK\r\n")
+            assert b"Transfer-Encoding: chunked" in hdr1
+            assert b"Content-Length:" not in hdr1 and b"Content-Encoding:" not in hdr1
+            term_idx = data.find(b"0\r\n\r\n", sep1 + 4)
+            assert term_idx > 0
+            dec1, done1 = decode_http_chunked(data[sep1 + 4 : term_idx + 5])
+            assert done1 and dec1 == b'{"seq":1}\n{"seq":2}\n{"seq":3}\n', f"Bad chunked body: {dec1!r}"
+            second_resp = data[term_idx + 5 :]
+            assert second_resp.startswith(b"HTTP/1.1 200 OK\r\n") and b"Hello, World!" in second_resp
+
+            # 15b. HTTP/1.0 fallback: NO Transfer-Encoding, raw body, Connection: close + EOF
+            r10 = probe(18508, b"GET /stream/chunks HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+            assert r10.startswith(b"HTTP/1.1 200 OK\r\n") and b"Transfer-Encoding:" not in r10
+            assert b"Connection: close\r\n" in r10 and r10.endswith(b'\r\n\r\n{"seq":1}\n{"seq":2}\n{"seq":3}\n<EOF>')
+
+            # 15c. Large incremental pull generator (1200 lines > 1 batch) + pipelined keep-alive follow-up + HEAD
+            with socket.create_connection(("127.0.0.1", 18508), timeout=2.0) as s:
+                s.sendall(
+                    b"GET /stream/pull/1200 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                    b"GET /plaintext HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                )
+                pdata = recv_until(s, b"Hello, World!", timeout=3.0)
+            psep = pdata.find(b"\r\n\r\n")
+            pterm = pdata.find(b"0\r\n\r\n", psep + 4)
+            assert psep > 0 and pterm > 0
+            pdec, pdone = decode_http_chunked(pdata[psep + 4 : pterm + 5])
+            assert pdone and pdec.startswith(b"line-0\n") and pdec.endswith(b"line-1199\n")
+            assert pdec.count(b"\n") == 1200 and b"Hello, World!" in pdata[pterm + 5 :]
+
+            r_phead = probe(18508, b"HEAD /stream/pull/10 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert r_phead.startswith(b"HTTP/1.1 200 OK\r\n") and r_phead.endswith(b"\r\n\r\n<OPEN>")
+
+            # 15d. Generated finite SSE stream
+            rsg = probe(18508, b"GET /stream/sse-gen/3 HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip\r\n\r\n")
+            ssep = rsg.find(b"\r\n\r\n")
+            assert ssep > 0 and b"Content-Type: text/event-stream\r\n" in rsg[:ssep] and b"Content-Encoding:" not in rsg[:ssep]
+            sg_body = rsg[ssep + 4 : -6] if rsg.endswith(b"<OPEN>") else rsg[ssep + 4 : -5]
+            sg_dec, sg_done = decode_http_chunked(sg_body)
+            assert sg_done and b"event: token\nid: 3\ndata: tok-2\n\n" in sg_dec
+            print("PASS 15: live chunked streaming, 1200-chunk pull generator + keep-alive reuse, HTTP/1.0 fallback, HEAD, finite SSE gen")
+
+            # PASS 16a: Live 2-worker SSE pub/sub, Last-Event-ID replay, 1s heartbeat, auth 401, slow-consumer eviction, clean SIGTERM 0\r\n\r\n
+            # Unauthorized /private/events -> 401 (never opens SSE)
+            assert probe(18508, b"GET /private/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").startswith(b"HTTP/1.1 401 ")
+
+            # Open 2 live SSE subscribers on topic "chat" across 2 workers (round-robin puts one on worker 0 and one on worker 1)
+            sub1 = socket.create_connection(("127.0.0.1", 18508), timeout=2.0)
+            sub2 = socket.create_connection(("127.0.0.1", 18508), timeout=2.0)
+            try:
+                sub1.sendall(b"GET /events/chat HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                sub2.sendall(b"GET /events/chat HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                init1 = recv_until(sub1, b"event: connected\ndata: chat\n\n", timeout=2.0)
+                init2 = recv_until(sub2, b"event: connected\ndata: chat\n\n", timeout=2.0)
+                assert b"Content-Type: text/event-stream\r\n" in init1 and b"retry: 1500\n\n" in init1
+                assert b"event: connected\ndata: chat\n\n" in init2
+
+                # Publish 2 live events over separate HTTP requests (hitting different workers!)
+                for msg in [b"hello-w1", b"hello-w2"]:
+                    rpub = probe(
+                        18508,
+                        f"POST /events/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {len(msg)}\r\n\r\n".encode() + msg,
+                    )
+                    assert rpub.startswith(b"HTTP/1.1 202 ")
+
+                got1 = recv_until(sub1, b"hello-w2", timeout=2.0)
+                got2 = recv_until(sub2, b"hello-w2", timeout=2.0)
+                assert b"data: hello-w1\n\n" in got1 and b"data: hello-w2\n\n" in got1, f"sub1 missed cross-worker events: {got1!r}"
+                assert b"data: hello-w1\n\n" in got2 and b"data: hello-w2\n\n" in got2, f"sub2 missed cross-worker events: {got2!r}"
+
+                # Heartbeat (: keepalive\n\n) arrives within ~2.5s when stream is quiet (demo sets sse_heartbeat_sec=1)
+                hb = recv_until(sub1, b": keepalive\n\n", timeout=2.8)
+                assert b": keepalive\n\n" in hb, f"Missing SSE heartbeat: {hb!r}"
+
+                # Extract id of first event and verify Last-Event-ID replay on a fresh subscriber
+                m_id = re.search(rb"id: (\d+)\ndata: hello-w1\n\n", got1)
+                assert m_id, f"Missing monotonic id in SSE event: {got1!r}"
+                first_id = m_id.group(1)
+                sub_rep = socket.create_connection(("127.0.0.1", 18508), timeout=2.0)
+                try:
+                    sub_rep.sendall(
+                        b"GET /events/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nLast-Event-ID: " + first_id + b"\r\n\r\n"
+                    )
+                    rep_data = recv_until(sub_rep, b"hello-w2", timeout=2.0)
+                    assert b"data: hello-w2\n\n" in rep_data and b"hello-w1" not in rep_data, f"Bad Last-Event-ID replay: {rep_data!r}"
+                finally:
+                    sub_rep.close()
+
+                # Slow-consumer backpressure eviction (demo sets max_sse_write_buf=16384):
+                # open subscriber with tiny SO_RCVBUF and never read; flood > 1 MiB -> server evicts slow socket cleanly
+                slow_s = socket.socket()
+                slow_s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                slow_s.connect(("127.0.0.1", 18508))
+                try:
+                    slow_s.sendall(b"GET /events/flood HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                    time.sleep(0.1)
+                    chunk_payload = b"X" * 4096
+                    flood_req = f"POST /events/flood HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {len(chunk_payload)}\r\n\r\n".encode() + chunk_payload
+                    with socket.create_connection(("127.0.0.1", 18508), timeout=2.0) as pub_s:
+                        pub_s.settimeout(2.0)
+                        for _ in range(180):
+                            pub_s.sendall(flood_req)
+                            assert pub_s.recv(4096).startswith(b"HTTP/1.1 202 ")
+                    # Drain slow_s kernel buffer and verify server closed it cleanly (EOF)
+                    slow_s.settimeout(1.5)
+                    got_eof = False
+                    while True:
+                        try:
+                            d = slow_s.recv(65536)
+                            if not d:
+                                got_eof = True
+                                break
+                        except OSError:
+                            got_eof = True
+                            break
+                    assert got_eof, "Slow SSE consumer was not evicted by backpressure cap"
+                finally:
+                    slow_s.close()
+
+                # Graceful SIGTERM on 2-worker server with active open SSE streams sends clean 0\r\n\r\n and exits rc=0
+                t_sig = time.time()
+                ps15.terminate()
+                tail1 = b""
+                sub1.settimeout(2.5)
+                while True:
+                    c = sub1.recv(4096)
+                    if not c:
+                        break
+                    tail1 += c
+                rc15 = ps15.wait(timeout=3.0)
+                assert rc15 == 0, f"Expected rc=0 on 2w SIGTERM with open SSE, got {rc15}"
+                assert tail1.endswith(b"0\r\n\r\n"), f"Expected clean RFC 9112 chunk terminator on SSE SIGTERM, got {tail1!r}"
+                assert (time.time() - t_sig) < 2.5
+            finally:
+                sub1.close()
+                sub2.close()
+        finally:
+            stop_aortix(ps15)
+
+        # PASS 16b: Live showcase example aortix_live_events (1-worker + background fork ticker + OpenAPI SSE + clean SIGTERM 0\r\n\r\n)
+        live_bin = resolve_example_bin("AORTIX_LIVE_EVENTS_BIN", "/tmp/aortix_live_events", "aortix_live_events.main", ex_tmp)
+        pl = start_cmd([live_bin, "127.0.0.1:18509", "120"], 18509)
+        try:
+            r_loa = probe(18509, b"GET /openapi.json HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            r_ldocs = probe(18509, b"GET /docs HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            validate_openapi_31_and_scalar(r_loa, r_ldocs)
+            assert b"text/event-stream" in r_loa
+
+            # Subscribe to background-ticker topic "ticks" and receive live events pushed from forked Blood task
+            st_sock = socket.create_connection(("127.0.0.1", 18509), timeout=2.0)
+            try:
+                st_sock.sendall(b"GET /api/rooms/ticks/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                tdata = recv_until(st_sock, b"event: tick\n", timeout=2.5)
+                assert b"event: connected\ndata: ticks\n\n" in tdata and b"event: tick\n" in tdata, f"Background ticker missing: {tdata!r}"
+
+                # Verify /api/rooms/ticks/stats reports subscribers=1
+                rst = probe(18509, b"GET /api/rooms/ticks/stats HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                assert b'"subscribers":1' in rst, f"Expected 1 live subscriber: {rst!r}"
+
+                # Graceful SIGTERM closes open SSE stream with 0\r\n\r\n and joins background fork cleanly (rc=0)
+                pl.terminate()
+                ttail = b""
+                st_sock.settimeout(2.5)
+                while True:
+                    c = st_sock.recv(4096)
+                    if not c:
+                        break
+                    ttail += c
+                assert ttail.endswith(b"0\r\n\r\n"), f"Expected clean 0\\r\\n\\r\\n on 1w SIGTERM, got {ttail!r}"
+                assert pl.wait(timeout=3.0) == 0
+            finally:
+                st_sock.close()
+        finally:
+            stop_aortix(pl)
+        print("PASS 16: live SSE 2w cross-worker pub/sub, Last-Event-ID replay, heartbeat, slow-consumer eviction, clean SIGTERM 0\\r\\n\\r\\n, and live_events background fork ticker")
+
+        # PASS 17: v0.3 interrogate hardening — newline-bomb protection, SSE SHUT_WR clean 0\r\n\r\n + zero replay drop,
+        # HTTP/1.0/close pipelining isolation, chunked POST->SSE, and mid-stream pull SIGTERM clean termination
+        ps17 = start_aortix(18510, 2, "demo")
+        try:
+            # 17a. Single valid 40KB newline-only POST (202 Accepted) does not kill healthy SSE subscribers
+            sub_h = socket.create_connection(("127.0.0.1", 18510), timeout=2.0)
+            try:
+                sub_h.sendall(b"GET /events/bomb HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                init_h = recv_until(sub_h, b"event: connected\ndata: bomb\n\n", timeout=2.0)
+                assert b"event: connected\ndata: bomb\n\n" in init_h
+                with socket.create_connection(("127.0.0.1", 18510), timeout=2.0) as pub_h:
+                    pub_h.settimeout(2.0)
+                    nl40 = b"\n" * 40000
+                    pub_h.sendall(
+                        f"POST /events/bomb HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {len(nl40)}\r\n\r\n".encode()
+                        + nl40
+                    )
+                    r_bomb = pub_h.recv(4096)
+                    assert r_bomb.startswith(b"HTTP/1.1 202 Accepted\r\n"), f"Expected 202 Accepted, got {r_bomb!r}"
+                    pub_h.sendall(b"POST /events/bomb HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 11\r\n\r\nstill-alive")
+                    assert pub_h.recv(4096).startswith(b"HTTP/1.1 202 Accepted\r\n")
+                got_h = recv_until(sub_h, b"data: still-alive\n\n", timeout=2.0)
+                assert b"data: still-alive\n\n" in got_h, f"Healthy subscriber killed by newline bomb: {got_h!r}"
+            finally:
+                sub_h.close()
+
+            # 17b. HTTP/1.1 SSE + SHUT_WR half-close drains all queued Last-Event-ID replay events and terminates with 0\r\n\r\n
+            with socket.create_connection(("127.0.0.1", 18510), timeout=2.0) as pub_r:
+                pub_r.settimeout(2.0)
+                pub_r.sendall(b"POST /events/half HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 6\r\n\r\nanchor")
+                assert pub_r.recv(4096).startswith(b"HTTP/1.1 202 Accepted\r\n")
+                chunk1k = b"H" * 1000
+                r1k = f"POST /events/half HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {len(chunk1k)}\r\n\r\n".encode() + chunk1k
+                for _ in range(10):
+                    pub_r.sendall(r1k)
+                    assert pub_r.recv(4096).startswith(b"HTTP/1.1 202 Accepted\r\n")
+            sub_anchor = socket.create_connection(("127.0.0.1", 18510), timeout=2.0)
+            try:
+                sub_anchor.sendall(b"GET /events/half HTTP/1.1\r\nHost: 127.0.0.1\r\nLast-Event-ID: 2\r\n\r\n")
+                sub_anchor.shutdown(socket.SHUT_WR)
+                sub_anchor.settimeout(2.0)
+                hdata = b""
+                while True:
+                    c = sub_anchor.recv(65536)
+                    if not c:
+                        break
+                    hdata += c
+            finally:
+                sub_anchor.close()
+            assert hdata.endswith(b"0\r\n\r\n"), f"SSE SHUT_WR missing 0\\r\\n\\r\\n: {hdata[-40:]!r}"
+            ev_cnt = hdata.count(b"event: message\n")
+            assert ev_cnt == 10, f"SSE SHUT_WR dropped replay events: count={ev_cnt}"
+
+            # 17c. HTTP/1.0 pull + Connection: keep-alive + pipeline closes after stream; chunked POST -> live SSE
+            with socket.create_connection(("127.0.0.1", 18510), timeout=2.0) as s10:
+                s10.sendall(
+                    b"GET /stream/pull/10 HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
+                    b"GET /plaintext HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                )
+                s10.settimeout(1.5)
+                d10 = b""
+                while True:
+                    c = s10.recv(4096)
+                    if not c:
+                        break
+                    d10 += c
+            assert b"Transfer-Encoding:" not in d10 and b"Connection: close\r\n" in d10 and b"Hello, World!" not in d10
+
+            sub_cp = socket.create_connection(("127.0.0.1", 18510), timeout=2.0)
+            try:
+                sub_cp.sendall(b"GET /events/chkpub HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip\r\n\r\n")
+                init_cp = recv_until(sub_cp, b"event: connected", timeout=2.0)
+                assert b"Content-Encoding:" not in init_cp
+                with socket.create_connection(("127.0.0.1", 18510), timeout=2.0) as pub_cp:
+                    pub_cp.sendall(
+                        b"POST /events/chkpub HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+                        b"5\r\nchunk\r\n6\r\n-hello\r\n0\r\n\r\n"
+                    )
+                    assert pub_cp.recv(4096).startswith(b"HTTP/1.1 202 Accepted\r\n")
+                got_cp = recv_until(sub_cp, b"data: chunk-hello\n\n", timeout=2.0)
+                assert b"data: chunk-hello\n\n" in got_cp
+            finally:
+                sub_cp.close()
+
+            # 17d. Mid-stream paused pull generator + SIGTERM sends clean 0\r\n\r\n and exits rc=0
+            s_pull = socket.socket()
+            s_pull.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            s_pull.connect(("127.0.0.1", 18510))
+            try:
+                s_pull.sendall(b"GET /stream/pull/4000 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                tail_p = s_pull.recv(128)
+                ps17.terminate()
+                s_pull.settimeout(2.5)
+                while True:
+                    c = s_pull.recv(65536)
+                    if not c:
+                        break
+                    tail_p += c
+                assert ps17.wait(timeout=3.0) == 0
+                assert tail_p.endswith(b"0\r\n\r\n"), f"Pull mid-stream SIGTERM missing 0\\r\\n\\r\\n: {tail_p[-40:]!r}"
+            finally:
+                s_pull.close()
+        finally:
+            stop_aortix(ps17)
+        print("PASS 17: v0.3 interrogate hardening (newline-bomb survival, SSE SHUT_WR 0\\r\\n\\r\\n + replay integrity, HTTP/1.0 isolation, chunked POST->SSE, pull SIGTERM)")
     finally:
         shutil.rmtree(ex_tmp, ignore_errors=True)
 

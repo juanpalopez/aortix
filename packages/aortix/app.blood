@@ -11,6 +11,8 @@ pub struct AppConfig {
     pub idle_timeout_sec: i64 = 60i64
     pub header_timeout_sec: i64 = 10i64
     pub shutdown_timeout_sec: i64 = 5i64
+    pub sse_heartbeat_sec: i64 = 15i64
+    pub max_sse_write_buf: u64 = 262144u64
     pub access_log: bool = false
 }
 
@@ -62,6 +64,7 @@ pub struct ErrorTemplates {
     pub payload_too_large: StaticTemplate
     pub headers_too_large: StaticTemplate
     pub internal_error: StaticTemplate
+    pub service_unavailable: StaticTemplate
 }
 
 pub fn make_error_templates_with_headers(server_name: str, defaults: [DefaultHeader]) -> ErrorTemplates {
@@ -74,6 +77,7 @@ pub fn make_error_templates_with_headers(server_name: str, defaults: [DefaultHea
         payload_too_large: build_static_template_with_headers(413u16, safe_name, "text/plain", extra, "Payload Too Large")
         headers_too_large: build_static_template_with_headers(431u16, safe_name, "text/plain", extra, "Request Header Fields Too Large")
         internal_error: build_static_template_with_headers(500u16, safe_name, "text/plain", extra, "Internal Server Error")
+        service_unavailable: build_static_template_with_headers(503u16, safe_name, "text/plain", extra, "Service Unavailable")
     }
 }
 
@@ -89,6 +93,7 @@ pub fn ErrorTemplates.stamp_date(mut e: ErrorTemplates, date29: [u8]) {
     e.payload_too_large.stamp_date(date29)
     e.headers_too_large.stamp_date(date29)
     e.internal_error.stamp_date(date29)
+    e.service_unavailable.stamp_date(date29)
 }
 
 pub struct BodyValidator {
@@ -601,7 +606,13 @@ pub fn App.host_delete<S>(move app: App<S>, path: str, tag: u64) -> App<S> {
 
 pub fn App.group<S>(move app: App<S>, prefix: str, setup: (move App<S>) -> App<S>) -> App<S> {
     let saved = app.prefix.clone()
-    app.prefix = join_route_path(saved, prefix)
+    let joined = join_route_path(saved, prefix)
+    if !joined.is_empty() && !joined.starts_with("/") {
+        let rooted = "/"
+        rooted.push(joined)
+        joined = rooted
+    }
+    app.prefix = joined
     let next = setup(move app)
     next.prefix = saved
     next
@@ -611,39 +622,79 @@ pub fn App.plugin<S>(move app: App<S>, setup: (move App<S>) -> App<S>) -> App<S>
     setup(move app)
 }
 
+// Canonical `/seg/seg` form, segmented exactly like `Router` patterns.
 priv fn normalize_group_prefix(prefix: str) -> str {
-    if prefix.is_empty() {
-        return ""
-    }
     let b: [u8] = prefix
-    let end = b.len()
-    while end > 1u64 && b[end - 1u64] == 47u8 {
-        end -= 1u64
+    let out = ""
+    let i: u64 = 0u64
+    while i < b.len() {
+        while i < b.len() && b[i] == 47u8 {
+            i += 1u64
+        }
+        if i >= b.len() {
+            break
+        }
+        let seg_start = i
+        while i < b.len() && b[i] != 47u8 {
+            i += 1u64
+        }
+        out.push("/")
+        out.push(std.text.from_utf8_slice(b[seg_start..i]) ?? "")
     }
-    if end == 1u64 && b[0u64] == 47u8 {
-        return ""
-    }
-    std.text.from_utf8_slice(b[0u64..end]) ?? ""
+    out
 }
 
+// Mirrors `match_pattern`: `:name` matches one non-empty segment, `*` matches the rest.
 priv fn path_matches_prefix_bytes(raw: [u8], path: Span, prefix: str) -> bool {
     if prefix.is_empty() {
         return true
     }
     let pb: [u8] = prefix
     let plen = pb.len()
-    let rlen = path.end - path.start
-    if rlen < plen {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < plen {
-        if raw[path.start + i] != pb[i] {
+    let end = path.end
+    let i = path.start
+    let p: u64 = 0u64
+    while p < plen {
+        while p < plen && pb[p] == 47u8 {
+            p += 1u64
+        }
+        if p >= plen {
+            break
+        }
+        let seg_start = p
+        while p < plen && pb[p] != 47u8 {
+            p += 1u64
+        }
+        if i >= end || raw[i] != 47u8 {
             return false
         }
         i += 1u64
+        if pb[seg_start] == 42u8 {
+            return true
+        }
+        if i >= end || raw[i] == 47u8 {
+            return false
+        }
+        let s_start = i
+        while i < end && raw[i] != 47u8 {
+            i += 1u64
+        }
+        let is_param = pb[seg_start] == 58u8 && p > seg_start + 1u64
+        if !is_param {
+            let seg_len = p - seg_start
+            if i - s_start != seg_len {
+                return false
+            }
+            let k: u64 = 0u64
+            while k < seg_len {
+                if raw[s_start + k] != pb[seg_start + k] {
+                    return false
+                }
+                k += 1u64
+            }
+        }
     }
-    rlen == plen || raw[path.start + plen] == 47u8
+    i == end || raw[i] == 47u8
 }
 
 priv fn path_matches_prefix(path: str, prefix: str) -> bool {
@@ -1021,6 +1072,130 @@ priv fn build_allow_value(mask: u8) -> str {
     out.to_str() ?? ""
 }
 
+@inline(never)
+priv fn write_res_wire_streaming(
+    mut res: Res,
+    ok_text_prefix: [u8],
+    ok_json_prefix: [u8],
+    server_name: str,
+    date29: [u8],
+    keep_alive: bool,
+    is_head: bool,
+    is_http11: bool,
+    mut ctx_scratch: CtxScratch,
+    mut out: std.bytes.Bytes,
+) {
+    if !is_head && res.status >= 200u16 && res.status < 400u16 && !res.sse_publishes.is_empty() {
+        let pubs = std.mem.replace(mut res.sse_publishes, [])
+        let pi: u64 = 0u64
+        while pi < pubs.len() {
+            ctx_scratch.pending_publishes.push(pubs[pi].clone())
+            pi += 1u64
+        }
+    }
+    if !res.is_streaming_body() {
+        write_res_wire_fast(
+            mut out,
+            res,
+            ok_text_prefix,
+            ok_json_prefix,
+            server_name,
+            date29,
+            keep_alive,
+            is_head,
+        )
+        return
+    }
+    let omit_body = is_head || res.status == 204u16 || res.status == 304u16 || (res.status >= 100u16 && res.status < 200u16)
+    let omit_framing = res.status == 204u16 || res.status == 304u16 || (res.status >= 100u16 && res.status < 200u16)
+    match res.body {
+        .Chunked { chunks } => {
+            let use_chunked = is_http11 && !omit_framing
+            let force_close = !is_http11
+            write_stream_head(mut out, res, server_name, date29, use_chunked, force_close, keep_alive, omit_framing)
+            if force_close {
+                ctx_scratch.force_close_conn = true
+            }
+            if !omit_body {
+                let ci: u64 = 0u64
+                while ci < chunks.len() {
+                    if use_chunked {
+                        write_chunk_frame(mut out, chunks[ci].view_of())
+                    } else {
+                        out.push_bytes(chunks[ci].view_of())
+                    }
+                    ci += 1u64
+                }
+                if use_chunked {
+                    write_chunk_terminator(mut out)
+                }
+            }
+        }
+        .Stream { pull } => {
+            let use_chunked = is_http11 && !omit_framing
+            let force_close = !is_http11
+            write_stream_head(mut out, res, server_name, date29, use_chunked, force_close, keep_alive, omit_framing)
+            if omit_body {
+                if force_close {
+                    ctx_scratch.force_close_conn = true
+                }
+            } else {
+                ctx_scratch.pending_stream = .Some(.Pull {
+                    pull: StreamPull {
+                        ctx: StreamCtx { step: pull.ctx.step, tag: pull.ctx.tag, seed: pull.ctx.seed.clone() }
+                        next: pull.next
+                        max_chunks: pull.max_chunks
+                    }
+                    chunked: use_chunked
+                    close_after: force_close || !keep_alive
+                })
+            }
+        }
+        .Sse { spec } => {
+            if res.status != 200u16 {
+                res.body = .Text { text: "" }
+                write_res_wire(mut out, res, server_name, date29, keep_alive, is_head)
+                return
+            }
+            if is_head {
+                write_stream_head(mut out, res, server_name, date29, is_http11, true, false, false)
+                ctx_scratch.force_close_conn = true
+                return
+            }
+            if spec.topics.is_empty() && !spec.keep_open {
+                write_stream_head(mut out, res, server_name, date29, is_http11, true, false, false)
+                let ev_buf = std.bytes.Bytes.with_capacity(256u64)
+                if spec.retry_ms is .Some(ms) {
+                    write_sse_retry_wire(mut out, ms, is_http11, mut ev_buf)
+                }
+                let ei: u64 = 0u64
+                while ei < spec.initial_events.len() {
+                    write_sse_event_wire(mut out, spec.initial_events[ei], is_http11, mut ev_buf)
+                    ei += 1u64
+                }
+                if is_http11 {
+                    write_chunk_terminator(mut out)
+                }
+                ctx_scratch.force_close_conn = true
+                return
+            }
+            let head = std.bytes.Bytes.with_capacity(256u64)
+            write_stream_head(mut head, res, server_name, date29, is_http11, true, false, false)
+            let reject = std.bytes.Bytes.with_capacity(256u64)
+            write_sse_reject_503(mut reject, res, server_name, date29)
+            ctx_scratch.pending_stream = .Some(.Sse {
+                head_bytes: move head
+                reject_bytes: move reject
+                spec: spec.clone()
+                chunked: is_http11
+            })
+        }
+        _ => {
+            write_res_wire(mut out, res, server_name, date29, keep_alive, is_head)
+        }
+    }
+}
+
 priv fn finish_res<S>(
     app: App<S>,
     ctx: Ctx<S>,
@@ -1028,6 +1203,7 @@ priv fn finish_res<S>(
     d29: [u8],
     keep_alive: bool,
     is_head: bool,
+    is_http11: bool,
     mut ctx_scratch: CtxScratch,
     mut out: std.bytes.Bytes,
 ) needs { std.sys.Fs, AccessLogger } {
@@ -1054,16 +1230,46 @@ priv fn finish_res<S>(
         let ok_gz = !hb.is_empty() && accepts_gzip_in_headers(hb, Span { start: 0u64, end: hb.len() })
         apply_gzip_compression_resolved(ccfg, ok_gz, file_304, mut res, mut ctx_scratch)
     }
-    write_res_wire_fast(
-        mut out,
-        res,
-        app.ok_text_prefix.view_of(),
-        app.ok_json_prefix.view_of(),
-        app.config.server_name,
-        d29,
-        keep_alive,
-        is_head,
-    )
+    if res.needs_slow_finish() {
+        write_res_wire_streaming(
+            mut res,
+            app.ok_text_prefix.view_of(),
+            app.ok_json_prefix.view_of(),
+            app.config.server_name,
+            d29,
+            keep_alive,
+            is_head,
+            is_http11,
+            mut ctx_scratch,
+            mut out,
+        )
+        let defer_log = match ctx_scratch.pending_stream {
+            .Some(.Sse { .. }) => true
+            _ => false
+        }
+        if defer_log {
+            if app.config.access_log {
+                ctx_scratch.pending_sse_log = PendingSseLog {
+                    enabled: true
+                    method: ctx.method
+                    path: ctx.path.clone()
+                    started_ns: ctx.started_ns
+                }
+            }
+            return
+        }
+    } else {
+        write_res_wire_fast(
+            mut out,
+            res,
+            app.ok_text_prefix.view_of(),
+            app.ok_json_prefix.view_of(),
+            app.config.server_name,
+            d29,
+            keep_alive,
+            is_head,
+        )
+    }
     if app.config.access_log {
         AccessLogger.log(LogEntry {
             method: ctx.method
@@ -1080,6 +1286,7 @@ priv fn run_before<S>(
     d29: [u8],
     keep_alive: bool,
     is_head: bool,
+    is_http11: bool,
     mut ctx_scratch: CtxScratch,
     mut out: std.bytes.Bytes,
 ) -> bool needs { std.sys.Fs, AccessLogger } {
@@ -1093,7 +1300,7 @@ priv fn run_before<S>(
                 .Next => ()
                 .Respond { res } => {
                     let r = res.clone()
-                    finish_res(app, ctx, mut r, d29, keep_alive, is_head, mut ctx_scratch, mut out)
+                    finish_res(app, ctx, mut r, d29, keep_alive, is_head, is_http11, mut ctx_scratch, mut out)
                     return true
                 }
             }
@@ -1175,12 +1382,32 @@ pub fn App.dispatch_into_with_scratch<S: std.Clone + std.Storable>(
 }
 
 @inline(never)
-priv fn resolve_dynamic_file<S>(
-    mut res: Res,
-    max_file_bytes: u64,
+priv fn finish_dynamic_special<S>(
+    app: App<S>,
     ctx: Ctx<S>,
+    mut res: Res,
+    d29: [u8],
+    keep_alive: bool,
+    is_head: bool,
+    is_http11: bool,
+    mut ctx_scratch: CtxScratch,
+    mut out: std.bytes.Bytes,
 ) needs { std.sys.Fs } {
-    resolve_file_body_conditional(mut res, max_file_bytes, ctx.method, ctx.header("if-none-match"))
+    if res.is_file() {
+        resolve_file_body_conditional(mut res, app.config.max_static_file_bytes, ctx.method, ctx.header("if-none-match"))
+    }
+    write_res_wire_streaming(
+        mut res,
+        app.ok_text_prefix.view_of(),
+        app.ok_json_prefix.view_of(),
+        app.config.server_name,
+        d29,
+        keep_alive,
+        is_head,
+        is_http11,
+        mut ctx_scratch,
+        mut out,
+    )
 }
 
 priv fn write_openapi_builtin_tpl<S>(
@@ -1277,11 +1504,11 @@ priv fn try_dispatch_openapi_builtin<S: std.Clone + std.Storable>(
             let empty_params: Vec<ParamSpan> = []
             let hc = build_host_ctx(req, raw, empty_params.view_of(), app.date_cache.cached_sec, started_ns)
             let ctx = ctx_from_host(move hc, app.state.clone())
-            if run_before(app, mut ctx, d29, req.keep_alive, is_head, mut ctx_scratch, mut out) {
+            if run_before(app, mut ctx, d29, req.keep_alive, is_head, req.is_http11, mut ctx_scratch, mut out) {
                 return true
             }
             let res = status_text(405u16, "Method Not Allowed").with_header("Allow", "GET, HEAD")
-            finish_res(app, ctx, mut res, d29, req.keep_alive, is_head, mut ctx_scratch, mut out)
+            finish_res(app, ctx, mut res, d29, req.keep_alive, is_head, req.is_http11, mut ctx_scratch, mut out)
         } else {
             write_405(mut out, app.config.server_name, d29, 1u8, req.keep_alive, is_head)
         }
@@ -1294,7 +1521,7 @@ priv fn try_dispatch_openapi_builtin<S: std.Clone + std.Storable>(
     let empty_params: Vec<ParamSpan> = []
     let hc = build_host_ctx(req, raw, empty_params.view_of(), app.date_cache.cached_sec, started_ns)
     let ctx = ctx_from_host(move hc, app.state.clone())
-    if run_before(app, mut ctx, d29, req.keep_alive, is_head, mut ctx_scratch, mut out) {
+    if run_before(app, mut ctx, d29, req.keep_alive, is_head, req.is_http11, mut ctx_scratch, mut out) {
         return true
     }
     if !any_after_matches(app, ctx.path) && app.cors.is_none() && !app.config.access_log {
@@ -1308,6 +1535,7 @@ priv fn try_dispatch_openapi_builtin<S: std.Clone + std.Storable>(
                 content_type: tpl.content_type.clone()
                 body: .Text { text: tpl.body_text.clone() }
                 headers: []
+                sse_publishes: []
             }
             .None => not_found("Not Found")
         }
@@ -1318,11 +1546,12 @@ priv fn try_dispatch_openapi_builtin<S: std.Clone + std.Storable>(
                 content_type: tpl.content_type.clone()
                 body: .Text { text: tpl.body_text.clone() }
                 headers: []
+                sse_publishes: []
             }
             .None => not_found("Not Found")
         }
     }
-    finish_res(app, ctx, mut res, d29, req.keep_alive, is_head, mut ctx_scratch, mut out)
+    finish_res(app, ctx, mut res, d29, req.keep_alive, is_head, req.is_http11, mut ctx_scratch, mut out)
     true
 }
 
@@ -1363,13 +1592,15 @@ pub fn App.dispatch_slow<S: std.Clone + std.Storable>(
                                 param_buf.view_of(),
                                 app.route_paths[route_id],
                                 app.date_cache.cached_sec,
-                                0u64,
+                                std.perf.now_ns(),
                                 mut ctx_scratch,
                                 app.state.clone(),
                             )
                             let res = handler(ctx)
-                            if res.is_file() {
-                                resolve_dynamic_file(mut res, app.config.max_static_file_bytes, ctx)
+                            if res.needs_slow_finish() {
+                                finish_dynamic_special(app, ctx, mut res, d29, req.keep_alive, effective_head, req.is_http11, mut ctx_scratch, mut out)
+                                reclaim_ctx_scratch(mut ctx, mut ctx_scratch)
+                                return
                             }
                             write_res_wire_fast(
                                 mut out,
@@ -1508,7 +1739,7 @@ priv fn App.dispatch_cold<S: std.Clone + std.Storable>(
 ) needs { HostHandler, std.sys.Fs, AccessLogger } {
     let is_head = req.method == .Head
     let d29 = app.date_cache.bytes.view_of()
-    let started_ns = if app.config.access_log { std.perf.now_ns() } else { 0u64 }
+    let started_ns = std.perf.now_ns()
     let has_scoped = !app.before_hooks.is_empty() || !app.after_hooks.is_empty()
     let route_has_hooks = (has_scoped && any_hook_matches_bytes(app, raw, req.path))
         || app.cors.is_some()
@@ -1534,7 +1765,7 @@ priv fn App.dispatch_cold<S: std.Clone + std.Storable>(
                     }
                     let hc = build_host_ctx(req, raw, param_buf.view_of(), app.date_cache.cached_sec, started_ns)
                     let ctx = ctx_from_host(move hc, app.state.clone())
-                    if run_before(app, mut ctx, d29, req.keep_alive, effective_head, mut ctx_scratch, mut out) {
+                    if run_before(app, mut ctx, d29, req.keep_alive, effective_head, req.is_http11, mut ctx_scratch, mut out) {
                         return
                     }
                     if needs_val {
@@ -1542,7 +1773,7 @@ priv fn App.dispatch_cold<S: std.Clone + std.Storable>(
                             let issues = validate_route_request(rv, ctx, effective_head, app.named_schemas.view_of())
                             if !issues.is_empty() {
                                 let vres = validation_error_res(move issues)
-                                finish_res(app, ctx, mut vres, d29, req.keep_alive, effective_head, mut ctx_scratch, mut out)
+                                finish_res(app, ctx, mut vres, d29, req.keep_alive, effective_head, req.is_http11, mut ctx_scratch, mut out)
                                 return
                             }
                         }
@@ -1557,13 +1788,14 @@ priv fn App.dispatch_cold<S: std.Clone + std.Storable>(
                         content_type: tpl.content_type.clone()
                         body: .Text { text: tpl.body_text.clone() }
                         headers: []
+                        sse_publishes: []
                     }
-                    finish_res(app, ctx, mut res, d29, req.keep_alive, effective_head, mut ctx_scratch, mut out)
+                    finish_res(app, ctx, mut res, d29, req.keep_alive, effective_head, req.is_http11, mut ctx_scratch, mut out)
                 }
                 .Dynamic { handler } => {
                     let hc = build_host_ctx(req, raw, param_buf.view_of(), app.date_cache.cached_sec, started_ns)
                     let ctx = ctx_from_host(move hc, app.state.clone())
-                    if run_before(app, mut ctx, d29, req.keep_alive, effective_head, mut ctx_scratch, mut out) {
+                    if run_before(app, mut ctx, d29, req.keep_alive, effective_head, req.is_http11, mut ctx_scratch, mut out) {
                         return
                     }
                     if app.has_route_validators && route_id < app.route_validators.len() {
@@ -1571,18 +1803,18 @@ priv fn App.dispatch_cold<S: std.Clone + std.Storable>(
                             let issues = validate_route_request(rv, ctx, effective_head, app.named_schemas.view_of())
                             if !issues.is_empty() {
                                 let vres = validation_error_res(move issues)
-                                finish_res(app, ctx, mut vres, d29, req.keep_alive, effective_head, mut ctx_scratch, mut out)
+                                finish_res(app, ctx, mut vres, d29, req.keep_alive, effective_head, req.is_http11, mut ctx_scratch, mut out)
                                 return
                             }
                         }
                     }
                     let res = handler(ctx)
-                    finish_res(app, ctx, mut res, d29, req.keep_alive, effective_head, mut ctx_scratch, mut out)
+                    finish_res(app, ctx, mut res, d29, req.keep_alive, effective_head, req.is_http11, mut ctx_scratch, mut out)
                 }
                 .Host { tag } => {
                     let hc = build_host_ctx(req, raw, param_buf.view_of(), app.date_cache.cached_sec, started_ns)
                     let ctx = ctx_from_host(move hc, app.state.clone())
-                    if run_before(app, mut ctx, d29, req.keep_alive, effective_head, mut ctx_scratch, mut out) {
+                    if run_before(app, mut ctx, d29, req.keep_alive, effective_head, req.is_http11, mut ctx_scratch, mut out) {
                         return
                     }
                     if app.has_route_validators && route_id < app.route_validators.len() {
@@ -1590,7 +1822,7 @@ priv fn App.dispatch_cold<S: std.Clone + std.Storable>(
                             let issues = validate_route_request(rv, ctx, effective_head, app.named_schemas.view_of())
                             if !issues.is_empty() {
                                 let vres = validation_error_res(move issues)
-                                finish_res(app, ctx, mut vres, d29, req.keep_alive, effective_head, mut ctx_scratch, mut out)
+                                finish_res(app, ctx, mut vres, d29, req.keep_alive, effective_head, req.is_http11, mut ctx_scratch, mut out)
                                 return
                             }
                         }
@@ -1599,15 +1831,15 @@ priv fn App.dispatch_cold<S: std.Clone + std.Storable>(
                     match try HostHandler.handle(tag, hctx) {
                         .Ok(r) => {
                             let res = r
-                            finish_res(app, ctx, mut res, d29, req.keep_alive, effective_head, mut ctx_scratch, mut out)
+                            finish_res(app, ctx, mut res, d29, req.keep_alive, effective_head, req.is_http11, mut ctx_scratch, mut out)
                         }
                         .Err(e) => {
                             if app.error_handler is .Some(eh) {
                                 let res = eh(ctx, e)
-                                finish_res(app, ctx, mut res, d29, req.keep_alive, effective_head, mut ctx_scratch, mut out)
+                                finish_res(app, ctx, mut res, d29, req.keep_alive, effective_head, req.is_http11, mut ctx_scratch, mut out)
                             } else {
                                 let res = e.into_res()
-                                finish_res(app, ctx, mut res, d29, req.keep_alive, effective_head, mut ctx_scratch, mut out)
+                                finish_res(app, ctx, mut res, d29, req.keep_alive, effective_head, req.is_http11, mut ctx_scratch, mut out)
                             }
                         }
                     }
@@ -1615,12 +1847,12 @@ priv fn App.dispatch_cold<S: std.Clone + std.Storable>(
                 .StaticDir { root_dir } => {
                     let hc = build_host_ctx(req, raw, param_buf.view_of(), app.date_cache.cached_sec, started_ns)
                     let ctx = ctx_from_host(move hc, app.state.clone())
-                    if run_before(app, mut ctx, d29, req.keep_alive, effective_head, mut ctx_scratch, mut out) {
+                    if run_before(app, mut ctx, d29, req.keep_alive, effective_head, req.is_http11, mut ctx_scratch, mut out) {
                         return
                     }
                     let rel = ctx.param_or("path", "")
                     let res = resolve_static_dir_res(root_dir, rel)
-                    finish_res(app, ctx, mut res, d29, req.keep_alive, effective_head, mut ctx_scratch, mut out)
+                    finish_res(app, ctx, mut res, d29, req.keep_alive, effective_head, req.is_http11, mut ctx_scratch, mut out)
                 }
             }
         }
@@ -1638,11 +1870,11 @@ priv fn App.dispatch_cold<S: std.Clone + std.Storable>(
             if route_has_hooks || !app.default_headers.is_empty() {
                 let hc = build_host_ctx(req, raw, param_buf.view_of(), app.date_cache.cached_sec, started_ns)
                 let ctx = ctx_from_host(move hc, app.state.clone())
-                if run_before(app, mut ctx, d29, req.keep_alive, is_head, mut ctx_scratch, mut out) {
+                if run_before(app, mut ctx, d29, req.keep_alive, is_head, req.is_http11, mut ctx_scratch, mut out) {
                     return
                 }
                 let res = status_text(405u16, "Method Not Allowed").with_header("Allow", build_allow_value(allow_mask))
-                finish_res(app, ctx, mut res, d29, req.keep_alive, is_head, mut ctx_scratch, mut out)
+                finish_res(app, ctx, mut res, d29, req.keep_alive, is_head, req.is_http11, mut ctx_scratch, mut out)
             } else {
                 write_405(mut out, app.config.server_name, d29, allow_mask, req.keep_alive, is_head)
             }
@@ -1661,15 +1893,15 @@ priv fn App.dispatch_cold<S: std.Clone + std.Storable>(
             if route_has_hooks || app.not_found_handler.is_some() || !app.default_headers.is_empty() {
                 let hc = build_host_ctx(req, raw, param_buf.view_of(), app.date_cache.cached_sec, started_ns)
                 let ctx = ctx_from_host(move hc, app.state.clone())
-                if run_before(app, mut ctx, d29, req.keep_alive, is_head, mut ctx_scratch, mut out) {
+                if run_before(app, mut ctx, d29, req.keep_alive, is_head, req.is_http11, mut ctx_scratch, mut out) {
                     return
                 }
                 if app.not_found_handler is .Some(nf) {
                     let res = nf(ctx)
-                    finish_res(app, ctx, mut res, d29, req.keep_alive, is_head, mut ctx_scratch, mut out)
+                    finish_res(app, ctx, mut res, d29, req.keep_alive, is_head, req.is_http11, mut ctx_scratch, mut out)
                 } else {
                     let res = not_found("Not Found")
-                    finish_res(app, ctx, mut res, d29, req.keep_alive, is_head, mut ctx_scratch, mut out)
+                    finish_res(app, ctx, mut res, d29, req.keep_alive, is_head, req.is_http11, mut ctx_scratch, mut out)
                 }
             } else {
                 write_template(mut out, app.errors.not_found, req.keep_alive, is_head)

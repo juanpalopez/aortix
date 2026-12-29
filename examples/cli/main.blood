@@ -103,6 +103,8 @@ priv fn build_demo_app() -> aortix.App<()> {
             max_static_file_bytes: 16384u64
             idle_timeout_sec: 2i64
             header_timeout_sec: 2i64
+            sse_heartbeat_sec: 1i64
+            max_sse_write_buf: 16384u64
             ..aortix.AppConfig {}
         })
         .with_cors(aortix.CorsConfig {
@@ -188,6 +190,56 @@ priv fn build_demo_app() -> aortix.App<()> {
         }
         .get("/no-content") { _ => aortix.no_content() }
         .get("/pkg-file") { _ => aortix.file("workspace.blood", "text/plain") }
+        .get("/stream/chunks") { _ =>
+            aortix.chunked("application/x-ndjson")
+                .with_chunk("{\"seq\":1}\n")
+                .with_chunk("{\"seq\":2}\n")
+                .with_chunk("{\"seq\":3}\n")
+        }
+        .get("/stream/pull/:n") { ctx =>
+            let n = ctx.param_u64("n") ?? 4u64
+            let capped = if n > 4096u64 { 4096u64 } else { n }
+            aortix.stream_with("text/plain; charset=utf-8", capped, "line") { mut sc, mut out =>
+                if sc.step >= sc.tag {
+                    return false
+                }
+                out.push_str("${sc.seed}-${sc.step}\n")
+                sc.step += 1u64
+                sc.step < sc.tag
+            }
+        }
+        .get("/stream/sse-gen/:n") { ctx =>
+            let n = ctx.param_u64("n") ?? 3u64
+            let capped = if n > 256u64 { 256u64 } else { n }
+            aortix.sse_stream_with(capped, "tok") { mut sc, mut out =>
+                if sc.step >= sc.tag {
+                    return false
+                }
+                aortix.write_sse_event(
+                    mut out,
+                    aortix.SseEvent.named("token", "${sc.seed}-${sc.step}").with_id("${sc.step + 1u64}"),
+                )
+                sc.step += 1u64
+                sc.step < sc.tag
+            }
+        }
+        .get("/events/:topic") { ctx =>
+            let topic = ctx.param_decoded("topic") ?? "news"
+            let last_id = ctx.header("last-event-id") ?? ""
+            aortix.sse_subscribe(topic)
+                .with_last_event_id(last_id)
+                .with_retry_ms(1500u64)
+                .with_sse_event(aortix.SseEvent.named("connected", topic))
+        }
+        .post("/events/:topic") { ctx =>
+            let topic = ctx.param_decoded("topic") ?? "news"
+            aortix.json_raw(r#"{"published":true}"#)
+                .with_status(202u16)
+                .with_sse_publish(topic, aortix.SseEvent.named("message", ctx.body_str()))
+        }
+        .get("/private/events") { _ =>
+            aortix.sse_subscribe("private-room")
+        }
         .on_not_found { _ => aortix.not_found("route not found") }
 }
 
