@@ -33,64 +33,78 @@ Dep { name: "aortix", caps: [.Fs, .Net, .Clock, .Stdio, .Scheduler, .Process] }
 namespace demo
 
 @derive(std.Json)
-struct UserDto {
-    pub id: u64
-    pub page: str
+struct CreateTask {
+    pub title: str
 }
 
-priv fn v1_routes(move app: aortix.App<()>) -> aortix.App<()> {
-    app.group("/api/v1") { move g =>
-        g.get("/greet/:name") { ctx =>
-            let name = ctx.param_decoded("name") ?? ""
-            let msg = ctx.query_decoded("msg") ?? "hi"
-            aortix.text("$name: $msg")
+@derive(std.Json)
+struct TaskDto {
+    pub id: u64
+    pub title: str
+}
+
+@derive(std.Json)
+struct ErrDto {
+    pub status: u16
+    pub error: str
+}
+
+layer DemoHost: aortix.HostHandler {
+    fn handle(tag: u64, _ctx: aortix.HostCtx) -> aortix.Res fails { aortix.HttpError } {
+        if tag == 1u64 {
+            return aortix.text("host ok")
         }
-        .get("/files/*path") { ctx => aortix.text(ctx.param_or("path", "")) }
+        fail .NotFound { msg: "unknown host route" }
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, aortix.HostHandler.None, aortix.AccessLogger.Stderr } {
+    provide { std.sys.Host, DemoHost, aortix.AccessLogger.Stderr } {
+        let task_body = aortix.Schema.object()
+            .prop("title", aortix.Schema.string().min_len(1u64).max_len(200u64))
+            .strict()
+
         let app = aortix.App.new()
             .with_access_log()
+            .with_gzip()
+            .with_security_headers()
+            .with_openapi(aortix.OpenApiConfig {
+                title: "Aortix Demo API"
+                version: "0.2.0"
+                ..aortix.OpenApiConfig {}
+            })
             .static_text("/plaintext", "Hello, World!")
             .static_json("/health", r#"{"ok":true}"#)
-            .with_config(aortix.AppConfig {
-                server_name: "Aortix"
-                idle_timeout_sec: 60i64
-                ..aortix.AppConfig {}
-            })
-            .with_cors(aortix.CorsConfig {
-                allow_origin: "https://example.com"
-                ..aortix.CorsConfig {}
-            })
-            .plugin(v1_routes)
-            .static_dir("/assets", "public")
-            .get("/users/:id") { ctx =>
-                let .Some(id) = ctx.param_u64("id") else {
-                    return aortix.bad_request("invalid id")
+            .post("/api/v1/tasks/:id") { ctx =>
+                let id = ctx.param_u64("id") ?? 0u64
+                let .Ok(req) = aortix.parse_json<CreateTask>(ctx.body_str()) else {
+                    return aortix.bad_request("invalid json")
                 }
-                let page = ctx.query_or("page", "1")
-                aortix.json(UserDto { id: id, page: page })
+                aortix.json(TaskDto { id: id, title: req.title }).with_status(201u16)
             }
-            .post("/echo") { ctx =>
-                let sid = ctx.cookie("sid") ?? "anon"
-                aortix.text("$sid:${ctx.body_str()}").with_cookie("seen=1; Path=/")
+            .doc(
+                aortix.RouteDoc.new("Create task")
+                    .with_path_param("id", "Task ID", aortix.Schema.integer().min_i64(1i64))
+                    .with_body(move task_body)
+            )
+            .host_get("/api/v1/host", 1u64)
+            .on_error { _ctx, err =>
+                aortix.json(ErrDto { status: err.status_code(), error: err.message() })
+                    .with_status(err.status_code())
             }
-            .before { mut ctx =>
-                ctx.set_local("req", "ok")
-                .Next
-            }
-            .after { _ctx, mut res =>
-                res.add_header("X-Powered-By", "aortix")
-            }
-            .on_not_found { _ => aortix.not_found("route not found") }
 
         try {
             app.listen("127.0.0.1:8080")?
             0u8
         } catch {
-            _ => 1u8
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("io error: $path")
+                1u8
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("invalid listen address")
+                2u8
+            }
         }
     }
 }
