@@ -52,10 +52,10 @@ if [ -e bench_all_results.json ]; then
   fail=1
 fi
 
-# 6. README benchmark numbers must match bench_results.json (and have 0 errors / 0 drift)
+# 6. README benchmark numbers must match bench_results.json (full 5+ rounds, fresh source hash, 0 errors, 0 drift)
 if [ -f bench_results.json ]; then
   if ! python3 - <<'PY'
-import json, sys
+import hashlib, json, os, sys
 
 with open("bench_results.json", encoding="utf-8") as f:
     data = json.load(f)
@@ -63,11 +63,47 @@ with open("README.md", encoding="utf-8") as f:
     readme = f.read()
 
 errs = []
+meta = data.get("meta", {})
+rounds = meta.get("rounds", 0)
+if rounds < 5:
+    errs.append(f"bench_results.json has rounds={rounds} (< 5); run full 5-round benchmark")
+
+scenarios = data.get("scenarios", {})
+for req_sc in ("pipe16_1w", "oha_ka_1w"):
+    if req_sc not in scenarios:
+        errs.append(f"bench_results.json missing required scenario {req_sc}")
+
+pkg_dir = os.path.join("packages", "aortix")
+rel_paths = []
+if os.path.isdir(pkg_dir):
+    for name in sorted(os.listdir(pkg_dir)):
+        if name.endswith(".blood") and name != "test_client.blood" and not name.endswith("_tests.blood"):
+            rel_paths.append(os.path.join("packages", "aortix", name))
+cli_main = os.path.join("examples", "cli", "main.blood")
+if os.path.isfile(cli_main):
+    rel_paths.append(cli_main)
+h = hashlib.sha256()
+for rel in sorted(rel_paths):
+    h.update(rel.replace(os.sep, "/").encode("utf-8"))
+    h.update(b"\0")
+    with open(rel, "rb") as sf:
+        h.update(sf.read())
+    h.update(b"\0")
+actual_hash = h.hexdigest()
+recorded_hash = meta.get("source_sha256")
+if not recorded_hash:
+    errs.append("bench_results.json missing meta.source_sha256; re-run bench_aortix.py")
+elif recorded_hash != actual_hash:
+    errs.append(
+        f"bench_results.json is stale (source_sha256={recorded_hash[:12]} != current {actual_hash[:12]}); "
+        "re-run full 5-round bench_aortix.py"
+    )
+
 for sc_name, drift in data.get("thermal_drift", {}).items():
     if drift.get("detected"):
         errs.append(f"thermal drift detected in {sc_name}")
 
-for sc_name, targets in data.get("scenarios", {}).items():
+for sc_name, targets in scenarios.items():
     for tgt, stats in targets.items():
         if stats.get("total_err", 0) != 0:
             errs.append(f"{sc_name}.{tgt} has total_err={stats.get('total_err')}")
@@ -165,6 +201,53 @@ PY
   fi
   rm -rf "$QS_TMP"
   trap - EXIT
+fi
+
+# 9. GitHub Actions workflow hygiene: job-level timeout-minutes and unbuffered python3 (-u)
+if [ -d .github/workflows ]; then
+  if ! python3 - <<'PY'
+import glob, re, sys
+
+errs = []
+for wf in sorted(glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml")):
+    with open(wf, encoding="utf-8") as f:
+        lines = f.readlines()
+    in_jobs = False
+    cur_job = None
+    cur_job_has_timeout = False
+    for idx, line in enumerate(lines, 1):
+        stripped = line.rstrip("\n")
+        if re.match(r"^jobs:\s*$", stripped):
+            in_jobs = True
+            continue
+        if in_jobs and re.match(r"^[A-Za-z0-9_-]+:\s*", stripped):
+            if cur_job and not cur_job_has_timeout:
+                errs.append(f"{wf}: job '{cur_job}' is missing top-level timeout-minutes")
+            in_jobs = False
+            cur_job = None
+            continue
+        if in_jobs:
+            m_job = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", stripped)
+            if m_job:
+                if cur_job and not cur_job_has_timeout:
+                    errs.append(f"{wf}: job '{cur_job}' is missing top-level timeout-minutes")
+                cur_job = m_job.group(1)
+                cur_job_has_timeout = False
+            elif cur_job and re.match(r"^    timeout-minutes:\s*\d+", stripped):
+                cur_job_has_timeout = True
+        if re.search(r"\bpython3\s+(?!-[^\s]*u\b)[^\s]*\.py\b", stripped):
+            errs.append(f"{wf}:{idx}: python3 script invocation must pass -u for unbuffered CI logs")
+    if cur_job and not cur_job_has_timeout:
+        errs.append(f"{wf}: job '{cur_job}' is missing top-level timeout-minutes")
+
+if errs:
+    for e in errs:
+        print(f"FAIL: {e}", file=sys.stderr)
+    sys.exit(1)
+PY
+  then
+    fail=1
+  fi
 fi
 
 if [ "$fail" -ne 0 ]; then

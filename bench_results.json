@@ -12,7 +12,8 @@
     },
     "aortix_bin_bytes": 1295571,
     "blood_raw_bin_bytes": 501415,
-    "uptime_end": "1:30  up 6 days, 14 mins, 2 users, load averages: 5.18 4.14 4.11"
+    "uptime_end": "1:30  up 6 days, 14 mins, 2 users, load averages: 5.18 4.14 4.11",
+    "source_sha256": "efaa039bfc102892d80577a998f64cb9da842f37e8b38d60f4abfa0b33bf8a7d"
   },
   "scenarios": {
     "pipe16_1w": {

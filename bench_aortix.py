@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -22,6 +23,26 @@ BLOOD_BLUST_BIN = os.path.join(BENCH_DIR, "blood-blust", "blood-blust")
 PIPEBENCH = os.path.join(BENCH_DIR, "pipebench", "target", "release", "pipebench")
 
 DATE_RE = re.compile(rb"Date: [A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT\r\n", re.IGNORECASE)
+
+
+def compute_source_hash(root: str) -> str:
+    pkg_dir = os.path.join(root, "packages", "aortix")
+    rel_paths = []
+    if os.path.isdir(pkg_dir):
+        for name in sorted(os.listdir(pkg_dir)):
+            if name.endswith(".blood") and name != "test_client.blood" and not name.endswith("_tests.blood"):
+                rel_paths.append(os.path.join("packages", "aortix", name))
+    cli_main = os.path.join("examples", "cli", "main.blood")
+    if os.path.isfile(os.path.join(root, cli_main)):
+        rel_paths.append(cli_main)
+    h = hashlib.sha256()
+    for rel in sorted(rel_paths):
+        h.update(rel.replace(os.sep, "/").encode("utf-8"))
+        h.update(b"\0")
+        with open(os.path.join(root, rel), "rb") as f:
+            h.update(f.read())
+        h.update(b"\0")
+    return h.hexdigest()
 
 
 def assert_port_free(port: int) -> None:
@@ -336,6 +357,7 @@ def main() -> None:
         "cpu": subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip(),
         "rounds": rounds,
         "secs_per_run": secs,
+        "source_sha256": compute_source_hash(AORTIX_DIR),
         "versions": {
             "blood": blood_ver,
             "aortix": aortix_ver,

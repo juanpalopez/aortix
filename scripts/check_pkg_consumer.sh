@@ -2,13 +2,50 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-REV="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+SNAPSHOT=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --snapshot)
+            SNAPSHOT=1
+            shift
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--snapshot]"
+            echo "  --snapshot  Test uncommitted working tree via a temporary git snapshot commit"
+            exit 0
+            ;;
+        *)
+            echo "Unknown argument: $1 (expected --snapshot or --help)" >&2
+            exit 2
+            ;;
+    esac
+done
+
 TMP_DIR="$(mktemp -d)"
 
 cleanup() {
     rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
+
+if [ "$SNAPSHOT" -eq 1 ]; then
+    SRC_REPO="$TMP_DIR/repo_snapshot"
+    mkdir -p "$SRC_REPO/packages"
+    cp "$REPO_ROOT/workspace.blood" "$SRC_REPO/"
+    cp -R "$REPO_ROOT/packages/aortix" "$SRC_REPO/packages/aortix"
+    (
+        cd "$SRC_REPO"
+        git init -q
+        git add -A
+        git -c user.name="aortix-check" -c user.email="check@local" commit -q -m "snapshot"
+    )
+    REV="$(git -C "$SRC_REPO" rev-parse HEAD)"
+    SOURCE_LABEL="$REPO_ROOT (working-tree snapshot @ $REV)"
+else
+    SRC_REPO="$REPO_ROOT"
+    REV="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+    SOURCE_LABEL="$REPO_ROOT @ $REV"
+fi
 
 mkdir -p "$TMP_DIR/consumer"
 
@@ -20,7 +57,7 @@ Package {
     deps: [
         Dep {
             name: "aortix"
-            source: .Git { url: "file://$REPO_ROOT", rev: "$REV", path: "packages/aortix" }
+            source: .Git { url: "file://$SRC_REPO", rev: "$REV", path: "packages/aortix" }
             caps: [.Fs, .Net, .Clock, .Stdio, .Scheduler, .Process]
         }
     ]
@@ -159,7 +196,7 @@ test "external aortix package consumer smoke (v0.1 + v0.2 + v0.3 public API)" {
 }
 EOF
 
-echo "Checking external blood pkg consumer against $REPO_ROOT @ $REV ..."
+echo "Checking external blood pkg consumer against $SOURCE_LABEL ..."
 (
     cd "$TMP_DIR/consumer"
     blood pkg lock
