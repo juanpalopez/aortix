@@ -66,7 +66,8 @@ jobs:
         run: ./scripts/check_hotpath_spills.sh
 
       - name: Live HTTP/1.1 compliance and hardening suite
-        run: python3 verify_aortix.py
+        timeout-minutes: 5
+        run: python3 -u verify_aortix.py
 
       - name: External blood pkg consumer smoke check
         run: ./scripts/check_pkg_consumer.sh

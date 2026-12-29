@@ -765,6 +765,25 @@ def main() -> None:
                     break
             return buf
 
+        def recv_to_eof(sock: socket.socket, timeout: float = 3.0) -> tuple[bytes, bool]:
+            buf = bytearray()
+            deadline = time.time() + timeout
+            while True:
+                rem = deadline - time.time()
+                if rem <= 0:
+                    return bytes(buf), False
+                sock.settimeout(min(rem, 0.5))
+                try:
+                    c = sock.recv(65536)
+                    if not c:
+                        return bytes(buf), True
+                    buf.extend(c)
+                except (ConnectionResetError, BrokenPipeError):
+                    return bytes(buf), True
+                except socket.timeout:
+                    if time.time() >= deadline:
+                        return bytes(buf), False
+
         # PASS 15: Chunked streaming, incremental pull generator, pipelined keep-alive reuse, HTTP/1.0 fallback, HEAD, gzip guard
         ps15 = start_aortix(18508, 2, "demo")
         try:
@@ -866,32 +885,23 @@ def main() -> None:
                     sub_rep.close()
 
                 # Slow-consumer backpressure eviction (demo sets max_sse_write_buf=16384):
-                # open subscriber with tiny SO_RCVBUF and never read; flood > 1 MiB -> server evicts slow socket cleanly
+                # open subscriber with tiny SO_RCVBUF and never read; flood > 9 MiB (exceeds Linux loopback autotuned wmem/rmem too)
                 slow_s = socket.socket()
                 slow_s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                slow_s.settimeout(2.0)
                 slow_s.connect(("127.0.0.1", 18508))
                 try:
                     slow_s.sendall(b"GET /events/flood HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
                     time.sleep(0.1)
-                    chunk_payload = b"X" * 4096
+                    chunk_payload = b"X" * 16000
                     flood_req = f"POST /events/flood HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {len(chunk_payload)}\r\n\r\n".encode() + chunk_payload
                     with socket.create_connection(("127.0.0.1", 18508), timeout=2.0) as pub_s:
                         pub_s.settimeout(2.0)
-                        for _ in range(180):
+                        for _ in range(600):
                             pub_s.sendall(flood_req)
                             assert pub_s.recv(4096).startswith(b"HTTP/1.1 202 ")
-                    # Drain slow_s kernel buffer and verify server closed it cleanly (EOF)
-                    slow_s.settimeout(1.5)
-                    got_eof = False
-                    while True:
-                        try:
-                            d = slow_s.recv(65536)
-                            if not d:
-                                got_eof = True
-                                break
-                        except OSError:
-                            got_eof = True
-                            break
+                    # Drain slow_s kernel buffer with a hard wall-clock deadline and verify server closed it (EOF/RST)
+                    _, got_eof = recv_to_eof(slow_s, timeout=3.0)
                     assert got_eof, "Slow SSE consumer was not evicted by backpressure cap"
                 finally:
                     slow_s.close()
@@ -899,14 +909,9 @@ def main() -> None:
                 # Graceful SIGTERM on 2-worker server with active open SSE streams sends clean 0\r\n\r\n and exits rc=0
                 t_sig = time.time()
                 ps15.terminate()
-                tail1 = b""
-                sub1.settimeout(2.5)
-                while True:
-                    c = sub1.recv(4096)
-                    if not c:
-                        break
-                    tail1 += c
+                tail1, eof1 = recv_to_eof(sub1, timeout=3.0)
                 rc15 = ps15.wait(timeout=3.0)
+                assert eof1, f"sub1 did not reach EOF on 2w SIGTERM: {tail1[-80:]!r}"
                 assert rc15 == 0, f"Expected rc=0 on 2w SIGTERM with open SSE, got {rc15}"
                 assert tail1.endswith(b"0\r\n\r\n"), f"Expected clean RFC 9112 chunk terminator on SSE SIGTERM, got {tail1!r}"
                 assert (time.time() - t_sig) < 2.5
@@ -938,13 +943,8 @@ def main() -> None:
 
                 # Graceful SIGTERM closes open SSE stream with 0\r\n\r\n and joins background fork cleanly (rc=0)
                 pl.terminate()
-                ttail = b""
-                st_sock.settimeout(2.5)
-                while True:
-                    c = st_sock.recv(4096)
-                    if not c:
-                        break
-                    ttail += c
+                ttail, teof = recv_to_eof(st_sock, timeout=3.0)
+                assert teof, f"live_events SSE did not reach EOF on SIGTERM: {ttail[-80:]!r}"
                 assert ttail.endswith(b"0\r\n\r\n"), f"Expected clean 0\\r\\n\\r\\n on 1w SIGTERM, got {ttail!r}"
                 assert pl.wait(timeout=3.0) == 0
             finally:
@@ -1040,17 +1040,15 @@ def main() -> None:
             # 17d. Mid-stream paused pull generator + SIGTERM sends clean 0\r\n\r\n and exits rc=0
             s_pull = socket.socket()
             s_pull.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            s_pull.settimeout(2.5)
             s_pull.connect(("127.0.0.1", 18510))
             try:
                 s_pull.sendall(b"GET /stream/pull/4000 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
                 tail_p = s_pull.recv(128)
                 ps17.terminate()
-                s_pull.settimeout(2.5)
-                while True:
-                    c = s_pull.recv(65536)
-                    if not c:
-                        break
-                    tail_p += c
+                rest_p, eof_p = recv_to_eof(s_pull, timeout=3.0)
+                tail_p += rest_p
+                assert eof_p, f"Pull stream did not reach EOF on SIGTERM: {tail_p[-40:]!r}"
                 assert ps17.wait(timeout=3.0) == 0
                 assert tail_p.endswith(b"0\r\n\r\n"), f"Pull mid-stream SIGTERM missing 0\\r\\n\\r\\n: {tail_p[-40:]!r}"
             finally:
