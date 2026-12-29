@@ -106,9 +106,10 @@ priv fn build_events_app() -> aortix.App<()> {
         })
         .with_gzip()
         .with_security_headers()
+        .with_request_id(aortix.RequestIdConfig {})
         .with_openapi(aortix.OpenApiConfig {
             title: "Aortix Live Events API"
-            version: "0.3.0"
+            version: "0.4.0"
             description: "Native Server-Sent Events pub/sub with Last-Event-ID replay, chunked streaming, and background ticker"
             ..aortix.OpenApiConfig {}
         })
@@ -119,7 +120,13 @@ priv fn build_events_app() -> aortix.App<()> {
         .get("/") { _ => aortix.html(index_html()) }
         .hide_doc()
         .group("/api") { move g =>
-            g.get("/rooms/:room/events") { ctx =>
+            g.with_rate_limit(aortix.RateLimitConfig {
+                requests: 120u64
+                window_sec: 60u64
+                burst: 120u64
+                key_source: .ConnId
+            })
+            .get("/rooms/:room/events") { ctx =>
                 let room = ctx.param_decoded("room") ?? "lobby"
                 let last_id = ctx.header("last-event-id") ?? ""
                 aortix.sse_subscribe(room)

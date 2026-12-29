@@ -56,7 +56,7 @@ def read_meta() -> dict:
     m_tc = re.search(r'^\s*toolchain:\s*"([^"]+)"', ws_txt, re.M)
     bench = json.loads(read_text(ROOT / "bench_results.json"))
     return {
-        "version": m_ver.group(1) if m_ver else "0.3.0",
+        "version": m_ver.group(1) if m_ver else "0.4.0",
         "toolchain": m_tc.group(1) if m_tc else "0.0.26",
         "bench": bench,
     }
@@ -82,6 +82,9 @@ BLOOD_TYPES = {
     "Vec", "Option", "Result", "Map", "Set", "Box", "App", "Ctx", "Res", "Schema",
     "RouteDoc", "AppConfig", "CorsConfig", "OpenApiConfig", "SseHub", "SseEvent",
     "SseConfig", "HostCtx", "HostHandler", "HttpError", "AccessLogger", "Package", "Dep",
+    "Cookie", "SameSite", "BasicCreds", "RequestIdConfig", "RateLimiter", "RateLimitConfig",
+    "RateLimitDecision", "ClientKeySource", "MultipartConfig", "MultipartForm", "MultipartPart",
+    "MultipartError",
 }
 BLOOD_TOKEN_RE = re.compile(
     r"(?P<comment>///?[^\n]*)"
@@ -213,11 +216,12 @@ def strip_md_inline(text: str) -> str:
 
 def render_bench_panel(bench: dict) -> str:
     scenarios = bench["scenarios"]
+    blust_ver = bench.get("meta", {}).get("versions", {}).get("blust", "v0.4.0")
     rows_meta = [
         ("aortix_static", "aortix static", True, "primary"),
         ("aortix_dynamic", "aortix dynamic", True, "secondary"),
         ("blood_pkg_http", "Blood pkg/http", False, "peer"),
-        ("blood_blust", "Blust v0.4.0", False, "peer"),
+        ("blood_blust", f"Blust {blust_ver}", False, "peer"),
     ]
     views = []
     for idx_sc, (sc_key, show_p99, note) in enumerate(
@@ -534,7 +538,7 @@ let item_schema = aortix.Schema.object()
     .strict()
 
 let app = aortix.App.new()
-    .with_openapi(aortix.OpenApiConfig { title: "Items API", version: "0.3.0", ..aortix.OpenApiConfig {} })
+    .with_openapi(aortix.OpenApiConfig { title: "Items API", version: "0.4.0", ..aortix.OpenApiConfig {} })
     .with_schema("CreateItem", move item_schema)
     .post("/api/v1/items") { ctx =>
         aortix.json_raw(ctx.body_str()).with_status(201u16)
@@ -697,15 +701,15 @@ app.listen_with_hub("127.0.0.1:8080", hub)?"""
         </div>
 
         <div class="bento-card bento-span-2">
-          <span class="bento-badge"><span class="pulse-dot"></span> Native Streaming · v0.3.0</span>
-          <h3>Chunked Streaming &amp; SSE Hub</h3>
-          <p>RFC 9112 pull streams and lock-safe multi-worker <code>SseHub</code> — no header-tunneling hacks.</p>
+          <span class="bento-badge"><span class="pulse-dot"></span> Native Streaming &amp; Uploads · v0.4.0</span>
+          <h3>Chunked Streaming, SSE &amp; Production APIs</h3>
+          <p>RFC 9112 pull streams, lock-safe <code>SseHub</code>, GCRA <code>429</code> rate limiting, RFC 7578 multipart uploads, and Range <code>206</code>.</p>
           <div class="chip-row">
             <span class="chip">Last-Event-ID replay</span>
-            <span class="chip">Multi-topic sort</span>
-            <span class="chip">Slow-consumer eviction</span>
-            <span class="chip">Heartbeats</span>
-            <span class="chip">Clean SIGTERM 0\\r\\n\\r\\n</span>
+            <span class="chip">GCRA 429 rate limits</span>
+            <span class="chip">Multipart uploads</span>
+            <span class="chip">Range 206/416</span>
+            <span class="chip">RFC 6265bis cookies</span>
           </div>
           <a class="bento-link" href="{base}/docs/streaming-and-sse/">Streaming &amp; SSE &rarr;</a>
         </div>
@@ -713,7 +717,7 @@ app.listen_with_hub("127.0.0.1:8080", hub)?"""
         <div class="bento-card">
           <span class="bento-badge">Hardened HTTP/1.1</span>
           <h3>RFC 9110/9112 Defenses</h3>
-          <p>Blocks <code>TE+CL</code>, CRLF/NUL, symlink escape, and Slowloris. 17 live suites · Blood Scan Grade A.</p>
+          <p>Blocks <code>TE+CL</code>, CRLF/NUL, symlink escape, and Slowloris. 18 live suites · Blood Scan Grade A.</p>
           <a class="bento-link" href="{base}/docs/deployment-and-security/">Security &amp; deploy &rarr;</a>
         </div>
 

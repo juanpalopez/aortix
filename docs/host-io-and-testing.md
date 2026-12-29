@@ -6,9 +6,8 @@ Blood stored function pointers (`fn(Ctx<S>) -> Res`) cannot declare `needs`/`fai
 
 Return `aortix.file("public/index.html", "text/html")` or mount `.static_dir("/assets", "public")`.
 
-- Blocks absolute paths, `.`/`..`, and symlink escapes via `Fs.resolve` (`403`).
-- Enforces `max_static_file_bytes` (`413`, default 16 MiB).
-- Automatic MIME detection and `ETag` / `If-None-Match` (`304`).
+- Single-open `ReadNonBlockNoFollow` + `Fs.stat_fd` + `Fs.read_at` blocks absolute paths, `.`/`..`, FIFO hangs, and symlink escapes (`403`).
+- Supports RFC 9110 byte **`Range` (`206 Partial Content` / `416`)**, strong-only `If-Range`, multi-range DoS fallback, `ETag` / `If-None-Match` (`304`), and `max_static_file_bytes` (`413`, default 16 MiB).
 
 ## 2. Custom `HostHandler`
 
@@ -33,7 +32,7 @@ layer MyHost: aortix.HostHandler needs { std.sys.Clock } {
 
 ## 3. Access logging & multi-worker
 
-- **Logging:** Enable `.with_access_log()` with `AccessLogger.Stderr`, `AccessLogger.None`, or a custom layer.
+- **Logging:** Enable `.with_access_log()` with `AccessLogger.Stderr`, `AccessLogger.JsonStderr` (structured JSON with `request_id`), `AccessLogger.None`, or a custom layer.
 - **1 worker (`App<S>`):** `app.listen(addr)?` / `app.listen_with_hub(addr, hub)?`.
 - **N workers (`App<()>`):** Implement `layer MyFactory: aortix.AppFactory` and call `aortix.serve(addr, workers)?` or `aortix.serve_with_hub(addr, workers, hub)?`.
 

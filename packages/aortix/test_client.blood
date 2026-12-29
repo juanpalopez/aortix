@@ -130,16 +130,16 @@ priv fn finish_test_pending_work(
     }
 }
 
-pub fn App.handle_raw_bytes_with_hub<S: std.Clone + std.Storable>(
+pub fn App.handle_raw_bytes_with_hub_and_scratch<S: std.Clone + std.Storable>(
     mut app: App<S>,
     raw_req: [u8],
     hub: SseHub,
+    mut scratch: CtxScratch,
 ) -> TestResponse needs { HostHandler, AccessLogger, std.sys.Fs, std.sys.Clock } {
     app.compile()
     app.refresh_date(std.time.wall_ns() / 1_000_000_000i64)
     let out = std.bytes.Bytes.with_capacity(512u64)
     let params: Vec<ParamSpan> = []
-    let scratch = CtxScratch.new()
     match parse_wire_request(raw_req, 0u64, app.config.max_body_bytes) {
         .Ready { req } => {
             app.dispatch_into_with_scratch(req, raw_req, mut params, mut scratch, mut out)
@@ -161,6 +161,34 @@ pub fn App.handle_raw_bytes_with_hub<S: std.Clone + std.Storable>(
         }
     }
     parse_test_response(out)
+}
+
+pub fn App.handle_raw_bytes_with_hub<S: std.Clone + std.Storable>(
+    mut app: App<S>,
+    raw_req: [u8],
+    hub: SseHub,
+) -> TestResponse needs { HostHandler, AccessLogger, std.sys.Fs, std.sys.Clock } {
+    let scratch = CtxScratch.new()
+    app.handle_raw_bytes_with_hub_and_scratch(raw_req, hub, mut scratch)
+}
+
+pub fn App.handle_raw_with_scratch<S: std.Clone + std.Storable>(
+    mut app: App<S>,
+    raw_req: str,
+    mut scratch: CtxScratch,
+) -> TestResponse needs { HostHandler, AccessLogger, std.sys.Fs, std.sys.Clock } {
+    let hub = SseHub.default()
+    defer hub.release()
+    let rb: [u8] = raw_req
+    app.handle_raw_bytes_with_hub_and_scratch(rb, hub, mut scratch)
+}
+
+pub fn App.test_get_with_scratch<S: std.Clone + std.Storable>(
+    mut app: App<S>,
+    path: str,
+    mut scratch: CtxScratch,
+) -> TestResponse needs { HostHandler, AccessLogger, std.sys.Fs, std.sys.Clock } {
+    app.handle_raw_with_scratch("GET $path HTTP/1.1\r\nHost: localhost\r\n\r\n", mut scratch)
 }
 
 pub fn App.handle_raw_with_hub<S: std.Clone + std.Storable>(
@@ -1900,5 +1928,396 @@ test "codebase interrogate: param and unrooted group guards, content-type/header
         fast_app.compile()
         assert !fast_app.has_global_slow
         assert fast_app.test_get("/elapsed").body != "0"
+    }
+}
+
+layer RecordRidsLogger(rec: std.sync.Shared<std.sync.Mutex<Vec<str>>>): AccessLogger {
+    fn log(entry: LogEntry) {
+        std.sync.Shared.with_mutex(rec) { mut xs =>
+            xs.push(entry.request_id.clone())
+        }
+    }
+}
+
+test "v0.4 auth, RFC 6265bis cookies, trusted-proxy client_ip, const_eq, and request_id" {
+    let seen_rids = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen_rids)
+    let seen_rids_ref = std.sync.Shared.share(seen_rids)
+    defer std.sync.Shared.release_mutex(move seen_rids_ref)
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, HostHandler.None, RecordRidsLogger(seen_rids_ref) } {
+        // RFC 6265bis Cookie builder & security invariants
+        let good_host = Cookie.new("__Host-sid", "tok_123")
+            .path("/")
+            .secure()
+            .http_only()
+            .same_site(.Lax)
+            .max_age(3600i64)
+        let formatted = good_host.format() ?? ""
+        assert formatted == "__Host-sid=tok_123; Path=/; Max-Age=3600; Secure; HttpOnly; SameSite=Lax"
+
+        let good_part = Cookie.new("embed", "v1").secure().same_site(.None).partitioned()
+        assert (good_part.format() ?? "") == "embed=v1; Secure; SameSite=None; Partitioned"
+        assert (Cookie.clear("sid").format() ?? "") == "sid=; Path=/; Max-Age=0"
+
+        // Invariant violations must return None (never emit broken/insecure Set-Cookie)
+        assert Cookie.new("__Host-sid", "ok").path("/").format().is_none()
+        assert Cookie.new("__Host-sid", "ok").path("/sub").secure().format().is_none()
+        assert Cookie.new("__Host-sid", "ok").path("/").domain("example.com").secure().format().is_none()
+        assert Cookie.new("__Secure-sid", "ok").format().is_none()
+        assert Cookie.new("c", "ok").same_site(.None).format().is_none()
+        assert Cookie.new("c", "ok").partitioned().format().is_none()
+        assert Cookie.new("bad;name", "ok").format().is_none()
+        assert Cookie.new("c", "bad;val").format().is_none()
+        assert Cookie.new("c", "ok").path("/\r\nX: 1").format().is_none()
+
+        // const_eq
+        assert const_eq_str("secret-123", "secret-123")
+        assert !const_eq_str("secret-123", "secret-124")
+        assert !const_eq_str("secret-123", "secret-12")
+
+        // App integration: Bearer, Basic (with ':' in pass), client_ip, Cookie, Request-Id
+        let app = App.new()
+            .with_access_log()
+            .with_request_id(RequestIdConfig {})
+            .get("/whoami") { ctx =>
+                let tok = ctx.bearer_token() ?? "none"
+                let ip0 = ctx.client_ip(0u64) ?? "untrusted"
+                let ip1 = ctx.client_ip(1u64) ?? "none"
+                let ip2 = ctx.client_ip(2u64) ?? "none"
+                let rid = ctx.request_id()
+                let basic_s = match ctx.basic_auth() {
+                    .Some(b) => "${b.user}|${b.pass}"
+                    .None => "none"
+                }
+                text("tok=$tok basic=$basic_s ip0=$ip0 ip1=$ip1 ip2=$ip2 rid=$rid")
+                    .with_set_cookie(Cookie.new("__Host-sid", "abc").path("/").secure().http_only())
+            }
+
+        // Case-insensitive Bearer + rightmost trusted-proxy XFF anti-spoofing + trusted X-Request-Id
+        let r1 = app.handle_raw(
+            "GET /whoami HTTP/1.1\r\nHost: localhost\r\nAuthorization: bEaReR my-jwt-tok\r\nX-Forwarded-For: 1.1.1.1, 203.0.113.5\r\nX-Forwarded-For: 198.51.100.10\r\nX-Request-Id: trace_abc-123\r\n\r\n"
+        )
+        assert r1.status == 200u16
+        assert r1.raw.contains("x-request-id: trace_abc-123\r\n")
+        assert r1.raw.contains("Set-Cookie: __Host-sid=abc; Path=/; Secure; HttpOnly\r\n")
+        assert r1.body.contains("tok=my-jwt-tok")
+        assert r1.body.contains("ip0=untrusted")
+        assert r1.body.contains("ip1=198.51.100.10")
+        assert r1.body.contains("ip2=203.0.113.5")
+        assert r1.body.contains("rid=trace_abc-123")
+
+        // Basic auth with ':' inside password ("alice:p@ss:word" -> base64 "YWxpY2U6cEBzczp3b3Jk") + invalid X-Request-Id replaced
+        let r2 = app.handle_raw(
+            "GET /whoami HTTP/1.1\r\nHost: localhost\r\nAuthorization: BASIC YWxpY2U6cEBzczp3b3Jk\r\nX-Forwarded-For: [2001:db8::1]\r\nX-Request-Id: bad space!\r\n\r\n"
+        )
+        assert r2.status == 200u16
+        assert r2.body.contains("basic=alice|p@ss:word")
+        assert r2.body.contains("ip1=2001:db8::1")
+        assert !r2.raw.contains("bad space!")
+
+        std.sync.Shared.with_mutex(seen_rids) { xs =>
+            assert xs.len() == 2u64
+            assert xs[0u64] == "trace_abc-123"
+            assert !xs[1u64].is_empty() && xs[1u64] != "bad space!"
+        }
+    }
+}
+
+test "v0.4 GCRA RateLimiter, bounded LRU eviction, and scoped App.with_rate_limit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, HostHandler.None, AccessLogger.None } {
+        // Deterministic GCRA test: 2 requests / 10s, burst 2 -> interval = 5s, delay_tol = 5s
+        let lim = RateLimiter.new(RateLimitConfig {
+            requests: 2u64
+            window_sec: 10u64
+            burst: 2u64
+            max_keys: 2u64
+            key_source: .Global
+        })
+        defer lim.release()
+
+        let t0: u64 = 1_000_000_000_000u64
+        let d1 = lim.check("k1", t0)
+        assert d1.allowed && d1.limit == 2u64 && d1.remaining == 1u64
+        let d2 = lim.check("k1", t0)
+        assert d2.allowed && d2.remaining == 0u64
+        let d3 = lim.check("k1", t0)
+        assert !d3.allowed && d3.remaining == 0u64 && d3.retry_after_sec == 5u64
+
+        // After 5s, one slot recovers
+        let d4 = lim.check("k1", t0 + 5_000_000_000u64)
+        assert d4.allowed && d4.remaining == 0u64
+
+        // Bounded max_keys=2: k2 fits, k3 evicts LRU when active, or expired keys first
+        assert lim.check("k2", t0 + 5_000_000_000u64).allowed
+        assert lim.key_count() == 2u64
+        assert lim.check("k3", t0 + 5_000_000_000u64).allowed
+        assert lim.key_count() == 2u64
+
+        // Scoped declarative rate limit on /api keeps /fast on fast_statics and preserves CORS on 429
+        let app = App.new()
+            .with_security_headers()
+            .static_text("/fast", "ok")
+            .group("/api") { move g =>
+                g.with_rate_limit(RateLimitConfig {
+                    requests: 2u64
+                    window_sec: 60u64
+                    burst: 2u64
+                    key_source: .Header { name_lower: "X-Api-Key" }
+                })
+                .get("/data") { _ => text("secret") }
+            }
+        let scratch = CtxScratch.new()
+        let a1 = app.handle_raw_with_scratch("GET /api/data HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: userA\r\n\r\n", mut scratch)
+        let a2 = app.handle_raw_with_scratch("GET /api/data HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: userA\r\n\r\n", mut scratch)
+        let a3 = app.handle_raw_with_scratch("GET /api/data HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: userA\r\n\r\n", mut scratch)
+        let b1 = app.handle_raw_with_scratch("GET /api/data HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: userB\r\n\r\n", mut scratch)
+        assert a1.status == 200u16 && a1.raw.contains("RateLimit-Remaining: 1\r\n")
+        assert a2.status == 200u16 && a2.raw.contains("RateLimit-Remaining: 0\r\n")
+        assert a3.status == 429u16 && a3.raw.contains("Retry-After:") && a3.raw.contains("X-Content-Type-Options: nosniff\r\n")
+        assert b1.status == 200u16 && b1.raw.contains("RateLimit-Remaining: 1\r\n")
+        assert app.test_get_with_scratch("/fast", mut scratch).status == 200u16
+    }
+}
+
+test "v0.4 RFC 7578 multipart/form-data parser, filename sanitizer, and OpenAPI multipart body" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, HostHandler.None, AccessLogger.None } {
+        // Filename sanitization across Unix & Windows separators + trailing dot/space + NUL/traversal
+        assert (sanitize_upload_filename("../../etc/passwd") ?? "") == "passwd"
+        assert (sanitize_upload_filename("C:\\inetpub\\wwwroot\\avatar.png. ") ?? "") == "avatar.png"
+        assert sanitize_upload_filename("..").is_none()
+        assert sanitize_upload_filename("a\0b.png").is_none()
+
+        // Binary payload containing NUL bytes + false boundary prefix inside file bytes
+        let body = std.bytes.Bytes.new()
+        body.push_str("preamble ignored\r\n--b0und\r\n")
+        body.push_str("Content-Disposition: form-data; name=\"title\"\r\n\r\nhello world\r\n--b0und\r\n")
+        body.push_str("Content-Disposition: form-data; name=\"doc\"; filename=\"C:\\tmp\\report.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+        body.push_bytes([0u8, 1u8, 13u8, 10u8])
+        body.push_str("--b0undNOTEND")
+        body.push_bytes([255u8])
+        body.push_str("\r\n--b0und--\r\nepilogue")
+
+        let parsed = parse_multipart(.Some("multipart/form-data; boundary=\"b0und\""), body.view_of(), MultipartConfig {})
+        let .Ok(form) = parsed else {
+            assert false
+            return
+        }
+        assert form.parts.len() == 2u64
+        assert (form.field("title") ?? "") == "hello world"
+        let .Some(fpart) = form.file("doc") else {
+            assert false
+            return
+        }
+        assert (fpart.safe_filename() ?? "") == "report.bin"
+        assert fpart.content_type == "application/octet-stream"
+        assert fpart.data.len() == 18u64 && fpart.data.view_of()[0u64] == 0u8 && fpart.data.view_of()[17u64] == 255u8
+
+        // Security & anti-differential rejections
+        assert parse_multipart(.Some("multipart/form-data; boundary=a; boundary=b"), body.view_of(), MultipartConfig {}).is_err()
+        let dup_disp: [u8] = "--x\r\nContent-Disposition: form-data; name=\"a\"\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\nhi\r\n--x--"
+        assert parse_multipart(.Some("multipart/form-data; boundary=x"), dup_disp, MultipartConfig {}).is_err()
+        let trunc: [u8] = "--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi"
+        assert parse_multipart(.Some("multipart/form-data; boundary=x"), trunc, MultipartConfig {}).is_err()
+        let too_many = parse_multipart(.Some("multipart/form-data; boundary=b0und"), body.view_of(), MultipartConfig { max_parts: 1u64, ..MultipartConfig {} })
+        assert match too_many { .Err(.TooManyParts) => true, _ => false }
+        let too_big = parse_multipart(.Some("multipart/form-data; boundary=b0und"), body.view_of(), MultipartConfig { max_file_bytes: 4u64, ..MultipartConfig {} })
+        assert match too_big { .Err(.PartTooLarge) => true, _ => false }
+
+        // OpenAPI 3.1 emits multipart/form-data and skips JSON body validation on that route
+        let upload_schema = Schema.object().prop("doc", Schema.string().format("binary"))
+        let app = App.new()
+            .with_openapi(OpenApiConfig { title: "Upload API", version: "1.0.0", ..OpenApiConfig {} })
+            .post("/upload") { ctx =>
+                match ctx.multipart_default() {
+                    .Ok(f) => text("${f.field("title") ?? ""}:${f.parts.len()}")
+                    .Err(e) => e.into_res()
+                }
+            }
+            .doc(RouteDoc.new("Upload file").with_multipart_body(move upload_schema))
+        let spec = app.test_get("/openapi.json")
+        assert spec.status == 200u16 && spec.body.contains(r#""multipart/form-data""#)
+        let mp_body = "--z\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nok\r\n--z--"
+        let r_up = app.handle_raw("POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=z\r\nContent-Length: ${mp_body.len()}\r\n\r\n$mp_body")
+        assert r_up.status == 200u16 && r_up.body == "ok:1"
+    }
+}
+
+test "v0.4 static file Range (206/416), strong-only If-Range, multi-range DoS fallback, HEAD Range, gzip skip" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, HostHandler.None, AccessLogger.None } {
+        std.sys.write_text("range.txt", "0123456789ABCDEF")?
+        std.sys.write_text("empty.txt", "")?
+
+        let app = App.new()
+            .with_gzip()
+            .get("/f") { _ => file("range.txt", "text/plain") }
+            .get("/empty") { _ => file("empty.txt", "text/plain") }
+
+        let full = app.test_get("/f")
+        assert full.status == 200u16 && full.body == "0123456789ABCDEF"
+        assert full.raw.contains("Accept-Ranges: bytes\r\n")
+
+        // Extract strong ETag from full response
+        let etag_pos = full.raw.find("ETag: ") ?? 0u64
+        let etag_rest = full.raw[etag_pos + 6u64..full.raw.len()].clone()
+        let etag_end = etag_rest.find("\r\n") ?? 0u64
+        let strong_etag = etag_rest[0u64..etag_end].clone()
+
+        // Single ranges: start-end, start-, -suffix, clamped end, plus gzip skip on 206
+        let r1 = app.handle_raw("GET /f HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-3\r\nAccept-Encoding: gzip\r\n\r\n")
+        assert r1.status == 206u16 && r1.body == "0123"
+        assert r1.raw.contains("Content-Range: bytes 0-3/16\r\n") && !r1.raw.contains("Content-Encoding: gzip")
+
+        let r2 = app.handle_raw("GET /f HTTP/1.1\r\nHost: localhost\r\nRange: bytes=12-\r\n\r\n")
+        assert r2.status == 206u16 && r2.body == "CDEF" && r2.raw.contains("Content-Range: bytes 12-15/16\r\n")
+
+        let r3 = app.handle_raw("GET /f HTTP/1.1\r\nHost: localhost\r\nRange: bytes=-4\r\n\r\n")
+        assert r3.status == 206u16 && r3.body == "CDEF" && r3.raw.contains("Content-Range: bytes 12-15/16\r\n")
+
+        let r4 = app.handle_raw("GET /f HTTP/1.1\r\nHost: localhost\r\nRange: bytes=14-999\r\n\r\n")
+        assert r4.status == 206u16 && r4.body == "EF" && r4.raw.contains("Content-Range: bytes 14-15/16\r\n")
+
+        // HEAD with Range returns 206 headers + Content-Length: 4 + 0-byte body
+        let r_head = app.handle_raw("HEAD /f HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-3\r\n\r\n")
+        assert r_head.status == 206u16 && r_head.raw.contains("Content-Length: 4\r\n") && r_head.body.is_empty()
+
+        // 416 Range Not Satisfiable on out-of-bounds, suffix 0, and empty file
+        let r_oob = app.handle_raw("GET /f HTTP/1.1\r\nHost: localhost\r\nRange: bytes=99-\r\n\r\n")
+        assert r_oob.status == 416u16 && r_oob.raw.contains("Content-Range: bytes */16\r\n")
+        let r_s0 = app.handle_raw("GET /f HTTP/1.1\r\nHost: localhost\r\nRange: bytes=-0\r\n\r\n")
+        assert r_s0.status == 416u16 && r_s0.raw.contains("Content-Range: bytes */16\r\n")
+        let r_emp = app.handle_raw("GET /empty HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-0\r\n\r\n")
+        assert r_emp.status == 416u16 && r_emp.raw.contains("Content-Range: bytes */0\r\n")
+
+        // Multi-range and invalid syntax fall back to 200 OK (anti-DoS per RFC 9110 §14.1.2)
+        let r_multi = app.handle_raw("GET /f HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-1, 2-3\r\n\r\n")
+        assert r_multi.status == 200u16 && r_multi.body == "0123456789ABCDEF"
+
+        // If-Range: strong match -> 206; weak ETag W/"..." or mismatch -> 200 OK (RFC 9110 §13.1.5)
+        let r_ir_ok = app.handle_raw("GET /f HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-3\r\nIf-Range: $strong_etag\r\n\r\n")
+        assert r_ir_ok.status == 206u16 && r_ir_ok.body == "0123"
+        let r_ir_weak = app.handle_raw("GET /f HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-3\r\nIf-Range: W/$strong_etag\r\n\r\n")
+        assert r_ir_weak.status == 200u16 && r_ir_weak.body == "0123456789ABCDEF"
+        let r_ir_miss = app.handle_raw("GET /f HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-3\r\nIf-Range: \"stale\"\r\n\r\n")
+        assert r_ir_miss.status == 200u16 && r_ir_miss.body == "0123456789ABCDEF"
+    }
+}
+
+test "v0.4 interrogate regressions F1-F11: XFF obs-text, multipart backslash/dup-CT/overflow/unquoted-space, GCRA saturation, non-200 file, CI cookie prefix, multi Range/If-Range, inverted 416" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, HostHandler.None, AccessLogger.None } {
+        std.sys.write_text("r404.txt", "0123456789ABCDEF")?
+        std.sys.write_text("empty_inv.txt", "")?
+
+        // F1: obs-text (0xFF) in earlier X-Forwarded-For line or prefix never drops rightmost trusted proxy IP
+        let app_ip = App.new()
+            .with_rate_limit(RateLimitConfig {
+                requests: 1u64
+                window_sec: 60u64
+                burst: 1u64
+                key_source: .ForwardedFor { trusted_hops: 1u64 }
+            })
+            .get("/ip") { ctx => text(ctx.client_ip(1u64) ?? "none") }
+        let raw_xff = std.bytes.Bytes.new()
+        raw_xff.push_str("GET /ip HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 127.0.0.1\r\nX-Forwarded-For: ")
+        raw_xff.push_byte(255u8)
+        raw_xff.push_str(", 203.0.113.9\r\n\r\n")
+        let sc_ip = CtxScratch.new()
+        let hub_ip = SseHub.default()
+        defer hub_ip.release()
+        let r_ip1 = app_ip.handle_raw_bytes_with_hub_and_scratch(raw_xff.view_of(), hub_ip, mut sc_ip)
+        let r_ip2 = app_ip.handle_raw_bytes_with_hub_and_scratch(raw_xff.view_of(), hub_ip, mut sc_ip)
+        assert r_ip1.status == 200u16 && r_ip1.body == "203.0.113.9"
+        assert r_ip2.status == 429u16
+
+        // F3 & F11: Content-Disposition \\" quote-pair sync + valid trailing \\ + unquoted boundary space rejected
+        let mp_diff: [u8] = "--b\r\nContent-Disposition: form-data; name=\"f\"; a=\"\\\\\"; b=\"; filename=evil.sh; c=x\"\r\n\r\npayload\r\n--b--"
+        let res_diff = parse_multipart(.Some("multipart/form-data; boundary=b"), mp_diff, MultipartConfig {})
+        let .Ok(f_diff) = res_diff else {
+            assert false
+            return
+        }
+        assert f_diff.parts.len() == 1u64 && f_diff.parts[0u64].filename.is_none()
+
+        let mp_trail: [u8] = "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"C:\\\\tmp\\\\\"\r\n\r\nhi\r\n--b--"
+        assert parse_multipart(.Some("multipart/form-data; boundary=b"), mp_trail, MultipartConfig {}).is_ok()
+        assert extract_multipart_boundary("multipart/form-data; boundary=foo bar").is_none()
+
+        // F6: max_header_bytes = u64::MAX does not trap with integer overflow
+        assert parse_multipart(
+            .Some("multipart/form-data; boundary=b"),
+            mp_trail,
+            MultipartConfig { max_header_bytes: std.u64.MAX, ..MultipartConfig {} },
+        ).is_ok()
+
+        // F4: Duplicate Content-Type headers rejected by Ctx.multipart
+        let app_mp = App.new().post("/up") { ctx =>
+            match ctx.multipart_default() {
+                .Ok(_) => text("ok")
+                .Err(e) => e.into_res()
+            }
+        }
+        let body_a = "--a\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nevil\r\n--a--"
+        let r_dup_ct = app_mp.handle_raw(
+            "POST /up HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=a\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: ${body_a.len()}\r\n\r\n$body_a"
+        )
+        assert r_dup_ct.status == 400u16
+
+        // F5: GCRA never fails open at near-u64::MAX timestamps or huge window_sec
+        let lim_hi = RateLimiter.new(RateLimitConfig { requests: 2u64, window_sec: 10u64, burst: 2u64, ..RateLimitConfig {} })
+        defer lim_hi.release()
+        let near_max = std.u64.MAX - 1_000_000_000u64
+        assert lim_hi.check("k", near_max).allowed
+        assert lim_hi.check("k", near_max).allowed
+        assert !lim_hi.check("k", near_max).allowed
+
+        let lim_win = RateLimiter.new(RateLimitConfig { requests: 1u64, window_sec: 20_000_000_000u64, burst: 2u64, ..RateLimitConfig {} })
+        defer lim_win.release()
+        assert lim_win.check("k", 1000u64).allowed
+        assert lim_win.check("k", 1000u64).allowed
+        assert !lim_win.check("k", 1000u64).allowed
+
+        // F8: Case-insensitive __Host- / __Secure- prefix enforcement (RFC 6265bis §5.7)
+        assert Cookie.new("__host-sid", "tok").format().is_none()
+        assert Cookie.new("__HOST-sid", "tok").path("/").domain("example.com").secure().format().is_none()
+        assert Cookie.new("__secure-sid", "tok").format().is_none()
+
+        // F7, F9, F10: Non-200 file ignores Range/INM, multiple Range/If-Range headers fall back to 200, inverted range -> 416
+        let app_f = App.new()
+            .get("/err404") { _ => file("r404.txt", "text/plain").with_status(404u16) }
+            .get("/ok") { _ => file("r404.txt", "text/plain") }
+            .get("/emp") { _ => file("empty_inv.txt", "text/plain") }
+
+        assert app_f.handle_raw("GET /err404 HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-3\r\n\r\n").status == 404u16
+        assert app_f.handle_raw("GET /err404 HTTP/1.1\r\nHost: localhost\r\nRange: bytes=99-\r\n\r\n").status == 404u16
+        assert app_f.handle_raw("GET /err404 HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: *\r\n\r\n").status == 404u16
+
+        let ok_full = app_f.test_get("/ok")
+        let et_pos = ok_full.raw.find("ETag: ") ?? 0u64
+        let et_rest = ok_full.raw[et_pos + 6u64..ok_full.raw.len()].clone()
+        let et_end = et_rest.find("\r\n") ?? 0u64
+        let etag = et_rest[0u64..et_end].clone()
+
+        let r_split = app_f.handle_raw("GET /ok HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-3\r\nRange: 4-7\r\n\r\n")
+        assert r_split.status == 200u16 && r_split.body == "0123456789ABCDEF"
+        let r_dup_ir = app_f.handle_raw("GET /ok HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-3\r\nIf-Range: $etag\r\nIf-Range: \"stale\"\r\n\r\n")
+        assert r_dup_ir.status == 200u16 && r_dup_ir.body == "0123456789ABCDEF"
+        assert app_f.handle_raw("GET /ok HTTP/1.1\r\nHost: localhost\r\nRange: bytes=10-5\r\n\r\n").status == 416u16
+        assert app_f.handle_raw("GET /emp HTTP/1.1\r\nHost: localhost\r\nRange: bytes=10-5\r\n\r\n").status == 416u16
+
+        // Audit fix: SharedRateLimitStore initializes each rule_idx lazily with its own cfg (out-of-order access)
+        let shared_tbls = std.sync.Shared.new_mutex<Vec<Option<RateLimitTable>>>([])
+        defer std.sync.Shared.release_mutex(move shared_tbls)
+        let shared_ref = std.sync.Shared.share(shared_tbls)
+        defer std.sync.Shared.release_mutex(move shared_ref)
+        provide { SharedRateLimitStore(shared_ref) } {
+            let cfg_rule0 = RateLimitConfig { requests: 1u64, window_sec: 60u64, burst: 1u64, ..RateLimitConfig {} }
+            let cfg_rule1 = RateLimitConfig { requests: 5u64, window_sec: 60u64, burst: 5u64, ..RateLimitConfig {} }
+            let d_r1 = RateLimitStore.check(1u64, cfg_rule1, "k", 1000u64)
+            assert match d_r1 { .Some(d) => d.allowed && d.limit == 5u64, .None => false }
+            let d_r0_1 = RateLimitStore.check(0u64, cfg_rule0, "k", 1000u64)
+            let d_r0_2 = RateLimitStore.check(0u64, cfg_rule0, "k", 1000u64)
+            assert match d_r0_1 { .Some(d) => d.allowed && d.limit == 1u64, .None => false }
+            assert match d_r0_2 { .Some(d) => !d.allowed && d.limit == 1u64, .None => false }
+        }
     }
 }

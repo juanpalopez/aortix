@@ -183,6 +183,14 @@ pub fn RouteDoc.with_body_doc_only(move d: RouteDoc, move schema: Schema) -> Rou
     d
 }
 
+pub fn RouteDoc.with_multipart_body(move d: RouteDoc, move schema: Schema) -> RouteDoc {
+    d.request_body = .Some(move schema)
+    d.request_content_type = "multipart/form-data"
+    d.request_required = true
+    d.validate_body = false
+    d
+}
+
 priv fn upsert_response_doc(mut responses: Vec<ResponseDoc>, move r: ResponseDoc) {
     let i: u64 = 0u64
     while i < responses.len() {

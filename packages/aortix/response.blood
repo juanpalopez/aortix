@@ -560,6 +560,17 @@ pub fn Res.with_cookie(move r: Res, set_cookie: str) -> Res {
     r.with_header("Set-Cookie", set_cookie)
 }
 
+pub fn Res.with_set_cookie(move r: Res, c: Cookie) -> Res {
+    if c.format() is .Some(hdr) {
+        return r.with_header("Set-Cookie", hdr)
+    }
+    r
+}
+
+pub fn too_many_requests(msg: str) -> Res {
+    status_text(429u16, msg)
+}
+
 pub fn mime_from_path(path: str) -> str {
     let b: [u8] = path
     let len = b.len()
@@ -735,6 +746,189 @@ pub struct File304Hint {
     pub body_len: u64 = 0u64
 }
 
+@derive(Copy)
+priv enum RangeParse {
+    Ignore
+    Unsatisfiable
+    Satisfiable { start: u64, end: u64 }
+}
+
+priv fn parse_ascii_u64_strict(b: [u8]) -> Option<u64> {
+    if b.is_empty() {
+        return .None
+    }
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch = b[i]
+        if ch < 48u8 || ch > 57u8 {
+            return .None
+        }
+        let d = (ch - 48u8).to_u64()
+        if val > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        val = val * 10u64 + d
+        i += 1u64
+    }
+    .Some(val)
+}
+
+priv fn is_ascii_digits_only(b: [u8]) -> bool {
+    if b.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] < 48u8 || b[i] > 57u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// Parses a single RFC 9110 §14.1.2 byte-range specifier.
+// Multi-range requests (containing ',') are ignored and fall back to full 200 OK
+// per RFC 9110 §14.1.2 to prevent range-amplification DoS.
+priv fn parse_single_byte_range(header: str, file_len: u64) -> RangeParse {
+    let b: [u8] = header
+    let (s, e) = trim_ows_span(b, 0u64, b.len())
+    if e - s < 7u64 {
+        return .Ignore
+    }
+    if !eq_ci_slice(b, s, s + 6u64, "bytes=") {
+        return .Ignore
+    }
+    let (rs, re) = trim_ows_span(b, s + 6u64, e)
+    if rs >= re {
+        return .Ignore
+    }
+    let dash: Option<u64> = .None
+    let i = rs
+    while i < re {
+        let ch = b[i]
+        if ch == 44u8 {
+            return .Ignore
+        }
+        if ch == 45u8 {
+            if dash.is_some() {
+                return .Ignore
+            }
+            dash = .Some(i)
+        }
+        i += 1u64
+    }
+    let .Some(dpos) = dash else {
+        return .Ignore
+    }
+    let left = b[rs..dpos]
+    let right = b[dpos + 1u64..re]
+    if left.is_empty() && right.is_empty() {
+        return .Ignore
+    }
+    if left.is_empty() {
+        if !is_ascii_digits_only(right) {
+            return .Ignore
+        }
+        if file_len == 0u64 {
+            return .Unsatisfiable
+        }
+        match parse_ascii_u64_strict(right) {
+            .Some(suffix) => {
+                if suffix == 0u64 {
+                    return .Unsatisfiable
+                }
+                if suffix >= file_len {
+                    return .Satisfiable { start: 0u64, end: file_len - 1u64 }
+                }
+                return .Satisfiable { start: file_len - suffix, end: file_len - 1u64 }
+            }
+            .None => {
+                // Suffix exceeds u64::MAX -> exceeds any possible file_len.
+                return .Satisfiable { start: 0u64, end: file_len - 1u64 }
+            }
+        }
+    }
+    if !is_ascii_digits_only(left) {
+        return .Ignore
+    }
+    if right.is_empty() {
+        if file_len == 0u64 {
+            return .Unsatisfiable
+        }
+        match parse_ascii_u64_strict(left) {
+            .Some(start) => {
+                if start >= file_len {
+                    return .Unsatisfiable
+                }
+                return .Satisfiable { start: start, end: file_len - 1u64 }
+            }
+            .None => return .Unsatisfiable
+        }
+    }
+    if !is_ascii_digits_only(right) {
+        return .Ignore
+    }
+    let start = match parse_ascii_u64_strict(left) {
+        .Some(v) => v
+        .None => return .Unsatisfiable
+    }
+    let end_opt = parse_ascii_u64_strict(right)
+    match end_opt {
+        .Some(end_v) => {
+            if start > end_v {
+                return .Unsatisfiable
+            }
+            if file_len == 0u64 || start >= file_len {
+                return .Unsatisfiable
+            }
+            let eff_end = if end_v >= file_len { file_len - 1u64 } else { end_v }
+            .Satisfiable { start: start, end: eff_end }
+        }
+        .None => {
+            if file_len == 0u64 || start >= file_len {
+                return .Unsatisfiable
+            }
+            .Satisfiable { start: start, end: file_len - 1u64 }
+        }
+    }
+}
+
+// RFC 9110 §13.1.5: If-Range requires strong ETag comparison (weak W/"..." never matches).
+priv fn if_range_matches(if_range: str, strong_etag: str) -> bool {
+    let b: [u8] = if_range
+    let (s, e) = trim_ows_span(b, 0u64, b.len())
+    if s >= e || b[s] != 34u8 {
+        return false
+    }
+    let target: [u8] = strong_etag
+    eq_bytes(b, s, e, target)
+}
+
+priv fn read_fd_exact_range(
+    fd: std.os.Fd,
+    offset: u64,
+    want_len: u64,
+) -> Result<std.bytes.Bytes, std.sys.IoError> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(want_len)
+    let cur_off = offset
+    while out.len() < want_len {
+        let rem = want_len - out.len()
+        let n = try std.sys.Fs.read_at(fd, cur_off, rem, mut out)
+        match n {
+            .Ok(got) => {
+                if got == 0u64 {
+                    break
+                }
+                cur_off += got
+            }
+            .Err(err) => return .Err(err)
+        }
+    }
+    .Ok(move out)
+}
+
 priv fn read_checked_regular_file(
     mut res: Res,
     target_real: str,
@@ -743,12 +937,25 @@ priv fn read_checked_regular_file(
     override_ct: Option<str>,
     req_method: Method,
     if_none_match: Option<str>,
+    range_hdr: Option<str>,
+    if_range_hdr: Option<str>,
 ) -> File304Hint needs { std.sys.Fs } {
     if !is_within_root(target_real, root_real) {
         set_file_err(mut res, 403u16, "Forbidden")
         return File304Hint {}
     }
-    let st = match try std.sys.Fs.stat(target_real) {
+    // Single-open with ReadNonBlockNoFollow prevents FIFO hangs and TOCTOU symlink swaps.
+    let fd = match try std.sys.Fs.open(target_real, .ReadNonBlockNoFollow) {
+        .Ok(f) => f
+        .Err(err) => {
+            set_io_err(mut res, err.kind)
+            return File304Hint {}
+        }
+    }
+    defer {
+        let _ = try std.sys.Fs.close(move fd)
+    }
+    let st = match try std.sys.Fs.stat_fd(fd) {
         .Ok(s) => s
         .Err(err) => {
             set_io_err(mut res, err.kind)
@@ -763,12 +970,10 @@ priv fn read_checked_regular_file(
         }
         return File304Hint {}
     }
-    if max_file_bytes > 0u64 && st.len > max_file_bytes {
-        set_file_err(mut res, 413u16, "Payload Too Large")
-        return File304Hint {}
-    }
     let etag = "\"${st.inode}-${st.modified.ns}-${st.len}\""
-    if (req_method == .Get || req_method == .Head) {
+    let is_conditional_ok = res.status == 200u16 && (req_method == .Get || req_method == .Head)
+
+    if is_conditional_ok {
         if if_none_match is .Some(inm) {
             if etag_matches(inm, etag) {
                 let effective_ct = match override_ct {
@@ -780,17 +985,70 @@ priv fn read_checked_regular_file(
                 res.content_type = ""
                 res.body = .Text { text: "" }
                 res.add_header("ETag", etag)
+                res.add_header("Accept-Ranges", "bytes")
                 return File304Hint { is_file_304: true, compressible: comp, body_len: st.len }
             }
         }
+        if range_hdr is .Some(rh) {
+            let allow_range = match if_range_hdr {
+                .Some(ir) => if_range_matches(ir, etag)
+                .None => true
+            }
+            if allow_range {
+                match parse_single_byte_range(rh, st.len) {
+                    .Unsatisfiable => {
+                        res.status = 416u16
+                        res.content_type = "text/plain"
+                        res.body = .Text { text: "" }
+                        res.headers.clear()
+                        res.add_header("Content-Range", "bytes */${st.len}")
+                        res.add_header("Accept-Ranges", "bytes")
+                        res.add_header("ETag", etag)
+                        return File304Hint {}
+                    }
+                    .Satisfiable { start, end } => {
+                        let slice_len = end - start + 1u64
+                        if max_file_bytes > 0u64 && slice_len > max_file_bytes {
+                            set_file_err(mut res, 413u16, "Payload Too Large")
+                            return File304Hint {}
+                        }
+                        match read_fd_exact_range(fd, start, slice_len) {
+                            .Ok(buf) => {
+                                if override_ct is .Some(ct) {
+                                    res.content_type = ct.clone()
+                                }
+                                res.status = 206u16
+                                res.add_header("ETag", etag)
+                                res.add_header("Accept-Ranges", "bytes")
+                                res.add_header("Content-Range", "bytes $start-$end/${st.len}")
+                                res.body = .Raw { bytes: move buf }
+                            }
+                            .Err(err) => {
+                                set_io_err(mut res, err.kind)
+                            }
+                        }
+                        return File304Hint {}
+                    }
+                    .Ignore => ()
+                }
+            }
+        }
     }
-    match try std.sys.Fs.read(target_real) {
-        .Ok(vec) => {
+
+    if max_file_bytes > 0u64 && st.len > max_file_bytes {
+        set_file_err(mut res, 413u16, "Payload Too Large")
+        return File304Hint {}
+    }
+    match read_fd_exact_range(fd, 0u64, st.len) {
+        .Ok(buf) => {
             if override_ct is .Some(ct) {
                 res.content_type = ct.clone()
             }
             res.add_header("ETag", etag)
-            res.body = .Raw { bytes: std.bytes.Bytes.from_vec(move vec) }
+            if res.status == 200u16 {
+                res.add_header("Accept-Ranges", "bytes")
+            }
+            res.body = .Raw { bytes: move buf }
         }
         .Err(err) => {
             set_io_err(mut res, err.kind)
@@ -799,11 +1057,13 @@ priv fn read_checked_regular_file(
     File304Hint {}
 }
 
-pub fn resolve_file_body_conditional_hint(
+pub fn resolve_file_body_full_hint(
     mut res: Res,
     max_file_bytes: u64,
     req_method: Method,
     if_none_match: Option<str>,
+    range_hdr: Option<str>,
+    if_range_hdr: Option<str>,
 ) -> File304Hint needs { std.sys.Fs } {
     let target_info: Option<(str, str)> = match res.body {
         .File { path, root } => .Some((path.clone(), root.clone()))
@@ -871,9 +1131,20 @@ pub fn resolve_file_body_conditional_hint(
             .Some("text/html; charset=utf-8"),
             req_method,
             if_none_match,
+            range_hdr,
+            if_range_hdr,
         )
     }
-    read_checked_regular_file(mut res, target_real, root_real, max_file_bytes, .None, req_method, if_none_match)
+    read_checked_regular_file(mut res, target_real, root_real, max_file_bytes, .None, req_method, if_none_match, range_hdr, if_range_hdr)
+}
+
+pub fn resolve_file_body_conditional_hint(
+    mut res: Res,
+    max_file_bytes: u64,
+    req_method: Method,
+    if_none_match: Option<str>,
+) -> File304Hint needs { std.sys.Fs } {
+    resolve_file_body_full_hint(mut res, max_file_bytes, req_method, if_none_match, .None, .None)
 }
 
 pub fn resolve_file_body_conditional(

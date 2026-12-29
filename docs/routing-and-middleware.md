@@ -29,10 +29,10 @@ app.get("/users/:id") { ctx =>
 | Category | Helpers |
 |---|---|
 | **Params & query** | `param`, `param_or`, `param_u64`, `param_decoded`, `query`, `query_u64`, `query_decoded`, `query_all_decoded` |
-| **Headers & cookies** | `header("lower")`, `headers_all("lower")`, `cookie("k")`, `cookies_all("k")`, `form("k")` |
-| **Body & timing** | `body_bytes()`, `body_len()`, `body_utf8()`, `body_str()`, `elapsed_ns()`, `parse_json<T>(...)` |
-| **Responses** | `text`, `html`, `json<T>`, `json_raw`, `raw_bytes`, `file`, `no_content`, `not_modified`, `redirect` |
-| **Modifiers** | `.with_status`, `.with_header`, `.with_content_type`, `.with_cookie`, `.add_header` |
+| **Headers & cookies** | `header("lower")`, `headers_all("lower")`, `cookie("k")`, `cookies_all("k")`, `bearer_token()`, `basic_auth()`, `client_ip(hops)`, `request_id()`, `form("k")` |
+| **Body & timing** | `body_bytes()`, `body_len()`, `body_utf8()`, `body_str()`, `multipart(cfg)`, `elapsed_ns()`, `parse_json<T>(...)` |
+| **Responses** | `text`, `html`, `json<T>`, `json_raw`, `raw_bytes`, `file`, `no_content`, `not_modified`, `redirect`, `too_many_requests` |
+| **Modifiers** | `.with_status`, `.with_header`, `.with_content_type`, `.with_cookie`, `.with_set_cookie(Cookie)`, `.add_header` |
 
 ## Scoped groups & plugins
 
@@ -75,5 +75,7 @@ let app = aortix.App.with_state(AppState { env: "prod" })
 ```
 
 - **CORS:** Auto-answers `OPTIONS` preflight (`204`) and merges `Vary: Origin`.
-- **Gzip:** Pre-compresses static/OpenAPI/Scalar AOT, skips binary MIME & SSE, honors `Accept-Encoding` `q`-values.
+- **Gzip:** Pre-compresses static/OpenAPI/Scalar AOT, skips binary MIME, `206` ranges & SSE, honors `Accept-Encoding` `q`-values.
+- **Rate limiting:** `.with_rate_limit(RateLimitConfig { ... })` runs globally or scoped inside `.group(...)` (shared across workers in `serve`), emitting `RateLimit-*` and `429` + `Retry-After`.
+- **Request ID & cookies:** `.with_request_id(RequestIdConfig {})` echoes validated or generated hex IDs; `Cookie.new(...).secure().http_only()` enforces RFC 6265bis `__Host-`/`__Secure-`/`Partitioned` rules.
 - **Reclaim state:** Use `app.listen_mut(addr)?` then `let st = app.into_state()`.

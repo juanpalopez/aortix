@@ -1056,6 +1056,131 @@ def main() -> None:
         finally:
             stop_aortix(ps17)
         print("PASS 17: v0.3 interrogate hardening (newline-bomb survival, SSE SHUT_WR 0\\r\\n\\r\\n + replay integrity, HTTP/1.0 isolation, chunked POST->SSE, pull SIGTERM)")
+
+        # 18. v0.4 live Production API & Uploads suite: Request-Id, per-conn RateLimit 429, Auth/Cookie/IP, Multipart upload, Range 206/416
+        ps18 = start_aortix(18518, 1, "demo")
+        try:
+            def send_close(payload: bytes) -> bytes:
+                with socket.create_connection(("127.0.0.1", 18518), timeout=2.0) as sc:
+                    sc.settimeout(2.0)
+                    sc.sendall(payload)
+                    chunks = []
+                    while True:
+                        c = sc.recv(65536)
+                        if not c:
+                            break
+                        chunks.append(c)
+                    return b"".join(chunks)
+
+            # 18a. X-Request-Id echo & anti-injection + Auth + Client-IP + __Host- Cookie
+            r_auth = send_close(
+                b"GET /v4/auth HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b"Authorization: Bearer tok_live_1\r\n"
+                b"X-Forwarded-For: 1.2.3.4, 203.0.113.9\r\n"
+                b"X-Request-Id: req-live-99\r\n"
+                b"Connection: close\r\n\r\n",
+            )
+            assert r_auth.startswith(b"HTTP/1.1 200 OK\r\n"), r_auth
+            assert b"x-request-id: req-live-99\r\n" in r_auth, r_auth
+            assert b"Set-Cookie: __Host-demo=ok; Path=/; Secure; HttpOnly; SameSite=Lax\r\n" in r_auth, r_auth
+            assert b"tok=tok_live_1" in r_auth and b"ip=203.0.113.9" in r_auth and b"rid=req-live-99" in r_auth, r_auth
+
+            # 18b. Live per-connection GCRA rate limiter (2 allowed on conn 1 -> 3rd gets 429; conn 2 gets fresh bucket)
+            with socket.create_connection(("127.0.0.1", 18518), timeout=2.0) as srl1:
+                def req_one(sock):
+                    sock.sendall(b"GET /v4-limited/ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                    buf = b""
+                    while b"\r\n\r\n" not in buf:
+                        buf += sock.recv(4096)
+                    h, b_part = buf.split(b"\r\n\r\n", 1)
+                    cl = 0
+                    for ln in h.split(b"\r\n"):
+                        if ln.lower().startswith(b"content-length:"):
+                            cl = int(ln.split(b":", 1)[1].strip())
+                    while len(b_part) < cl:
+                        b_part += sock.recv(4096)
+                    return h, b_part[:cl]
+
+                h1, _ = req_one(srl1)
+                h2, _ = req_one(srl1)
+                h3, _ = req_one(srl1)
+                assert h1.startswith(b"HTTP/1.1 200 OK") and b"RateLimit-Remaining: 1" in h1, h1
+                assert h2.startswith(b"HTTP/1.1 200 OK") and b"RateLimit-Remaining: 0" in h2, h2
+                assert h3.startswith(b"HTTP/1.1 429 Too Many Requests") and b"Retry-After:" in h3, h3
+            r_rl_conn2 = send_close(b"GET /v4-limited/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            assert r_rl_conn2.startswith(b"HTTP/1.1 200 OK\r\n") and b"RateLimit-Remaining: 1" in r_rl_conn2, r_rl_conn2
+
+            # 18c. Live multipart/form-data binary upload + filename sanitization + 413 cap
+            mp_payload = (
+                b"--aortixBnd\r\n"
+                b"Content-Disposition: form-data; name=\"note\"\r\n\r\nhello-v4\r\n"
+                b"--aortixBnd\r\n"
+                b"Content-Disposition: form-data; name=\"file\"; filename=\"../../evil/pic.bin\"\r\n"
+                b"Content-Type: application/octet-stream\r\n\r\n"
+                b"\x00\x01\x02\xfe\xff\r\n"
+                b"--aortixBnd--\r\n"
+            )
+            r_mp = send_close(
+                f"POST /v4/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=aortixBnd\r\nContent-Length: {len(mp_payload)}\r\nConnection: close\r\n\r\n".encode()
+                + mp_payload,
+            )
+            assert r_mp.startswith(b"HTTP/1.1 200 OK\r\n") and r_mp.endswith(b"note=hello-v4 file=pic.bin:5"), r_mp
+
+            big_mp = (
+                b"--aortixBnd\r\n"
+                b"Content-Disposition: form-data; name=\"file\"; filename=\"big.bin\"\r\n\r\n"
+                + (b"X" * 1500)
+                + b"\r\n--aortixBnd--\r\n"
+            )
+            r_mp_big = send_close(
+                f"POST /v4/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=aortixBnd\r\nContent-Length: {len(big_mp)}\r\nConnection: close\r\n\r\n".encode()
+                + big_mp,
+            )
+            assert r_mp_big.startswith(b"HTTP/1.1 413 Payload Too Large\r\n"), r_mp_big
+
+            # 18d. Live Range (206 / 416 / If-Range / multi-range fallback / gzip skip on 206) on /pkg-file (workspace.blood)
+            with open(os.path.join(ROOT, "workspace.blood"), "rb") as wsf:
+                ws_bytes = wsf.read()
+            r_full = send_close(b"GET /pkg-file HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            assert r_full.startswith(b"HTTP/1.1 200 OK\r\n") and b"Accept-Ranges: bytes\r\n" in r_full
+            etag_line = [ln for ln in r_full.split(b"\r\n\r\n", 1)[0].split(b"\r\n") if ln.lower().startswith(b"etag:")][0]
+            strong_etag = etag_line.split(b":", 1)[1].strip()
+
+            r_rng = send_close(
+                b"GET /pkg-file HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-8\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+            )
+            assert r_rng.startswith(b"HTTP/1.1 206 Partial Content\r\n"), r_rng
+            assert f"Content-Range: bytes 0-8/{len(ws_bytes)}\r\n".encode() in r_rng, r_rng
+            assert b"Content-Encoding: gzip" not in r_rng
+            assert r_rng.split(b"\r\n\r\n", 1)[1] == ws_bytes[:9]
+
+            r_weak = send_close(
+                b"GET /pkg-file HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-8\r\nIf-Range: W/" + strong_etag + b"\r\nConnection: close\r\n\r\n",
+            )
+            assert r_weak.startswith(b"HTTP/1.1 200 OK\r\n"), r_weak
+
+            r_416 = send_close(
+                b"GET /pkg-file HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=999999-\r\nConnection: close\r\n\r\n",
+            )
+            assert r_416.startswith(b"HTTP/1.1 416 Range Not Satisfiable\r\n"), r_416
+            assert f"Content-Range: bytes */{len(ws_bytes)}\r\n".encode() in r_416, r_416
+        finally:
+            stop_aortix(ps18)
+
+        # 18e. Multi-worker (2w) shared global rate limit enforces exact burst=2 across all workers (not 2*workers)
+        ps18_2w = start_aortix(18519, 2, "demo")
+        try:
+            statuses_2w = []
+            for _ in range(5):
+                with socket.create_connection(("127.0.0.1", 18519), timeout=2.0) as sc2:
+                    sc2.settimeout(2.0)
+                    sc2.sendall(b"GET /v4-global-rl/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                    resp = sc2.recv(4096)
+                    statuses_2w.append(int(resp.split(b" ", 2)[1]))
+            assert statuses_2w == [200, 200, 429, 429, 429], f"2w global rate limit mismatch: {statuses_2w}"
+        finally:
+            stop_aortix(ps18_2w)
+        print("PASS 18: v0.4 live Production API & Uploads (X-Request-Id, Bearer/IP/__Host- Cookie, 1w/2w shared GCRA 429, multipart upload + 413, Range 206/416 + If-Range)")
     finally:
         shutil.rmtree(ex_tmp, ignore_errors=True)
 

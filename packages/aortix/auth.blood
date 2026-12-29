@@ -1,0 +1,691 @@
+namespace aortix
+
+pub const REQUEST_ID_LOCAL_KEY: str = "\0aortix_rid"
+
+@derive(Copy, std.Eq)
+pub enum SameSite {
+    Strict
+    Lax
+    None
+}
+
+pub struct Cookie {
+    pub name: str
+    pub value: str
+    pub path_val: Option<str> = .None
+    pub domain_val: Option<str> = .None
+    pub max_age_val: Option<i64> = .None
+    pub is_http_only: bool = false
+    pub is_secure: bool = false
+    pub same_site_val: Option<SameSite> = .None
+    pub is_partitioned: bool = false
+}
+
+pub fn Cookie.new(name: str, value: str) -> Cookie {
+    Cookie {
+        name: name.clone()
+        value: value.clone()
+    }
+}
+
+pub fn Cookie.clear(name: str) -> Cookie {
+    Cookie {
+        name: name.clone()
+        value: ""
+        path_val: .Some("/")
+        max_age_val: .Some(0i64)
+    }
+}
+
+pub fn Cookie.path(move c: Cookie, p: str) -> Cookie {
+    c.path_val = .Some(p.clone())
+    c
+}
+
+pub fn Cookie.domain(move c: Cookie, d: str) -> Cookie {
+    c.domain_val = .Some(d.clone())
+    c
+}
+
+pub fn Cookie.max_age(move c: Cookie, sec: i64) -> Cookie {
+    c.max_age_val = .Some(sec)
+    c
+}
+
+pub fn Cookie.http_only(move c: Cookie) -> Cookie {
+    c.is_http_only = true
+    c
+}
+
+pub fn Cookie.secure(move c: Cookie) -> Cookie {
+    c.is_secure = true
+    c
+}
+
+pub fn Cookie.same_site(move c: Cookie, mode: SameSite) -> Cookie {
+    c.same_site_val = .Some(mode)
+    c
+}
+
+pub fn Cookie.partitioned(move c: Cookie) -> Cookie {
+    c.is_partitioned = true
+    c
+}
+
+priv fn is_cookie_octet(ch: u8) -> bool {
+    ch == 33u8
+        || (ch >= 35u8 && ch <= 43u8)
+        || (ch >= 45u8 && ch <= 58u8)
+        || (ch >= 60u8 && ch <= 91u8)
+        || (ch >= 93u8 && ch <= 126u8)
+}
+
+priv fn is_safe_cookie_value(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        if !is_cookie_octet(b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_safe_cookie_attr(s: str, allow_space: bool) -> bool {
+    let b: [u8] = s
+    if b.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch = b[i]
+        if ch < 32u8 || ch == 127u8 || ch == 59u8 {
+            return false
+        }
+        if !allow_space && ch == 32u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn starts_with_ascii_ci(s: str, prefix_lower: str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = prefix_lower
+    if sb.len() < pb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < pb.len() {
+        if ascii_lower_byte(sb[i]) != pb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn Cookie.format(c: Cookie) -> Option<str> {
+    if !is_safe_header_name(c.name) || !is_safe_cookie_value(c.value) {
+        return .None
+    }
+    if starts_with_ascii_ci(c.name, "__host-") {
+        if !c.is_secure || c.domain_val.is_some() {
+            return .None
+        }
+        let path_is_root = match c.path_val {
+            .Some(p) => p == "/"
+            .None => false
+        }
+        if !path_is_root {
+            return .None
+        }
+    } else if starts_with_ascii_ci(c.name, "__secure-") {
+        if !c.is_secure {
+            return .None
+        }
+    }
+    if c.same_site_val is .Some(mode) {
+        if mode == .None && !c.is_secure {
+            return .None
+        }
+    }
+    if c.is_partitioned && !c.is_secure {
+        return .None
+    }
+
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str(c.name)
+    out.push_byte(61u8)
+    out.push_str(c.value)
+
+    if c.path_val is .Some(p) {
+        if !is_safe_cookie_attr(p, true) {
+            return .None
+        }
+        out.push_str("; Path=")
+        out.push_str(p)
+    }
+    if c.domain_val is .Some(d) {
+        if !is_safe_cookie_attr(d, false) {
+            return .None
+        }
+        out.push_str("; Domain=")
+        out.push_str(d)
+    }
+    if c.max_age_val is .Some(sec) {
+        out.push_str("; Max-Age=")
+        out.push_i64(sec)
+    }
+    if c.is_secure {
+        out.push_str("; Secure")
+    }
+    if c.is_http_only {
+        out.push_str("; HttpOnly")
+    }
+    if c.same_site_val is .Some(mode) {
+        match mode {
+            .Strict => { out.push_str("; SameSite=Strict") }
+            .Lax => { out.push_str("; SameSite=Lax") }
+            .None => { out.push_str("; SameSite=None") }
+        }
+    }
+    if c.is_partitioned {
+        out.push_str("; Partitioned")
+    }
+    (try out.to_str()).ok()
+}
+
+// Pure-Blood constant-time byte comparison (no unaudited std.crypto dependency).
+// Accumulates XOR diffs across all bytes without early return on content mismatch.
+@inline(never)
+pub fn const_eq(a: [u8], b: [u8]) -> bool {
+    let diff: u64 = a.len() ^ b.len()
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < n {
+        diff = diff | (a[i] ^ b[i]).to_u64()
+        i += 1u64
+    }
+    diff == 0u64
+}
+
+pub fn const_eq_str(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    const_eq(ab, bb)
+}
+
+pub struct BasicCreds {
+    pub user: str
+    pub pass: str
+}
+
+priv fn ascii_lower_byte(ch: u8) -> u8 {
+    if ch >= 65u8 && ch <= 90u8 {
+        ch + 32u8
+    } else {
+        ch
+    }
+}
+
+priv fn trim_ows_span(b: [u8], start: u64, end: u64) -> (u64, u64) {
+    let s = start
+    let e = end
+    while s < e && (b[s] == 32u8 || b[s] == 9u8) {
+        s += 1u64
+    }
+    while e > s && (b[e - 1u64] == 32u8 || b[e - 1u64] == 9u8) {
+        e -= 1u64
+    }
+    (s, e)
+}
+
+priv fn strip_auth_scheme(auth_header: str, scheme_lower: str) -> Option<str> {
+    let b: [u8] = auth_header
+    let sb: [u8] = scheme_lower
+    let (s, e) = trim_ows_span(b, 0u64, b.len())
+    if e - s <= sb.len() {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < sb.len() {
+        if ascii_lower_byte(b[s + i]) != sb[i] {
+            return .None
+        }
+        i += 1u64
+    }
+    let sep = b[s + sb.len()]
+    if sep != 32u8 && sep != 9u8 {
+        return .None
+    }
+    let (ts, te) = trim_ows_span(b, s + sb.len() + 1u64, e)
+    if ts >= te {
+        return .None
+    }
+    let j = ts
+    while j < te {
+        let ch = b[j]
+        if ch <= 32u8 || ch >= 127u8 {
+            return .None
+        }
+        j += 1u64
+    }
+    (try std.text.from_utf8_slice(b[ts..te])).ok()
+}
+
+pub fn parse_bearer_token(auth_header: str) -> Option<str> {
+    strip_auth_scheme(auth_header, "bearer")
+}
+
+priv fn has_ctl_bytes(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] < 32u8 || b[i] == 127u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn parse_basic_auth(auth_header: str) -> Option<BasicCreds> {
+    let .Some(b64) = strip_auth_scheme(auth_header, "basic") else {
+        return .None
+    }
+    let raw_b64: [u8] = b64
+    let decoded = match try std.enc.base64_decode_vec(raw_b64, .Standard) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let text = match try std.text.from_utf8(decoded) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    let tb: [u8] = text
+    let colon: u64 = 0u64
+    let found = false
+    while colon < tb.len() {
+        if tb[colon] == 58u8 {
+            found = true
+            break
+        }
+        colon += 1u64
+    }
+    if !found {
+        return .None
+    }
+    let user = match try std.text.from_utf8_slice(tb[0u64..colon]) {
+        .Ok(u) => u
+        .Err(_) => return .None
+    }
+    let pass = match try std.text.from_utf8_slice(tb[colon + 1u64..tb.len()]) {
+        .Ok(p) => p
+        .Err(_) => return .None
+    }
+    if has_ctl_bytes(user) || has_ctl_bytes(pass) {
+        return .None
+    }
+    .Some(BasicCreds { user: user, pass: pass })
+}
+
+priv fn is_valid_ipv4(b: [u8]) -> bool {
+    if b.len() < 7u64 || b.len() > 15u64 {
+        return false
+    }
+    let parts: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        if parts >= 4u64 {
+            return false
+        }
+        let seg_start = i
+        let val: u64 = 0u64
+        while i < b.len() && b[i] != 46u8 {
+            let ch = b[i]
+            if ch < 48u8 || ch > 57u8 {
+                return false
+            }
+            val = val * 10u64 + (ch - 48u8).to_u64()
+            if val > 255u64 {
+                return false
+            }
+            i += 1u64
+        }
+        let seg_len = i - seg_start
+        if seg_len == 0u64 || seg_len > 3u64 {
+            return false
+        }
+        if seg_len > 1u64 && b[seg_start] == 48u8 {
+            return false
+        }
+        parts += 1u64
+        if i < b.len() {
+            if b[i] != 46u8 || i + 1u64 == b.len() {
+                return false
+            }
+            i += 1u64
+        }
+    }
+    parts == 4u64
+}
+
+priv fn is_valid_ipv6(b: [u8]) -> bool {
+    if b.len() < 2u64 || b.len() > 45u64 {
+        return false
+    }
+    let colons: u64 = 0u64
+    let double_colons: u64 = 0u64
+    let groups: u64 = 0u64
+    let cur_hex: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch = b[i]
+        if ch == 58u8 {
+            colons += 1u64
+            if i + 1u64 < b.len() && b[i + 1u64] == 58u8 {
+                if double_colons > 0u64 {
+                    return false
+                }
+                if i + 2u64 < b.len() && b[i + 2u64] == 58u8 {
+                    return false
+                }
+                double_colons += 1u64
+                if cur_hex > 0u64 {
+                    groups += 1u64
+                    cur_hex = 0u64
+                }
+                i += 2u64
+                continue
+            }
+            if i == 0u64 || i + 1u64 == b.len() {
+                return false
+            }
+            if cur_hex == 0u64 {
+                return false
+            }
+            groups += 1u64
+            cur_hex = 0u64
+            i += 1u64
+            continue
+        }
+        if ch == 46u8 {
+            // IPv4-mapped IPv6 tail (e.g. ::ffff:192.0.2.1)
+            let tail_start = i - cur_hex
+            if !is_valid_ipv4(b[tail_start..b.len()]) {
+                return false
+            }
+            groups += 2u64
+            cur_hex = 0u64
+            i = b.len()
+            break
+        }
+        if !is_hex_byte(ch) {
+            return false
+        }
+        cur_hex += 1u64
+        if cur_hex > 4u64 {
+            return false
+        }
+        i += 1u64
+    }
+    if cur_hex > 0u64 {
+        groups += 1u64
+    }
+    if colons < 2u64 && double_colons == 0u64 {
+        return false
+    }
+    if double_colons > 0u64 {
+        groups < 8u64
+    } else {
+        groups == 8u64
+    }
+}
+
+pub fn is_valid_ip_literal(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() {
+        return false
+    }
+    if b[0u64] == 91u8 && b[b.len() - 1u64] == 93u8 && b.len() >= 4u64 {
+        return is_valid_ipv6(b[1u64..b.len() - 1u64])
+    }
+    is_valid_ipv4(b) || is_valid_ipv6(b)
+}
+
+priv fn normalize_ip_slice(slice_raw: [u8]) -> Option<str> {
+    let (s, e) = trim_ows_span(slice_raw, 0u64, slice_raw.len())
+    if s >= e {
+        return .None
+    }
+    let slice = slice_raw[s..e]
+    if slice[0u64] == 91u8 && slice[slice.len() - 1u64] == 93u8 && slice.len() >= 4u64 {
+        let inner = slice[1u64..slice.len() - 1u64]
+        if is_valid_ipv6(inner) {
+            return (try std.text.from_utf8_slice(inner)).ok()
+        }
+        return .None
+    }
+    if is_valid_ipv4(slice) || is_valid_ipv6(slice) {
+        return (try std.text.from_utf8_slice(slice)).ok()
+    }
+    .None
+}
+
+priv fn normalize_ip_entry(raw: str) -> Option<str> {
+    let b: [u8] = raw
+    normalize_ip_slice(b)
+}
+
+// Walks raw HTTP header bytes for all `X-Forwarded-For` lines without UTF-8-dropping
+// obs-text lines, splits on ',' on raw bytes, and validates the rightmost-untrusted IP.
+pub fn extract_client_ip_from_header_bytes(headers_raw: [u8], trusted_hops: u64) -> Option<str> {
+    if trusted_hops == 0u64 || headers_raw.is_empty() {
+        return .None
+    }
+    let name_b: [u8] = "x-forwarded-for"
+    let spans: Vec<Span> = []
+    let pos: u64 = 0u64
+    let end = headers_raw.len()
+    while pos < end {
+        let line_start = pos
+        let line_end = end
+        while pos < end {
+            if headers_raw[pos] == 13u8 && pos + 1u64 < end && headers_raw[pos + 1u64] == 10u8 {
+                line_end = pos
+                pos += 2u64
+                break
+            }
+            pos += 1u64
+        }
+        if line_end == line_start {
+            continue
+        }
+        let colon = line_start
+        while colon < line_end && headers_raw[colon] != 58u8 {
+            colon += 1u64
+        }
+        if colon == line_end {
+            continue
+        }
+        if colon - line_start != name_b.len() {
+            continue
+        }
+        let match_name = true
+        let k: u64 = 0u64
+        while k < name_b.len() {
+            if ascii_lower_byte(headers_raw[line_start + k]) != name_b[k] {
+                match_name = false
+                break
+            }
+            k += 1u64
+        }
+        if !match_name {
+            continue
+        }
+        let i = colon + 1u64
+        while i <= line_end {
+            let start = i
+            while i < line_end && headers_raw[i] != 44u8 {
+                i += 1u64
+            }
+            let (ts, te) = trim_ows_span(headers_raw, start, i)
+            if ts < te {
+                spans.push(Span { start: ts, end: te })
+            }
+            if i == line_end {
+                break
+            }
+            i += 1u64
+        }
+    }
+    if spans.len() < trusted_hops {
+        return .None
+    }
+    let chosen = spans[spans.len() - trusted_hops]
+    normalize_ip_slice(headers_raw[chosen.start..chosen.end])
+}
+
+// Walks X-Forwarded-For headers from the right, skipping `trusted_hops` trusted proxies.
+// `trusted_hops == 0` never trusts X-Forwarded-For and returns None.
+pub fn extract_client_ip(xff_headers: [str], trusted_hops: u64) -> Option<str> {
+    if trusted_hops == 0u64 || xff_headers.is_empty() {
+        return .None
+    }
+    let entries: Vec<str> = []
+    let hi: u64 = 0u64
+    while hi < xff_headers.len() {
+        let b: [u8] = xff_headers[hi]
+        let i: u64 = 0u64
+        while i <= b.len() {
+            let start = i
+            while i < b.len() && b[i] != 44u8 {
+                i += 1u64
+            }
+            let (ts, te) = trim_ows_span(b, start, i)
+            if ts < te {
+                if (try std.text.from_utf8_slice(b[ts..te])).ok() is .Some(part) {
+                    entries.push(part)
+                }
+            }
+            if i == b.len() {
+                break
+            }
+            i += 1u64
+        }
+        hi += 1u64
+    }
+    if entries.len() < trusted_hops {
+        return .None
+    }
+    let idx = entries.len() - trusted_hops
+    normalize_ip_entry(entries[idx])
+}
+
+pub struct RequestIdConfig {
+    pub header: str = "x-request-id"
+    pub trust_incoming: bool = true
+}
+
+pub fn is_valid_request_id(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > 128u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch = b[i]
+        let ok = (ch >= 48u8 && ch <= 57u8)
+            || (ch >= 65u8 && ch <= 90u8)
+            || (ch >= 97u8 && ch <= 122u8)
+            || ch == 45u8
+            || ch == 46u8
+            || ch == 95u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn push_hex_u64(mut out: std.bytes.Bytes, v: u64) {
+    let shift: u64 = 60u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let nib = (v >> shift) & 15u64
+        out.push_byte(std.enc.hex_digit_lower(nib))
+        if shift >= 4u64 {
+            shift -= 4u64
+        }
+        i += 1u64
+    }
+}
+
+pub fn generate_request_id() -> str {
+    let now = std.perf.now_ns()
+    let seq = std.sync.next_unique_id()
+    let out = std.bytes.Bytes.with_capacity(33u64)
+    push_hex_u64(mut out, now)
+    out.push_byte(45u8)
+    push_hex_u64(mut out, seq)
+    out.to_str() ?? "0"
+}
+
+pub fn normalize_request_id_header(name: str) -> str {
+    if !is_safe_header_name(name) {
+        return "x-request-id"
+    }
+    let b: [u8] = name
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len() {
+        out.push_byte(ascii_lower_byte(b[i]))
+        i += 1u64
+    }
+    out.to_str() ?? "x-request-id"
+}
+
+pub fn resolve_request_id(cfg: RequestIdConfig, incoming: Option<str>) -> str {
+    if cfg.trust_incoming {
+        if incoming is .Some(val) {
+            let b: [u8] = val
+            let (s, e) = trim_ows_span(b, 0u64, b.len())
+            if s < e {
+                if (try std.text.from_utf8_slice(b[s..e])).ok() is .Some(trimmed) {
+                    if is_valid_request_id(trimmed) {
+                        return trimmed
+                    }
+                }
+            }
+        }
+    }
+    generate_request_id()
+}
+
+pub fn res_has_header_ci(headers: [Header], name_lower: str) -> bool {
+    let nb: [u8] = name_lower
+    let i: u64 = 0u64
+    while i < headers.len() {
+        let hb: [u8] = headers[i].name
+        if hb.len() == nb.len() {
+            let k: u64 = 0u64
+            let eq = true
+            while k < hb.len() {
+                if ascii_lower_byte(hb[k]) != nb[k] {
+                    eq = false
+                    break
+                }
+                k += 1u64
+            }
+            if eq {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}

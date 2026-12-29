@@ -10,6 +10,7 @@ pub struct LogEntry {
     pub path: str
     pub status: u16
     pub elapsed_ns: u64
+    pub request_id: str = ""
 }
 
 pub shareable service AccessLogger default AccessLogger.None {
@@ -27,7 +28,32 @@ pub layer AccessLogger.Stderr: AccessLogger needs { std.sys.Stdio } {
         let centi = (us % 1000u64) / 10u64
         let d1 = centi / 10u64
         let d2 = centi % 10u64
-        std.sys.Stdio.eprintln("${entry.method.as_str()} ${entry.path} ${entry.status} ${ms_whole}.${d1}${d2}ms")
+        if entry.request_id.is_empty() {
+            std.sys.Stdio.eprintln("${entry.method.as_str()} ${entry.path} ${entry.status} ${ms_whole}.${d1}${d2}ms")
+        } else {
+            std.sys.Stdio.eprintln("${entry.method.as_str()} ${entry.path} ${entry.status} ${ms_whole}.${d1}${d2}ms rid=${entry.request_id}")
+        }
+    }
+}
+
+pub layer AccessLogger.JsonStderr: AccessLogger needs { std.sys.Stdio } {
+    fn log(entry: LogEntry) {
+        let out = std.bytes.Bytes.with_capacity(128u64)
+        let opts = std.json.PutStrOptions {}
+        out.push_str(r#"{"method":"#)
+        std.json.push_str_with(mut out, entry.method.as_str(), opts)
+        out.push_str(r#","path":"#)
+        std.json.push_str_with(mut out, entry.path, opts)
+        out.push_str(r#","status":"#)
+        out.push_u64(entry.status.to_u64())
+        out.push_str(r#","elapsed_ns":"#)
+        out.push_u64(entry.elapsed_ns)
+        if !entry.request_id.is_empty() {
+            out.push_str(r#","request_id":"#)
+            std.json.push_str_with(mut out, entry.request_id, opts)
+        }
+        out.push_byte(125u8)
+        std.sys.Stdio.eprintln(out.to_str() ?? "{}")
     }
 }
 
@@ -41,6 +67,7 @@ pub struct Ctx<S> {
     priv locals: Vec<KeyVal>
     pub now_sec: i64
     pub started_ns: u64
+    pub conn_id: u64 = 0u64
     pub state: S
 }
 
@@ -54,6 +81,7 @@ pub struct HostCtx {
     priv locals: Vec<KeyVal>
     pub now_sec: i64
     pub started_ns: u64
+    pub conn_id: u64 = 0u64
 }
 
 pub struct CtxScratch {
@@ -66,6 +94,9 @@ pub struct CtxScratch {
     pub pending_publishes: Vec<SsePublish>
     pub pending_sse_log: PendingSseLog
     pub force_close_conn: bool
+    pub conn_id: u64 = 0u64
+    pub rate_tables: Vec<RateLimitTable>
+    pub last_rate_decision: Option<RateLimitDecision>
 }
 
 pub fn CtxScratch.new() -> CtxScratch {
@@ -79,6 +110,9 @@ pub fn CtxScratch.new() -> CtxScratch {
         pending_publishes: []
         pending_sse_log: PendingSseLog {}
         force_close_conn: false
+        conn_id: 0u64
+        rate_tables: []
+        last_rate_decision: .None
     }
 }
 
@@ -101,6 +135,7 @@ priv fn emit_pending_sse_log(mut scratch: CtxScratch, status: u16) needs { Acces
             path: scratch.pending_sse_log.path.clone()
             status: status
             elapsed_ns: elapsed
+            request_id: scratch.pending_sse_log.request_id.clone()
         })
         scratch.pending_sse_log = PendingSseLog {}
     }
@@ -340,6 +375,40 @@ pub fn Ctx.set_local<S>(mut c: Ctx<S>, key: str, value: str) {
     upsert_kv(mut c.locals, key, value)
 }
 
+pub fn Ctx.bearer_token<S>(c: Ctx<S>) -> Option<str> {
+    let .Some(h) = c.header("authorization") else {
+        return .None
+    }
+    parse_bearer_token(h)
+}
+
+pub fn Ctx.basic_auth<S>(c: Ctx<S>) -> Option<BasicCreds> {
+    let .Some(h) = c.header("authorization") else {
+        return .None
+    }
+    parse_basic_auth(h)
+}
+
+pub fn Ctx.client_ip<S>(c: Ctx<S>, trusted_hops: u64) -> Option<str> {
+    extract_client_ip_from_header_bytes(c.headers_raw.view_of(), trusted_hops)
+}
+
+pub fn Ctx.request_id<S>(c: Ctx<S>) -> str {
+    lookup_kv(c.locals.view_of(), REQUEST_ID_LOCAL_KEY) ?? ""
+}
+
+pub fn Ctx.multipart<S>(c: Ctx<S>, cfg: MultipartConfig) -> Result<MultipartForm, MultipartError> {
+    let cts = c.headers_all_opt("content-type")
+    if cts.len() != 1u64 {
+        return .Err(.InvalidContentType)
+    }
+    parse_multipart(cts[0u64], c.body_view(), cfg)
+}
+
+pub fn Ctx.multipart_default<S>(c: Ctx<S>) -> Result<MultipartForm, MultipartError> {
+    c.multipart(MultipartConfig {})
+}
+
 pub fn HostCtx.param(c: HostCtx, name: str) -> Option<str> {
     lookup_kv(c.params.view_of(), name)
 }
@@ -398,6 +467,15 @@ pub fn HostCtx.headers_all(c: HostCtx, name_lower: str) -> Vec<str> {
     lookup_headers_all_in(c.headers_raw, name_lower)
 }
 
+pub fn HostCtx.headers_all_opt(c: HostCtx, name_lower: str) -> Vec<Option<str>> {
+    if c.headers_raw.is_empty() {
+        return []
+    }
+    let hb = c.headers_raw.view_of()
+    let nb: [u8] = name_lower
+    find_all_headers_opt(hb, Span { start: 0u64, end: hb.len() }, nb)
+}
+
 pub fn HostCtx.cookie(c: HostCtx, name: str) -> Option<str> {
     find_cookie_in_header_bytes(c.headers_raw.view_of(), name)
 }
@@ -432,6 +510,40 @@ pub fn HostCtx.json<T: std.Json>(c: HostCtx) -> Result<T, std.json.Bad> {
 
 pub fn HostCtx.local(c: HostCtx, key: str) -> Option<str> {
     lookup_kv(c.locals.view_of(), key)
+}
+
+pub fn HostCtx.bearer_token(c: HostCtx) -> Option<str> {
+    let .Some(h) = c.header("authorization") else {
+        return .None
+    }
+    parse_bearer_token(h)
+}
+
+pub fn HostCtx.basic_auth(c: HostCtx) -> Option<BasicCreds> {
+    let .Some(h) = c.header("authorization") else {
+        return .None
+    }
+    parse_basic_auth(h)
+}
+
+pub fn HostCtx.client_ip(c: HostCtx, trusted_hops: u64) -> Option<str> {
+    extract_client_ip_from_header_bytes(c.headers_raw.view_of(), trusted_hops)
+}
+
+pub fn HostCtx.request_id(c: HostCtx) -> str {
+    lookup_kv(c.locals.view_of(), REQUEST_ID_LOCAL_KEY) ?? ""
+}
+
+pub fn HostCtx.multipart(c: HostCtx, cfg: MultipartConfig) -> Result<MultipartForm, MultipartError> {
+    let cts = c.headers_all_opt("content-type")
+    if cts.len() != 1u64 {
+        return .Err(.InvalidContentType)
+    }
+    parse_multipart(cts[0u64], c.body_raw.view_of(), cfg)
+}
+
+pub fn HostCtx.multipart_default(c: HostCtx) -> Result<MultipartForm, MultipartError> {
+    c.multipart(MultipartConfig {})
 }
 
 pub fn HostCtx.elapsed_ns(c: HostCtx) -> u64 {
@@ -565,6 +677,7 @@ pub fn build_ctx_reused<S>(
         locals: []
         now_sec: now_sec
         started_ns: started_ns
+        conn_id: scratch.conn_id
         state: move state
     }
 }
@@ -614,6 +727,7 @@ pub fn ctx_from_host<S>(move hc: HostCtx, move state: S) -> Ctx<S> {
         locals: move hc.locals
         now_sec: hc.now_sec
         started_ns: hc.started_ns
+        conn_id: hc.conn_id
         state: move state
     }
 }
@@ -629,5 +743,6 @@ pub fn to_host_ctx<S>(c: Ctx<S>) -> HostCtx {
         locals: c.locals.clone()
         now_sec: c.now_sec
         started_ns: c.started_ns
+        conn_id: c.conn_id
     }
 }

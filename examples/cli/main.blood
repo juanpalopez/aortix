@@ -240,6 +240,48 @@ priv fn build_demo_app() -> aortix.App<()> {
         .get("/private/events") { _ =>
             aortix.sse_subscribe("private-room")
         }
+        .with_request_id(aortix.RequestIdConfig {})
+        .group("/v4-limited") { move g =>
+            g.with_rate_limit(aortix.RateLimitConfig {
+                requests: 2u64
+                window_sec: 60u64
+                burst: 2u64
+                key_source: .ConnId
+            })
+            .get("/ping") { ctx => aortix.text("pong:${ctx.conn_id}:${ctx.request_id()}") }
+        }
+        .group("/v4-global-rl") { move g =>
+            g.with_rate_limit(aortix.RateLimitConfig {
+                requests: 2u64
+                window_sec: 60u64
+                burst: 2u64
+                key_source: .Global
+            })
+            .get("/ping") { _ => aortix.text("global-ok") }
+        }
+        .get("/v4/auth") { ctx =>
+            let tok = ctx.bearer_token() ?? "none"
+            let ip = ctx.client_ip(1u64) ?? "none"
+            let basic = match ctx.basic_auth() {
+                .Some(c) => "${c.user}:${c.pass}"
+                .None => "none"
+            }
+            aortix.text("tok=$tok basic=$basic ip=$ip rid=${ctx.request_id()}")
+                .with_set_cookie(aortix.Cookie.new("__Host-demo", "ok").path("/").secure().http_only().same_site(.Lax))
+        }
+        .post("/v4/upload") { ctx =>
+            match ctx.multipart(aortix.MultipartConfig { max_file_bytes: 1024u64, ..aortix.MultipartConfig {} }) {
+                .Ok(form) => {
+                    let note = form.field("note") ?? ""
+                    let fname = match form.file("file") {
+                        .Some(f) => "${f.safe_filename() ?? "bad"}:${f.data.len()}"
+                        .None => "none"
+                    }
+                    aortix.text("note=$note file=$fname")
+                }
+                .Err(e) => e.into_res()
+            }
+        }
         .on_not_found { _ => aortix.not_found("route not found") }
 }
 

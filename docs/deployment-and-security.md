@@ -42,8 +42,8 @@ location /events {
 ## Security posture
 
 - **HTTP/1.1 anti-smuggling:** Strict `tchar` + single `Host`, blocks `TE+CL`, duplicate `TE`, bare LF, and bad `chunk-ext`.
-- **Header & path safety:** CRLF/NUL guards everywhere; `.`/`..` and symlink containment on static files.
-- **Schema DoS guards:** `O(n log n)` deep duplicate-key checks and 64-issue `422` cap.
+- **Header, cookie & upload safety:** CRLF/NUL guards everywhere; RFC 6265bis case-insensitive `__Host-`/`__Secure-` checks; duplicate `Content-Type`/boundary/header rejection and `/` + `\` filename sanitization in `multipart/form-data`.
+- **Static & DoS guards:** Single-open `ReadNonBlockNoFollow` symlink/FIFO containment, multi-range `200` fallback, raw-byte rightmost `X-Forwarded-For` IP extraction, bounded GCRA rate limiting (`429`), `O(n log n)` deep duplicate-key checks, and 64-issue `422` cap.
 - **Supply chain:** Zero external deps, 40-char SHA-pinned CI actions, **Blood Scan Grade A** (`Gate: Clear`).
 
 Vulnerability reporting: [`SECURITY.md`](https://github.com/pichxyaponn/aortix/blob/main/SECURITY.md).

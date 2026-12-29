@@ -107,10 +107,13 @@ pub fn main() -> u8 {
     0u8
 }
 
-test "external aortix package consumer smoke (v0.1 + v0.2 + v0.3 public API)" {
+test "external aortix package consumer smoke (v0.1 + v0.2 + v0.3 + v0.4 public API)" {
     let hub = aortix.SseHub.default()
     defer hub.release()
+    let lim = aortix.RateLimiter.new(aortix.RateLimitConfig { requests: 2u64, window_sec: 10u64, burst: 2u64, ..aortix.RateLimitConfig {} })
+    defer lim.release()
     provide { std.sys.MemFs, std.sys.Clock.Fixed, ConsumerHost, aortix.AccessLogger.None } {
+        std.sys.write_text("ext_range.txt", "0123456789")?
         let app = aortix.App.with_state(ConsumerState { tag: "ext" })
             .static_text("/plaintext", "Hello, World!")
             .with_config(aortix.AppConfig { server_name: "Consumer", ..aortix.AppConfig {} })
@@ -118,7 +121,8 @@ test "external aortix package consumer smoke (v0.1 + v0.2 + v0.3 public API)" {
             .with_compression(aortix.CompressionConfig { min_bytes: 32u64, ..aortix.CompressionConfig {} })
             .with_security_headers()
             .with_default_header("X-Consumer", "ok")
-            .with_openapi(aortix.OpenApiConfig { title: "Consumer API", version: "0.3.0", ..aortix.OpenApiConfig {} })
+            .with_request_id(aortix.RequestIdConfig {})
+            .with_openapi(aortix.OpenApiConfig { title: "Consumer API", version: "0.4.0", ..aortix.OpenApiConfig {} })
             .post("/ping") { ctx =>
                 aortix.json(PingResp { ok: true, size: ctx.body_len() })
             }
@@ -152,6 +156,21 @@ test "external aortix package consumer smoke (v0.1 + v0.2 + v0.3 public API)" {
             .post("/events") { ctx =>
                 aortix.text("ok").with_status(202u16).with_sse_publish("news", aortix.SseEvent.named("msg", ctx.body_str()))
             }
+            .get("/v4/auth") { ctx =>
+                let tok = ctx.bearer_token() ?? ""
+                let ip = ctx.client_ip(1u64) ?? ""
+                let ok_eq = aortix.const_eq_str(tok, "tok1")
+                aortix.text("$ok_eq:$ip:${ctx.request_id()}")
+                    .with_set_cookie(aortix.Cookie.new("__Host-s", "v1").path("/").secure().http_only())
+            }
+            .post("/v4/up") { ctx =>
+                match ctx.multipart_default() {
+                    .Ok(f) => aortix.text(f.field("k") ?? "")
+                    .Err(e) => e.into_res()
+                }
+            }
+            .doc(aortix.RouteDoc.new("Upload").with_multipart_body(aortix.Schema.object().prop("k", aortix.Schema.string())))
+            .get("/v4/range") { _ => aortix.file("ext_range.txt", "text/plain") }
             .host_get("/err", 1u64)
             .on_error { _ctx, err =>
                 aortix.json(ConsumerErr { status: err.status_code(), msg: err.message() }).with_status(err.status_code())
@@ -163,6 +182,7 @@ test "external aortix package consumer smoke (v0.1 + v0.2 + v0.3 public API)" {
         assert r1.raw.contains("Vary: Origin, Accept-Encoding\r\n")
         assert r1.raw.contains("X-Content-Type-Options: nosniff\r\n")
         assert r1.raw.contains("X-Consumer: ok\r\n")
+        assert r1.raw.contains("x-request-id: ")
 
         let r2 = app.handle_raw("POST /ping HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
         assert r2.status == 200u16 && r2.body == r#"{"ok":true,"size":5}"#
@@ -186,6 +206,15 @@ test "external aortix package consumer smoke (v0.1 + v0.2 + v0.3 public API)" {
         let r_sse = app.handle_raw_with_hub("GET /events HTTP/1.1\r\nHost: localhost\r\nLast-Event-ID: 1\r\n\r\n", hub)
         assert r_sse.status == 200u16 && r_sse.raw.contains("Content-Type: text/event-stream\r\n")
         assert r_sse.decoded_chunked_body().contains("v03-replay")
+
+        assert lim.check("k", 1000u64).allowed && lim.check("k", 1000u64).allowed && !lim.check("k", 1000u64).allowed
+        let r_v4a = app.handle_raw("GET /v4/auth HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok1\r\nX-Forwarded-For: 203.0.113.1\r\nX-Request-Id: ext-rid\r\n\r\n")
+        assert r_v4a.status == 200u16 && r_v4a.body == "true:203.0.113.1:ext-rid" && r_v4a.raw.contains("Set-Cookie: __Host-s=v1; Path=/; Secure; HttpOnly\r\n")
+        let mp = "--b\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nval\r\n--b--"
+        let r_v4u = app.handle_raw("POST /v4/up HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: ${mp.len()}\r\n\r\n$mp")
+        assert r_v4u.status == 200u16 && r_v4u.body == "val"
+        let r_v4r = app.handle_raw("GET /v4/range HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-3\r\n\r\n")
+        assert r_v4r.status == 206u16 && r_v4r.body == "0123" && r_v4r.raw.contains("Content-Range: bytes 0-3/10\r\n")
 
         let r_err = app.test_get("/err")
         assert r_err.status == 418u16 && r_err.body == r#"{"status":418,"msg":"teapot"}"#

@@ -1,0 +1,686 @@
+namespace aortix
+
+@derive(Copy, std.Eq)
+pub struct MultipartConfig {
+    pub max_parts: u64 = 32u64
+    pub max_header_bytes: u64 = 4096u64
+    pub max_field_bytes: u64 = 65536u64
+    pub max_file_bytes: u64 = 1048576u64
+    pub max_preamble_bytes: u64 = 4096u64
+}
+
+pub enum MultipartError {
+    InvalidContentType
+    Malformed { msg: str }
+    TooManyParts
+    HeadersTooLarge
+    PartTooLarge
+}
+
+pub fn MultipartError.status_code(e: MultipartError) -> u16 {
+    match e {
+        .InvalidContentType => 400u16
+        .Malformed { .. } => 400u16
+        .TooManyParts => 413u16
+        .HeadersTooLarge => 413u16
+        .PartTooLarge => 413u16
+    }
+}
+
+pub fn MultipartError.message(e: MultipartError) -> str {
+    match e {
+        .InvalidContentType => "expected multipart/form-data Content-Type with valid boundary"
+        .Malformed { msg } => msg.clone()
+        .TooManyParts => "too many multipart parts"
+        .HeadersTooLarge => "multipart part headers too large"
+        .PartTooLarge => "multipart part exceeds size limit"
+    }
+}
+
+pub fn MultipartError.into_res(e: MultipartError) -> Res {
+    status_text(e.status_code(), e.message())
+}
+
+pub struct MultipartPart {
+    pub name: str
+    pub filename: Option<str>
+    pub content_type: str
+    pub data: std.bytes.Bytes
+}
+
+pub struct MultipartForm {
+    pub parts: Vec<MultipartPart>
+}
+
+pub fn MultipartPart.text(p: MultipartPart) -> Option<str> {
+    (try p.data.to_str()).ok()
+}
+
+pub fn sanitize_upload_filename(raw: str) -> Option<str> {
+    let b: [u8] = raw
+    if b.is_empty() {
+        return .None
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch = b[i]
+        if ch < 32u8 || ch == 127u8 {
+            return .None
+        }
+        if ch == 47u8 || ch == 92u8 {
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let end = b.len()
+    while end > start && (b[end - 1u64] == 32u8 || b[end - 1u64] == 46u8) {
+        end -= 1u64
+    }
+    if end <= start || end - start > 255u64 {
+        return .None
+    }
+    let clean = match try std.text.from_utf8_slice(b[start..end]) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    if clean == "." || clean == ".." {
+        return .None
+    }
+    .Some(clean)
+}
+
+pub fn MultipartPart.safe_filename(p: MultipartPart) -> Option<str> {
+    let .Some(raw) = p.filename else {
+        return .None
+    }
+    sanitize_upload_filename(raw)
+}
+
+pub fn MultipartForm.field(f: MultipartForm, name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < f.parts.len() {
+        if f.parts[i].name == name {
+            return f.parts[i].text()
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn MultipartForm.fields_all(f: MultipartForm, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < f.parts.len() {
+        if f.parts[i].name == name {
+            if f.parts[i].text() is .Some(t) {
+                out.push(t)
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn MultipartForm.file(f: MultipartForm, name: str) -> Option<MultipartPart> {
+    let i: u64 = 0u64
+    while i < f.parts.len() {
+        if f.parts[i].name == name && f.parts[i].filename.is_some() {
+            return .Some(f.parts[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn MultipartForm.files_all(f: MultipartForm, name: str) -> Vec<MultipartPart> {
+    let out: Vec<MultipartPart> = []
+    let i: u64 = 0u64
+    while i < f.parts.len() {
+        if f.parts[i].name == name && f.parts[i].filename.is_some() {
+            out.push(f.parts[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn is_rfc2046_bchar(ch: u8) -> bool {
+    (ch >= 48u8 && ch <= 57u8)
+        || (ch >= 65u8 && ch <= 90u8)
+        || (ch >= 97u8 && ch <= 122u8)
+        || ch == 39u8
+        || ch == 40u8
+        || ch == 41u8
+        || ch == 43u8
+        || ch == 44u8
+        || ch == 45u8
+        || ch == 46u8
+        || ch == 47u8
+        || ch == 58u8
+        || ch == 61u8
+        || ch == 63u8
+        || ch == 32u8
+}
+
+priv fn is_valid_boundary(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > 70u64 {
+        return false
+    }
+    if b[b.len() - 1u64] == 32u8 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < b.len() {
+        if !is_rfc2046_bchar(b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn eq_ci_slice(b: [u8], start: u64, end: u64, target_lower: str) -> bool {
+    let tb: [u8] = target_lower
+    if end - start != tb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < tb.len() {
+        if ascii_lower_byte(b[start + i]) != tb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// Parses a parameter value starting at `pos` (either quoted or unquoted up to ';').
+// When `keep_raw_backslash` is true (RFC 7578 Content-Disposition), `\` is kept verbatim
+// unless escaping `"` so Windows paths like `C:\tmp\file.bin` are preserved for sanitization.
+priv fn parse_header_param_value(b: [u8], pos: u64, keep_raw_backslash: bool) -> Option<(str, u64)> {
+    let len = b.len()
+    let i = pos
+    while i < len && (b[i] == 32u8 || b[i] == 9u8) {
+        i += 1u64
+    }
+    if i >= len {
+        return .Some(("", i))
+    }
+    if b[i] == 34u8 {
+        i += 1u64
+        let out = std.bytes.Bytes.with_capacity(32u64)
+        while i < len {
+            let ch = b[i]
+            if ch == 34u8 {
+                let s = match try out.to_str() {
+                    .Ok(v) => v
+                    .Err(_) => return .None
+                }
+                return .Some((s, i + 1u64))
+            }
+            if ch == 92u8 {
+                if i + 1u64 >= len {
+                    return .None
+                }
+                let esc = b[i + 1u64]
+                if esc < 32u8 && esc != 9u8 {
+                    return .None
+                }
+                if keep_raw_backslash {
+                    if esc == 34u8 || esc == 92u8 {
+                        out.push_byte(esc)
+                    } else {
+                        out.push_byte(92u8)
+                        out.push_byte(esc)
+                    }
+                    i += 2u64
+                    continue
+                }
+                out.push_byte(esc)
+                i += 2u64
+                continue
+            }
+            if ch < 32u8 && ch != 9u8 {
+                return .None
+            }
+            out.push_byte(ch)
+            i += 1u64
+        }
+        return .None
+    }
+    let start = i
+    while i < len && b[i] != 59u8 {
+        let ch = b[i]
+        if ch < 32u8 || ch >= 127u8 || ch == 34u8 || ch == 92u8 {
+            return .None
+        }
+        i += 1u64
+    }
+    let end = i
+    while end > start && (b[end - 1u64] == 32u8 || b[end - 1u64] == 9u8) {
+        end -= 1u64
+    }
+    let k = start
+    while k < end {
+        if b[k] == 32u8 || b[k] == 9u8 {
+            return .None
+        }
+        k += 1u64
+    }
+    let s = match try std.text.from_utf8_slice(b[start..end]) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    .Some((s, i))
+}
+
+pub fn extract_multipart_boundary(content_type: str) -> Option<str> {
+    let b: [u8] = content_type
+    let len = b.len()
+    let i: u64 = 0u64
+    while i < len && (b[i] == 32u8 || b[i] == 9u8) {
+        i += 1u64
+    }
+    let mt_start = i
+    while i < len && b[i] != 59u8 {
+        i += 1u64
+    }
+    let mt_end = i
+    while mt_end > mt_start && (b[mt_end - 1u64] == 32u8 || b[mt_end - 1u64] == 9u8) {
+        mt_end -= 1u64
+    }
+    if !eq_ci_slice(b, mt_start, mt_end, "multipart/form-data") {
+        return .None
+    }
+
+    let found_boundary: Option<str> = .None
+    while i < len {
+        if b[i] != 59u8 {
+            return .None
+        }
+        i += 1u64
+        while i < len && (b[i] == 32u8 || b[i] == 9u8) {
+            i += 1u64
+        }
+        if i >= len {
+            break
+        }
+        let k_start = i
+        while i < len && b[i] != 61u8 && b[i] != 59u8 {
+            i += 1u64
+        }
+        let k_end = i
+        while k_end > k_start && (b[k_end - 1u64] == 32u8 || b[k_end - 1u64] == 9u8) {
+            k_end -= 1u64
+        }
+        if i >= len || b[i] != 61u8 {
+            return .None
+        }
+        i += 1u64
+        let .Some((val, next_i)) = parse_header_param_value(b, i, false) else {
+            return .None
+        }
+        i = next_i
+        while i < len && (b[i] == 32u8 || b[i] == 9u8) {
+            i += 1u64
+        }
+        if eq_ci_slice(b, k_start, k_end, "boundary") {
+            if found_boundary.is_some() {
+                // Reject duplicate boundary parameters (anti-parser-differential).
+                return .None
+            }
+            if !is_valid_boundary(val) {
+                return .None
+            }
+            found_boundary = .Some(val)
+        }
+    }
+    found_boundary
+}
+
+priv fn bytes_eq_at(buf: [u8], pos: u64, pat: [u8]) -> bool {
+    if pos + pat.len() > buf.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < pat.len() {
+        if buf[pos + i] != pat[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// Checks bytes immediately after `--boundary`.
+// Returns: 0 = not a boundary line, 1 = next part (next_pos after CRLF), 2 = closing `--`.
+priv fn classify_after_boundary(buf: [u8], after_pos: u64) -> (u8, u64) {
+    let len = buf.len()
+    if after_pos + 2u64 <= len && buf[after_pos] == 45u8 && buf[after_pos + 1u64] == 45u8 {
+        let p = after_pos + 2u64
+        while p < len && (buf[p] == 32u8 || buf[p] == 9u8) {
+            p += 1u64
+        }
+        if p == len {
+            return (2u8, p)
+        }
+        if p + 1u64 < len && buf[p] == 13u8 && buf[p + 1u64] == 10u8 {
+            return (2u8, p + 2u64)
+        }
+        return (0u8, after_pos)
+    }
+    let p = after_pos
+    while p < len && (buf[p] == 32u8 || buf[p] == 9u8) {
+        p += 1u64
+    }
+    if p + 1u64 < len && buf[p] == 13u8 && buf[p + 1u64] == 10u8 {
+        return (1u8, p + 2u64)
+    }
+    (0u8, after_pos)
+}
+
+priv struct ParsedDisposition {
+    name: str
+    filename: Option<str>
+}
+
+priv fn parse_content_disposition(val: str) -> Option<ParsedDisposition> {
+    let b: [u8] = val
+    let len = b.len()
+    let i: u64 = 0u64
+    while i < len && (b[i] == 32u8 || b[i] == 9u8) {
+        i += 1u64
+    }
+    let dt_start = i
+    while i < len && b[i] != 59u8 {
+        i += 1u64
+    }
+    let dt_end = i
+    while dt_end > dt_start && (b[dt_end - 1u64] == 32u8 || b[dt_end - 1u64] == 9u8) {
+        dt_end -= 1u64
+    }
+    if !eq_ci_slice(b, dt_start, dt_end, "form-data") {
+        return .None
+    }
+
+    let found_name: Option<str> = .None
+    let found_filename: Option<str> = .None
+    while i < len {
+        if b[i] != 59u8 {
+            return .None
+        }
+        i += 1u64
+        while i < len && (b[i] == 32u8 || b[i] == 9u8) {
+            i += 1u64
+        }
+        if i >= len {
+            break
+        }
+        let k_start = i
+        while i < len && b[i] != 61u8 && b[i] != 59u8 {
+            i += 1u64
+        }
+        let k_end = i
+        while k_end > k_start && (b[k_end - 1u64] == 32u8 || b[k_end - 1u64] == 9u8) {
+            k_end -= 1u64
+        }
+        if i >= len || b[i] != 61u8 {
+            return .None
+        }
+        i += 1u64
+        let .Some((pval, next_i)) = parse_header_param_value(b, i, true) else {
+            return .None
+        }
+        i = next_i
+        while i < len && (b[i] == 32u8 || b[i] == 9u8) {
+            i += 1u64
+        }
+        if eq_ci_slice(b, k_start, k_end, "name") {
+            if found_name.is_some() {
+                return .None
+            }
+            found_name = .Some(pval)
+        } else if eq_ci_slice(b, k_start, k_end, "filename") {
+            if found_filename.is_some() {
+                return .None
+            }
+            found_filename = .Some(pval)
+        }
+    }
+    let .Some(name) = found_name else {
+        return .None
+    }
+    if name.is_empty() {
+        return .None
+    }
+    .Some(ParsedDisposition { name: name, filename: found_filename })
+}
+
+priv struct ParsedPartHeaders {
+    name: str
+    filename: Option<str>
+    content_type: str
+    body_start: u64
+}
+
+priv fn parse_part_headers(buf: [u8], start: u64, max_header_bytes: u64) -> Result<ParsedPartHeaders, MultipartError> {
+    let len = buf.len()
+    let limit = if max_header_bytes == 0u64 {
+        len
+    } else if max_header_bytes < len - start {
+        start + max_header_bytes
+    } else {
+        len
+    }
+    let pos = start
+    let disp: Option<ParsedDisposition> = .None
+    let ct: Option<str> = .None
+    let header_count: u64 = 0u64
+
+    while pos < len {
+        if pos - start > max_header_bytes && max_header_bytes > 0u64 {
+            return .Err(.HeadersTooLarge)
+        }
+        if pos + 1u64 < len && buf[pos] == 13u8 && buf[pos + 1u64] == 10u8 {
+            let body_start = pos + 2u64
+            let .Some(d) = disp else {
+                return .Err(.Malformed { msg: "multipart part missing Content-Disposition" })
+            }
+            let default_ct = if d.filename.is_some() { "application/octet-stream" } else { "text/plain; charset=utf-8" }
+            let eff_ct = match ct {
+                .Some(c) => c
+                .None => default_ct
+            }
+            return .Ok(ParsedPartHeaders {
+                name: d.name
+                filename: d.filename
+                content_type: eff_ct
+                body_start: body_start
+            })
+        }
+        header_count += 1u64
+        if header_count > 32u64 {
+            return .Err(.HeadersTooLarge)
+        }
+        // Reject obs-fold leading space/tab.
+        if buf[pos] == 32u8 || buf[pos] == 9u8 {
+            return .Err(.Malformed { msg: "obs-fold not allowed in multipart part headers" })
+        }
+        let line_start = pos
+        let colon: Option<u64> = .None
+        let line_end: Option<u64> = .None
+        while pos < len {
+            if max_header_bytes > 0u64 && pos - start >= max_header_bytes {
+                return .Err(.HeadersTooLarge)
+            }
+            let ch = buf[pos]
+            if ch == 10u8 {
+                return .Err(.Malformed { msg: "bare LF in multipart part headers" })
+            }
+            if ch == 13u8 {
+                if pos + 1u64 < len && buf[pos + 1u64] == 10u8 {
+                    line_end = .Some(pos)
+                    pos += 2u64
+                    break
+                }
+                return .Err(.Malformed { msg: "bare CR in multipart part headers" })
+            }
+            if ch == 58u8 && colon.is_none() {
+                colon = .Some(pos)
+            }
+            pos += 1u64
+        }
+        let .Some(le) = line_end else {
+            if pos >= limit && max_header_bytes > 0u64 {
+                return .Err(.HeadersTooLarge)
+            }
+            return .Err(.Malformed { msg: "unterminated multipart part headers" })
+        }
+        let .Some(col) = colon else {
+            return .Err(.Malformed { msg: "malformed multipart part header" })
+        }
+        if col == line_start {
+            return .Err(.Malformed { msg: "empty multipart header name" })
+        }
+        let name_str = match try std.text.from_utf8_slice(buf[line_start..col]) {
+            .Ok(s) => s
+            .Err(_) => return .Err(.Malformed { msg: "invalid multipart header name" })
+        }
+        if !is_safe_header_name(name_str) {
+            return .Err(.Malformed { msg: "invalid characters in multipart header name" })
+        }
+        let (vs, ve) = trim_ows_span(buf, col + 1u64, le)
+        let val_str = match try std.text.from_utf8_slice(buf[vs..ve]) {
+            .Ok(s) => s
+            .Err(_) => return .Err(.Malformed { msg: "invalid UTF-8 in multipart header value" })
+        }
+        if !val_str.is_empty() && !is_safe_header_part(val_str) {
+            return .Err(.Malformed { msg: "control byte in multipart header value" })
+        }
+        if eq_ci_slice(buf, line_start, col, "content-disposition") {
+            if disp.is_some() {
+                return .Err(.Malformed { msg: "duplicate Content-Disposition header in multipart part" })
+            }
+            let .Some(parsed) = parse_content_disposition(val_str) else {
+                return .Err(.Malformed { msg: "invalid Content-Disposition header" })
+            }
+            disp = .Some(move parsed)
+        } else if eq_ci_slice(buf, line_start, col, "content-type") {
+            if ct.is_some() {
+                return .Err(.Malformed { msg: "duplicate Content-Type header in multipart part" })
+            }
+            if val_str.is_empty() {
+                return .Err(.Malformed { msg: "empty Content-Type header in multipart part" })
+            }
+            ct = .Some(val_str)
+        }
+    }
+    .Err(.Malformed { msg: "unexpected EOF in multipart part headers" })
+}
+
+pub fn parse_multipart(
+    content_type_opt: Option<str>,
+    body: [u8],
+    cfg: MultipartConfig,
+) -> Result<MultipartForm, MultipartError> {
+    let .Some(ct_hdr) = content_type_opt else {
+        return .Err(.InvalidContentType)
+    }
+    let .Some(boundary) = extract_multipart_boundary(ct_hdr) else {
+        return .Err(.InvalidContentType)
+    }
+    let dash_b = std.bytes.Bytes.with_capacity(boundary.len() + 2u64)
+    dash_b.push_str("--")
+    dash_b.push_str(boundary)
+    let dash = dash_b.view_of()
+
+    // Find opening delimiter either at offset 0 or after CRLF within max_preamble_bytes.
+    let pos: u64 = 0u64
+    let open_kind: u8 = 0u8
+    if bytes_eq_at(body, 0u64, dash) {
+        let (k, nxt) = classify_after_boundary(body, dash.len())
+        if k > 0u8 {
+            open_kind = k
+            pos = nxt
+        }
+    }
+    if open_kind == 0u8 {
+        let scan_limit = if cfg.max_preamble_bytes > 0u64 && cfg.max_preamble_bytes < body.len() {
+            cfg.max_preamble_bytes
+        } else {
+            body.len()
+        }
+        let s: u64 = 0u64
+        while s + 2u64 + dash.len() <= body.len() && s <= scan_limit {
+            if body[s] == 13u8 && body[s + 1u64] == 10u8 && bytes_eq_at(body, s + 2u64, dash) {
+                let (k, nxt) = classify_after_boundary(body, s + 2u64 + dash.len())
+                if k > 0u8 {
+                    open_kind = k
+                    pos = nxt
+                    break
+                }
+            }
+            s += 1u64
+        }
+    }
+    if open_kind == 0u8 {
+        return .Err(.Malformed { msg: "missing opening multipart boundary" })
+    }
+    if open_kind == 2u8 {
+        return .Ok(MultipartForm { parts: [] })
+    }
+
+    let parts: Vec<MultipartPart> = []
+    while true {
+        if cfg.max_parts > 0u64 && parts.len() >= cfg.max_parts {
+            return .Err(.TooManyParts)
+        }
+        let ph = match parse_part_headers(body, pos, cfg.max_header_bytes) {
+            .Ok(h) => h
+            .Err(e) => return .Err(e)
+        }
+        let body_start = ph.body_start
+        // Scan for next `\r\n--boundary` followed by `--` or LWSP+CRLF.
+        let scan = body_start
+        let body_end: Option<u64> = .None
+        let next_kind: u8 = 0u8
+        let next_pos: u64 = 0u64
+        while scan + 2u64 + dash.len() <= body.len() {
+            if body[scan] == 13u8 && body[scan + 1u64] == 10u8 && bytes_eq_at(body, scan + 2u64, dash) {
+                let (k, nxt) = classify_after_boundary(body, scan + 2u64 + dash.len())
+                if k > 0u8 {
+                    body_end = .Some(scan)
+                    next_kind = k
+                    next_pos = nxt
+                    break
+                }
+            }
+            scan += 1u64
+        }
+        let .Some(bend) = body_end else {
+            return .Err(.Malformed { msg: "missing closing multipart boundary" })
+        }
+        let part_len = bend - body_start
+        let size_limit = if ph.filename.is_some() { cfg.max_file_bytes } else { cfg.max_field_bytes }
+        if size_limit > 0u64 && part_len > size_limit {
+            return .Err(.PartTooLarge)
+        }
+        let data = std.bytes.Bytes.with_capacity(part_len)
+        if part_len > 0u64 {
+            data.push_bytes(body[body_start..bend])
+        }
+        parts.push(MultipartPart {
+            name: ph.name
+            filename: ph.filename
+            content_type: ph.content_type
+            data: move data
+        })
+        if next_kind == 2u8 {
+            return .Ok(MultipartForm { parts: move parts })
+        }
+        pos = next_pos
+    }
+    .Ok(MultipartForm { parts: move parts })
+}

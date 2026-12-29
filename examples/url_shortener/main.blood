@@ -198,6 +198,7 @@ priv fn build_shortener_app(web_root: str) -> aortix.App<()> {
             ..aortix.AppConfig {}
         })
         .with_access_log()
+        .with_request_id(aortix.RequestIdConfig {})
         .with_openapi(aortix.OpenApiConfig {
             title: "Aortix URL Shortener API"
             version: "1.0.0"
@@ -239,7 +240,7 @@ priv fn build_shortener_app(web_root: str) -> aortix.App<()> {
                 .group("/admin") { move admin =>
                     admin.before { mut ctx =>
                         if ctx.header("x-api-key") is .Some(k) {
-                            if k == "dev-admin-key" {
+                            if aortix.const_eq_str(k, "dev-admin-key") {
                                 ctx.set_local("admin", "1")
                                 return .Next
                             }

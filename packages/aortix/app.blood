@@ -127,6 +127,7 @@ pub struct App<S> {
     pub config: AppConfig
     pub cors: Option<CorsConfig>
     pub compression: Option<CompressionConfig>
+    pub request_id: Option<RequestIdConfig>
     pub default_headers: Vec<DefaultHeader>
     pub openapi: Option<OpenApiConfig>
     pub named_schemas: Vec<NamedSchema>
@@ -157,6 +158,7 @@ pub struct App<S> {
     priv scalar_docs_gzip_tpl: Option<StaticTemplate>
     pub before_hooks: Vec<ScopedBefore<S>>
     pub after_hooks: Vec<ScopedAfter<S>>
+    pub rate_limits: Vec<ScopedRateLimit>
     pub not_found_handler: Option<fn(Ctx<S>) -> Res>
     pub error_handler: Option<fn(Ctx<S>, HttpError) -> Res>
     pub errors: ErrorTemplates
@@ -175,6 +177,7 @@ pub fn App.with_state<S>(move state: S) -> App<S> {
         config: cfg
         cors: .None
         compression: .None
+        request_id: .None
         default_headers: []
         openapi: .None
         named_schemas: []
@@ -205,6 +208,7 @@ pub fn App.with_state<S>(move state: S) -> App<S> {
         scalar_docs_gzip_tpl: .None
         before_hooks: []
         after_hooks: []
+        rate_limits: []
         not_found_handler: .None
         error_handler: .None
         errors: errs
@@ -257,6 +261,15 @@ pub fn App.into_state<S>(move app: App<S>) -> S {
 
 pub fn App.with_access_log<S>(move app: App<S>) -> App<S> {
     app.config.access_log = true
+    app.compiled = false
+    app
+}
+
+pub fn App.with_request_id<S>(move app: App<S>, cfg: RequestIdConfig) -> App<S> {
+    app.request_id = .Some(RequestIdConfig {
+        header: normalize_request_id_header(cfg.header)
+        trust_incoming: cfg.trust_incoming
+    })
     app.compiled = false
     app
 }
@@ -717,6 +730,13 @@ priv fn any_hook_matches_bytes<S>(app: App<S>, raw: [u8], path: Span) -> bool {
         }
         ai += 1u64
     }
+    let ri: u64 = 0u64
+    while ri < app.rate_limits.len() {
+        if path_matches_prefix_bytes(raw, path, app.rate_limits[ri].prefix) {
+            return true
+        }
+        ri += 1u64
+    }
     false
 }
 
@@ -744,6 +764,15 @@ pub fn App.after<S>(move app: App<S>, hook: fn(Ctx<S>, mut Res) -> ()) -> App<S>
     app.after_hooks.push(ScopedAfter {
         prefix: normalize_group_prefix(app.prefix)
         hook: hook
+    })
+    app.compiled = false
+    app
+}
+
+pub fn App.with_rate_limit<S>(move app: App<S>, cfg: RateLimitConfig) -> App<S> {
+    app.rate_limits.push(ScopedRateLimit {
+        prefix: normalize_group_prefix(app.prefix)
+        config: normalize_rate_limit_config(cfg)
     })
     app.compiled = false
     app
@@ -796,10 +825,12 @@ pub fn App.compile<S>(mut app: App<S>) {
 
     app.has_global_slow = !app.before_hooks.is_empty()
         || !app.after_hooks.is_empty()
+        || !app.rate_limits.is_empty()
         || app.cors.is_some()
         || comp_active
         || has_defaults
         || app.config.access_log
+        || app.request_id.is_some()
 
     app.openapi_spec_path = ""
     app.openapi_spec_tpl = .None
@@ -841,6 +872,7 @@ pub fn App.compile<S>(mut app: App<S>) {
         && !comp_active
         && !has_defaults
         && !app.config.access_log
+        && app.request_id.is_none()
         && !app.static_specs.is_empty()
         && app.static_specs.len() <= 8u64
 
@@ -1196,6 +1228,41 @@ priv fn write_res_wire_streaming(
     }
 }
 
+priv fn resolve_ctx_file_body<S>(
+    ctx: Ctx<S>,
+    max_file_bytes: u64,
+    mut res: Res,
+) -> File304Hint needs { std.sys.Fs } {
+    // RFC 9110 §5.3: multiple Range lines equal a multi-range request (fall back to 200 OK);
+    // multiple/invalid If-Range lines fail validation (fall back to 200 OK).
+    let range_lines = ctx.headers_all_opt("range")
+    let if_range_lines = ctx.headers_all_opt("if-range")
+    let eff_range: Option<str> = if range_lines.len() == 1u64 {
+        if if_range_lines.len() > 1u64 {
+            .None
+        } else if if_range_lines.len() == 1u64 && if_range_lines[0u64].is_none() {
+            .None
+        } else {
+            range_lines[0u64].clone()
+        }
+    } else {
+        .None
+    }
+    let eff_if_range: Option<str> = if if_range_lines.len() == 1u64 {
+        if_range_lines[0u64].clone()
+    } else {
+        .None
+    }
+    resolve_file_body_full_hint(
+        mut res,
+        max_file_bytes,
+        ctx.method,
+        ctx.header("if-none-match"),
+        eff_range,
+        eff_if_range,
+    )
+}
+
 priv fn finish_res<S>(
     app: App<S>,
     ctx: Ctx<S>,
@@ -1208,7 +1275,7 @@ priv fn finish_res<S>(
     mut out: std.bytes.Bytes,
 ) needs { std.sys.Fs, AccessLogger } {
     let file_304 = if res.is_file() {
-        resolve_file_body_conditional_hint(mut res, app.config.max_static_file_bytes, ctx.method, ctx.header("if-none-match"))
+        resolve_ctx_file_body(ctx, app.config.max_static_file_bytes, mut res)
     } else {
         File304Hint {}
     }
@@ -1222,6 +1289,15 @@ priv fn finish_res<S>(
         ai += 1u64
     }
     apply_cors_headers(app.cors, mut res)
+    if std.mem.replace(mut ctx_scratch.last_rate_decision, .None) is .Some(dec) {
+        rate_limit_apply_headers(dec, mut res)
+    }
+    if app.request_id is .Some(rcfg) {
+        let rid = ctx.request_id()
+        if !rid.is_empty() && !res_has_header_ci(res.headers.view_of(), rcfg.header) {
+            res.add_header(rcfg.header, rid)
+        }
+    }
     if !app.default_headers.is_empty() {
         apply_default_headers(app.default_headers.view_of(), mut res)
     }
@@ -1254,6 +1330,7 @@ priv fn finish_res<S>(
                     method: ctx.method
                     path: ctx.path.clone()
                     started_ns: ctx.started_ns
+                    request_id: ctx.request_id()
                 }
             }
             return
@@ -1276,7 +1353,38 @@ priv fn finish_res<S>(
             path: ctx.path.clone()
             status: res.status
             elapsed_ns: ctx.elapsed_ns()
+            request_id: ctx.request_id()
         })
+    }
+}
+
+priv fn prepare_cold_ctx<S: std.Clone + std.Storable>(
+    app: App<S>,
+    req: WireRequest,
+    raw: [u8],
+    param_spans: [ParamSpan],
+    started_ns: u64,
+    conn_id: u64,
+) -> Ctx<S> {
+    let hc = build_host_ctx(req, raw, param_spans, app.date_cache.cached_sec, started_ns)
+    hc.conn_id = conn_id
+    let ctx = ctx_from_host(move hc, app.state.clone())
+    if app.request_id is .Some(rcfg) {
+        let rid = resolve_request_id(rcfg, ctx.header(rcfg.header))
+        ctx.set_local(REQUEST_ID_LOCAL_KEY, rid)
+    }
+    ctx
+}
+
+priv fn ensure_rate_tables<S>(app: App<S>, mut ctx_scratch: CtxScratch) {
+    if ctx_scratch.rate_tables.len() == app.rate_limits.len() {
+        return
+    }
+    ctx_scratch.rate_tables.clear()
+    let i: u64 = 0u64
+    while i < app.rate_limits.len() {
+        ctx_scratch.rate_tables.push(RateLimitTable.new(app.rate_limits[i].config))
+        i += 1u64
     }
 }
 
@@ -1289,7 +1397,40 @@ priv fn run_before<S>(
     is_http11: bool,
     mut ctx_scratch: CtxScratch,
     mut out: std.bytes.Bytes,
-) -> bool needs { std.sys.Fs, AccessLogger } {
+) -> bool needs { std.sys.Fs, AccessLogger, RateLimitStore } {
+    ctx_scratch.last_rate_decision = .None
+    if !app.rate_limits.is_empty() {
+        let now_ns = std.perf.now_ns()
+        let ri: u64 = 0u64
+        while ri < app.rate_limits.len() {
+            let rule = app.rate_limits[ri]
+            if path_matches_prefix(ctx.path, rule.prefix) {
+                let key = extract_rate_limit_key(rule.config.key_source, ctx)
+                let dec = match RateLimitStore.check(ri, rule.config, key, now_ns) {
+                    .Some(d) => d
+                    .None => {
+                        ensure_rate_tables(app, mut ctx_scratch)
+                        ctx_scratch.rate_tables[ri].check(key, now_ns)
+                    }
+                }
+                if !dec.allowed {
+                    ctx_scratch.last_rate_decision = .Some(dec)
+                    let r429 = rate_limit_reject_res(dec)
+                    finish_res(app, ctx, mut r429, d29, keep_alive, is_head, is_http11, mut ctx_scratch, mut out)
+                    return true
+                }
+                match ctx_scratch.last_rate_decision {
+                    .None => { ctx_scratch.last_rate_decision = .Some(dec) }
+                    .Some(prev) => {
+                        if dec.remaining < prev.remaining {
+                            ctx_scratch.last_rate_decision = .Some(dec)
+                        }
+                    }
+                }
+            }
+            ri += 1u64
+        }
+    }
     let bi: u64 = 0u64
     while bi < app.before_hooks.len() {
         let entry = app.before_hooks[bi]
@@ -1363,7 +1504,13 @@ pub fn App.dispatch_into<S: std.Clone + std.Storable>(
         return
     }
     let scratch = CtxScratch.new()
-    app.dispatch_slow(req, raw, mut param_buf, mut scratch, mut out)
+    if app.has_global_slow {
+        provide { RateLimitStore.Local } {
+            app.dispatch_cold(req, raw, mut param_buf, mut scratch, mut out)
+        }
+    } else {
+        app.dispatch_slow(req, raw, mut param_buf, mut scratch, mut out)
+    }
 }
 
 @inline
@@ -1378,7 +1525,13 @@ pub fn App.dispatch_into_with_scratch<S: std.Clone + std.Storable>(
     if try_write_fast_static(app, req, raw, mut out) {
         return
     }
-    app.dispatch_slow(req, raw, mut param_buf, mut ctx_scratch, mut out)
+    if app.has_global_slow {
+        provide { RateLimitStore.Local } {
+            app.dispatch_cold(req, raw, mut param_buf, mut ctx_scratch, mut out)
+        }
+    } else {
+        app.dispatch_slow(req, raw, mut param_buf, mut ctx_scratch, mut out)
+    }
 }
 
 @inline(never)
@@ -1394,7 +1547,7 @@ priv fn finish_dynamic_special<S>(
     mut out: std.bytes.Bytes,
 ) needs { std.sys.Fs } {
     if res.is_file() {
-        resolve_file_body_conditional(mut res, app.config.max_static_file_bytes, ctx.method, ctx.header("if-none-match"))
+        let _ = resolve_ctx_file_body(ctx, app.config.max_static_file_bytes, mut res)
     }
     write_res_wire_streaming(
         mut res,
@@ -1471,7 +1624,7 @@ priv fn try_dispatch_openapi_builtin<S: std.Clone + std.Storable>(
     route_has_hooks: bool,
     mut ctx_scratch: CtxScratch,
     mut out: std.bytes.Bytes,
-) -> bool needs { std.sys.Fs, AccessLogger } {
+) -> bool needs { std.sys.Fs, AccessLogger, RateLimitStore } {
     let which: u8 = if !app.openapi_spec_path.is_empty()
         && app.openapi_spec_tpl.is_some()
         && eq_bytes(raw, req.path.start, req.path.end, app.openapi_spec_path)
@@ -1502,8 +1655,7 @@ priv fn try_dispatch_openapi_builtin<S: std.Clone + std.Storable>(
         }
         if route_has_hooks || !app.default_headers.is_empty() {
             let empty_params: Vec<ParamSpan> = []
-            let hc = build_host_ctx(req, raw, empty_params.view_of(), app.date_cache.cached_sec, started_ns)
-            let ctx = ctx_from_host(move hc, app.state.clone())
+            let ctx = prepare_cold_ctx(app, req, raw, empty_params.view_of(), started_ns, ctx_scratch.conn_id)
             if run_before(app, mut ctx, d29, req.keep_alive, is_head, req.is_http11, mut ctx_scratch, mut out) {
                 return true
             }
@@ -1519,12 +1671,11 @@ priv fn try_dispatch_openapi_builtin<S: std.Clone + std.Storable>(
         return true
     }
     let empty_params: Vec<ParamSpan> = []
-    let hc = build_host_ctx(req, raw, empty_params.view_of(), app.date_cache.cached_sec, started_ns)
-    let ctx = ctx_from_host(move hc, app.state.clone())
+    let ctx = prepare_cold_ctx(app, req, raw, empty_params.view_of(), started_ns, ctx_scratch.conn_id)
     if run_before(app, mut ctx, d29, req.keep_alive, is_head, req.is_http11, mut ctx_scratch, mut out) {
         return true
     }
-    if !any_after_matches(app, ctx.path) && app.cors.is_none() && !app.config.access_log {
+    if !any_after_matches(app, ctx.path) && app.cors.is_none() && !app.config.access_log && app.request_id.is_none() && ctx_scratch.last_rate_decision.is_none() {
         write_openapi_builtin_tpl(app, which, raw, req.headers, req.keep_alive, is_head, mut out)
         return true
     }
@@ -1561,6 +1712,20 @@ priv fn route_has_validator(validators: [Option<RouteValidator>], route_id: u64)
 }
 
 @inline(never)
+priv fn dispatch_cold_local<S: std.Clone + std.Storable>(
+    app: App<S>,
+    req: WireRequest,
+    raw: [u8],
+    mut param_buf: Vec<ParamSpan>,
+    mut ctx_scratch: CtxScratch,
+    mut out: std.bytes.Bytes,
+) needs { HostHandler, std.sys.Fs, AccessLogger } {
+    provide { RateLimitStore.Local } {
+        app.dispatch_cold(req, raw, mut param_buf, mut ctx_scratch, mut out)
+    }
+}
+
+@inline(never)
 @overflow(wrap)
 pub fn App.dispatch_slow<S: std.Clone + std.Storable>(
     app: App<S>,
@@ -1575,7 +1740,7 @@ pub fn App.dispatch_slow<S: std.Clone + std.Storable>(
             if (!app.openapi_spec_path.is_empty() && eq_bytes(raw, req.path.start, req.path.end, app.openapi_spec_path))
                 || (!app.scalar_docs_path.is_empty() && eq_bytes(raw, req.path.start, req.path.end, app.scalar_docs_path))
             {
-                app.dispatch_cold(req, raw, mut param_buf, mut ctx_scratch, mut out)
+                dispatch_cold_local(app, req, raw, mut param_buf, mut ctx_scratch, mut out)
                 return
             }
         }
@@ -1626,7 +1791,7 @@ pub fn App.dispatch_slow<S: std.Clone + std.Storable>(
             _ => ()
         }
     }
-    app.dispatch_cold(req, raw, mut param_buf, mut ctx_scratch, mut out)
+    dispatch_cold_local(app, req, raw, mut param_buf, mut ctx_scratch, mut out)
 }
 
 priv fn validate_opt_param_list(
@@ -1729,21 +1894,22 @@ priv fn validate_route_request<S>(
 }
 
 @inline(never)
-priv fn App.dispatch_cold<S: std.Clone + std.Storable>(
+pub fn App.dispatch_cold<S: std.Clone + std.Storable>(
     app: App<S>,
     req: WireRequest,
     raw: [u8],
     mut param_buf: Vec<ParamSpan>,
     mut ctx_scratch: CtxScratch,
     mut out: std.bytes.Bytes,
-) needs { HostHandler, std.sys.Fs, AccessLogger } {
+) needs { HostHandler, std.sys.Fs, AccessLogger, RateLimitStore } {
     let is_head = req.method == .Head
     let d29 = app.date_cache.bytes.view_of()
     let started_ns = std.perf.now_ns()
-    let has_scoped = !app.before_hooks.is_empty() || !app.after_hooks.is_empty()
+    let has_scoped = !app.before_hooks.is_empty() || !app.after_hooks.is_empty() || !app.rate_limits.is_empty()
     let route_has_hooks = (has_scoped && any_hook_matches_bytes(app, raw, req.path))
         || app.cors.is_some()
         || app.config.access_log
+        || app.request_id.is_some()
 
     if app.openapi.is_some() {
         if try_dispatch_openapi_builtin(app, req, raw, d29, started_ns, route_has_hooks, mut ctx_scratch, mut out) {
@@ -1763,8 +1929,7 @@ priv fn App.dispatch_cold<S: std.Clone + std.Storable>(
                         write_static_idx_maybe_gzip(app, template_idx, raw, req.headers, req.keep_alive, effective_head, mut out)
                         return
                     }
-                    let hc = build_host_ctx(req, raw, param_buf.view_of(), app.date_cache.cached_sec, started_ns)
-                    let ctx = ctx_from_host(move hc, app.state.clone())
+                    let ctx = prepare_cold_ctx(app, req, raw, param_buf.view_of(), started_ns, ctx_scratch.conn_id)
                     if run_before(app, mut ctx, d29, req.keep_alive, effective_head, req.is_http11, mut ctx_scratch, mut out) {
                         return
                     }
@@ -1778,7 +1943,7 @@ priv fn App.dispatch_cold<S: std.Clone + std.Storable>(
                             }
                         }
                     }
-                    if !any_after_matches(app, ctx.path) && app.cors.is_none() && !app.config.access_log {
+                    if !any_after_matches(app, ctx.path) && app.cors.is_none() && !app.config.access_log && app.request_id.is_none() && ctx_scratch.last_rate_decision.is_none() {
                         write_static_idx_maybe_gzip(app, template_idx, raw, req.headers, req.keep_alive, effective_head, mut out)
                         return
                     }
@@ -1793,8 +1958,7 @@ priv fn App.dispatch_cold<S: std.Clone + std.Storable>(
                     finish_res(app, ctx, mut res, d29, req.keep_alive, effective_head, req.is_http11, mut ctx_scratch, mut out)
                 }
                 .Dynamic { handler } => {
-                    let hc = build_host_ctx(req, raw, param_buf.view_of(), app.date_cache.cached_sec, started_ns)
-                    let ctx = ctx_from_host(move hc, app.state.clone())
+                    let ctx = prepare_cold_ctx(app, req, raw, param_buf.view_of(), started_ns, ctx_scratch.conn_id)
                     if run_before(app, mut ctx, d29, req.keep_alive, effective_head, req.is_http11, mut ctx_scratch, mut out) {
                         return
                     }
@@ -1812,8 +1976,7 @@ priv fn App.dispatch_cold<S: std.Clone + std.Storable>(
                     finish_res(app, ctx, mut res, d29, req.keep_alive, effective_head, req.is_http11, mut ctx_scratch, mut out)
                 }
                 .Host { tag } => {
-                    let hc = build_host_ctx(req, raw, param_buf.view_of(), app.date_cache.cached_sec, started_ns)
-                    let ctx = ctx_from_host(move hc, app.state.clone())
+                    let ctx = prepare_cold_ctx(app, req, raw, param_buf.view_of(), started_ns, ctx_scratch.conn_id)
                     if run_before(app, mut ctx, d29, req.keep_alive, effective_head, req.is_http11, mut ctx_scratch, mut out) {
                         return
                     }
@@ -1845,8 +2008,7 @@ priv fn App.dispatch_cold<S: std.Clone + std.Storable>(
                     }
                 }
                 .StaticDir { root_dir } => {
-                    let hc = build_host_ctx(req, raw, param_buf.view_of(), app.date_cache.cached_sec, started_ns)
-                    let ctx = ctx_from_host(move hc, app.state.clone())
+                    let ctx = prepare_cold_ctx(app, req, raw, param_buf.view_of(), started_ns, ctx_scratch.conn_id)
                     if run_before(app, mut ctx, d29, req.keep_alive, effective_head, req.is_http11, mut ctx_scratch, mut out) {
                         return
                     }
@@ -1868,8 +2030,7 @@ priv fn App.dispatch_cold<S: std.Clone + std.Storable>(
                 }
             }
             if route_has_hooks || !app.default_headers.is_empty() {
-                let hc = build_host_ctx(req, raw, param_buf.view_of(), app.date_cache.cached_sec, started_ns)
-                let ctx = ctx_from_host(move hc, app.state.clone())
+                let ctx = prepare_cold_ctx(app, req, raw, param_buf.view_of(), started_ns, ctx_scratch.conn_id)
                 if run_before(app, mut ctx, d29, req.keep_alive, is_head, req.is_http11, mut ctx_scratch, mut out) {
                     return
                 }
@@ -1891,8 +2052,7 @@ priv fn App.dispatch_cold<S: std.Clone + std.Storable>(
                 }
             }
             if route_has_hooks || app.not_found_handler.is_some() || !app.default_headers.is_empty() {
-                let hc = build_host_ctx(req, raw, param_buf.view_of(), app.date_cache.cached_sec, started_ns)
-                let ctx = ctx_from_host(move hc, app.state.clone())
+                let ctx = prepare_cold_ctx(app, req, raw, param_buf.view_of(), started_ns, ctx_scratch.conn_id)
                 if run_before(app, mut ctx, d29, req.keep_alive, is_head, req.is_http11, mut ctx_scratch, mut out) {
                     return
                 }

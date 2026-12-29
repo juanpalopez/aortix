@@ -40,6 +40,14 @@ struct TaskErrorResp {
     pub error: str
 }
 
+@derive(std.Json)
+struct AttachmentResp {
+    pub filename: str
+    pub content_type: str
+    pub size: u64
+    pub note: str
+}
+
 const TAG_LIST: u64 = 1u64
 const TAG_CREATE: u64 = 2u64
 const TAG_GET: u64 = 3u64
@@ -241,6 +249,7 @@ priv fn build_tasks_app() -> aortix.App<()> {
         })
         .with_gzip()
         .with_security_headers()
+        .with_request_id(aortix.RequestIdConfig {})
         .on_error { _ctx, err =>
             aortix.json(TaskErrorResp { error: err.message() }).with_status(err.status_code())
         }
@@ -258,9 +267,44 @@ priv fn build_tasks_app() -> aortix.App<()> {
         .static_json("/health", r#"{"ok":true,"service":"tasks_api"}"#)
         .doc(aortix.RouteDoc.new("Health check").with_tag("system"))
         .group("/api/v1") { move g =>
-            g.after { _ctx, mut res =>
+            let upload_schema = aortix.Schema.object()
+                .prop("file", aortix.Schema.string().format("binary"))
+                .optional("note", aortix.Schema.string().max_len(200u64))
+
+            g.with_rate_limit(aortix.RateLimitConfig {
+                requests: 120u64
+                window_sec: 60u64
+                burst: 120u64
+                key_source: .ConnId
+            })
+            .after { _ctx, mut res =>
                 res.add_header("X-API-Version", "1")
             }
+            .post("/attachments") { ctx =>
+                match ctx.multipart(aortix.MultipartConfig { max_file_bytes: 65536u64, ..aortix.MultipartConfig {} }) {
+                    .Ok(form) => {
+                        let .Some(file_part) = form.file("file") else {
+                            return aortix.bad_request("missing file part")
+                        }
+                        let .Some(safe_name) = file_part.safe_filename() else {
+                            return aortix.bad_request("invalid filename")
+                        }
+                        aortix.json(AttachmentResp {
+                            filename: safe_name
+                            content_type: file_part.content_type
+                            size: file_part.data.len()
+                            note: form.field("note") ?? ""
+                        }).with_status(201u16)
+                    }
+                    .Err(err) => err.into_res()
+                }
+            }
+            .doc(
+                aortix.RouteDoc.new("Upload task attachment")
+                    .with_tag("tasks")
+                    .with_multipart_body(move upload_schema)
+                    .with_response(201u16, "Attachment accepted", aortix.Schema.object().prop("filename", aortix.Schema.string()).prop("size", aortix.Schema.integer()))
+            )
             .host_get("/tasks", TAG_LIST)
             .doc(
                 aortix.RouteDoc.new("List tasks")
@@ -310,7 +354,7 @@ priv fn build_tasks_app() -> aortix.App<()> {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, aortix.AccessLogger.Stderr } {
+    provide { std.sys.Host, aortix.AccessLogger.JsonStderr } {
         let args = std.os.args()
         let addr_str = if args.len() > 0u64 { args[0u64] } else { "127.0.0.1:8081" }
         let db_path = if args.len() > 1u64 { args[1u64] } else { "tasks_db.json" }
@@ -379,7 +423,16 @@ test "tasks_api full CRUD with atomic JSON persistence on MemFs" {
         assert r_bad_q.status == 422u16 && r_bad_q.body.contains("query.done")
         let r_spec = app.test_get("/openapi.json")
         assert r_spec.status == 200u16 && r_spec.body.contains(r#""openapi":"3.1.0""#) && r_spec.body.contains("/api/v1/tasks/{id}")
+        assert r_spec.body.contains(r#""multipart/form-data""#)
         let r_docs = app.test_get("/docs")
         assert r_docs.status == 200u16 && r_docs.body.contains("@scalar/api-reference")
+
+        // v0.4 multipart attachment upload + filename sanitization + X-Request-Id + RateLimit headers
+        let mp = "--t4\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nspec\r\n--t4\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../../tmp/doc.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--t4--"
+        let r_att = app.handle_raw(
+            "POST /api/v1/attachments HTTP/1.1\r\nHost: localhost\r\nX-Request-Id: task-up-1\r\nContent-Type: multipart/form-data; boundary=t4\r\nContent-Length: ${mp.len()}\r\n\r\n$mp"
+        )
+        assert r_att.status == 201u16 && r_att.body.contains(r#""filename":"doc.txt""#) && r_att.body.contains(r#""size":5"#)
+        assert r_att.raw.contains("x-request-id: task-up-1\r\n") && r_att.raw.contains("RateLimit-Limit: 120\r\n")
     }
 }

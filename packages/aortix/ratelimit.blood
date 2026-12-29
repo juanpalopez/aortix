@@ -1,0 +1,407 @@
+namespace aortix
+
+pub enum ClientKeySource {
+    ConnId
+    Header { name_lower: str }
+    ForwardedFor { trusted_hops: u64 }
+    Global
+}
+
+pub struct RateLimitConfig {
+    pub requests: u64 = 60u64
+    pub window_sec: u64 = 60u64
+    pub burst: u64 = 60u64
+    pub max_keys: u64 = 4096u64
+    pub key_source: ClientKeySource = .ConnId
+}
+
+@derive(Copy, std.Eq)
+pub struct RateLimitDecision {
+    pub allowed: bool
+    pub limit: u64
+    pub remaining: u64
+    pub reset_after_sec: u64
+    pub retry_after_sec: u64
+}
+
+pub struct ScopedRateLimit {
+    pub prefix: str
+    pub config: RateLimitConfig
+}
+
+priv struct RateBucket {
+    key: str
+    tat_ns: u64
+    last_touch_seq: u64
+}
+
+pub struct RateLimitTable {
+    priv config: RateLimitConfig
+    priv entries: Vec<RateBucket>
+    priv touch_seq: u64
+    priv epoch_ns: Option<u64> = .None
+}
+
+priv const NS_PER_SEC: u64 = 1_000_000_000u64
+priv const MAX_RATE_KEY_BYTES: u64 = 256u64
+priv const MAX_WINDOW_SEC: u64 = 315_360_000u64
+priv const MAX_DELAY_TOL_NS: u64 = 4_000_000_000_000_000_000u64
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if std.u64.MAX / a < b {
+        std.u64.MAX
+    } else {
+        a * b
+    }
+}
+
+priv fn ceil_div_sec(ns: u64) -> u64 {
+    if ns == 0u64 {
+        return 0u64
+    }
+    let secs = ns / NS_PER_SEC
+    if ns % NS_PER_SEC > 0u64 {
+        sat_add_u64(secs, 1u64)
+    } else {
+        secs
+    }
+}
+
+pub fn normalize_rate_limit_config(cfg: RateLimitConfig) -> RateLimitConfig {
+    let reqs = if cfg.requests == 0u64 { 1u64 } else { cfg.requests }
+    let win_raw = if cfg.window_sec == 0u64 { 1u64 } else { cfg.window_sec }
+    let win = if win_raw > MAX_WINDOW_SEC { MAX_WINDOW_SEC } else { win_raw }
+    let burst = if cfg.burst == 0u64 { reqs } else { cfg.burst }
+    let max_k = if cfg.max_keys == 0u64 { 1u64 } else { cfg.max_keys }
+    let src: ClientKeySource = match cfg.key_source {
+        .Header { name_lower } => .Header { name_lower: normalize_request_id_header(name_lower) }
+        .ForwardedFor { trusted_hops } => .ForwardedFor { trusted_hops: trusted_hops }
+        .ConnId => .ConnId
+        .Global => .Global
+    }
+    RateLimitConfig {
+        requests: reqs
+        window_sec: win
+        burst: burst
+        max_keys: max_k
+        key_source: src
+    }
+}
+
+pub fn RateLimitTable.new(cfg: RateLimitConfig) -> RateLimitTable {
+    RateLimitTable {
+        config: normalize_rate_limit_config(cfg)
+        entries: []
+        touch_seq: 0u64
+    }
+}
+
+pub fn RateLimitTable.key_count(tbl: RateLimitTable) -> u64 {
+    tbl.entries.len()
+}
+
+// Binary search on sorted bucket keys (HashDoS-immune O(log K)).
+priv fn find_rate_bucket(entries: [RateBucket], key: str) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = cmp_str_bytes(entries[mid].key, key)
+        if c == 0i8 {
+            return (true, mid)
+        }
+        if c < 0i8 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    (false, lo)
+}
+
+priv fn bound_rate_key(raw: str) -> str {
+    if raw.is_empty() {
+        return "anonymous"
+    }
+    if raw.len() <= MAX_RATE_KEY_BYTES {
+        return raw.clone()
+    }
+    let cut = raw.floor_char_boundary(MAX_RATE_KEY_BYTES)
+    raw[0u64..cut].clone()
+}
+
+priv fn evict_expired_or_lru(mut entries: Vec<RateBucket>, now_ns: u64) {
+    // First remove expired entries (tat_ns <= now_ns) so idle clients never evict active ones.
+    let kept: Vec<RateBucket> = []
+    let i: u64 = 0u64
+    let removed_any = false
+    while i < entries.len() {
+        if entries[i].tat_ns <= now_ns {
+            removed_any = true
+        } else {
+            kept.push(entries[i].clone())
+        }
+        i += 1u64
+    }
+    if removed_any {
+        entries = move kept
+        return
+    }
+    // All entries active: evict least-recently-used key.
+    if entries.is_empty() {
+        return
+    }
+    let lru_idx: u64 = 0u64
+    let min_seq = entries[0u64].last_touch_seq
+    let k: u64 = 1u64
+    while k < entries.len() {
+        if entries[k].last_touch_seq < min_seq {
+            min_seq = entries[k].last_touch_seq
+            lru_idx = k
+        }
+        k += 1u64
+    }
+    let out: Vec<RateBucket> = []
+    let j: u64 = 0u64
+    while j < entries.len() {
+        if j != lru_idx {
+            out.push(entries[j].clone())
+        }
+        j += 1u64
+    }
+    entries = move out
+}
+
+// Generic Cell Rate Algorithm (GCRA) in exact integer nanoseconds.
+// Stores TAT relative to table epoch_ns and uses overflow-free subtraction so high timestamps
+// or huge windows never saturate and fail open.
+pub fn RateLimitTable.check(mut tbl: RateLimitTable, raw_key: str, now_ns: u64) -> RateLimitDecision {
+    let cfg = tbl.config
+    let key = bound_rate_key(raw_key)
+    let win_ns = sat_mul_u64(cfg.window_sec, NS_PER_SEC)
+    let emission = win_ns / cfg.requests
+    let interval_ns = if emission == 0u64 { 1u64 } else { emission }
+    let raw_delay = sat_mul_u64(interval_ns, cfg.burst - 1u64)
+    let delay_tol_ns = if raw_delay > MAX_DELAY_TOL_NS { MAX_DELAY_TOL_NS } else { raw_delay }
+
+    let rel_now = match tbl.epoch_ns {
+        .Some(ep) => {
+            if now_ns >= ep {
+                now_ns - ep
+            } else {
+                0u64
+            }
+        }
+        .None => {
+            tbl.epoch_ns = .Some(now_ns)
+            0u64
+        }
+    }
+
+    tbl.touch_seq += 1u64
+    let seq = tbl.touch_seq
+
+    let (found, idx) = find_rate_bucket(tbl.entries.view_of(), key)
+    let cur_tat = if found {
+        tbl.entries[idx].tat_ns
+    } else {
+        rel_now
+    }
+    let base_tat = if cur_tat > rel_now { cur_tat } else { rel_now }
+    let ahead = base_tat - rel_now
+
+    if ahead > delay_tol_ns || std.u64.MAX - base_tat < interval_ns {
+        let retry_ns = if ahead > delay_tol_ns { ahead - delay_tol_ns } else { interval_ns }
+        let retry_sec = ceil_div_sec(retry_ns)
+        if found {
+            tbl.entries[idx].last_touch_seq = seq
+        }
+        return RateLimitDecision {
+            allowed: false
+            limit: cfg.burst
+            remaining: 0u64
+            reset_after_sec: ceil_div_sec(ahead)
+            retry_after_sec: if retry_sec == 0u64 { 1u64 } else { retry_sec }
+        }
+    }
+
+    let new_tat = base_tat + interval_ns
+    if found {
+        tbl.entries[idx].tat_ns = new_tat
+        tbl.entries[idx].last_touch_seq = seq
+    } else {
+        if tbl.entries.len() >= cfg.max_keys {
+            evict_expired_or_lru(mut tbl.entries, rel_now)
+        }
+        let (_, insert_at) = find_rate_bucket(tbl.entries.view_of(), key)
+        let next_entries = Vec.with_capacity<RateBucket>(tbl.entries.len() + 1u64)
+        let i: u64 = 0u64
+        while i < insert_at {
+            next_entries.push(tbl.entries[i].clone())
+            i += 1u64
+        }
+        next_entries.push(RateBucket {
+            key: key
+            tat_ns: new_tat
+            last_touch_seq: seq
+        })
+        while i < tbl.entries.len() {
+            next_entries.push(tbl.entries[i].clone())
+            i += 1u64
+        }
+        tbl.entries = move next_entries
+    }
+
+    let new_ahead = new_tat - rel_now
+    let rem_budget = sat_add_u64(delay_tol_ns, interval_ns)
+    let rem = if rem_budget > new_ahead {
+        (rem_budget - new_ahead) / interval_ns
+    } else {
+        0u64
+    }
+    RateLimitDecision {
+        allowed: true
+        limit: cfg.burst
+        remaining: if rem > cfg.burst { cfg.burst } else { rem }
+        reset_after_sec: ceil_div_sec(new_ahead)
+        retry_after_sec: 0u64
+    }
+}
+
+pub fn extract_rate_limit_key<S>(src: ClientKeySource, ctx: Ctx<S>) -> str {
+    match src {
+        .Global => "global"
+        .ConnId => "conn:${ctx.conn_id}"
+        .Header { name_lower } => {
+            match ctx.header(name_lower) {
+                .Some(v) => {
+                    let trimmed = v.trim()
+                    if trimmed.is_empty() {
+                        "conn:${ctx.conn_id}"
+                    } else {
+                        "hdr:$trimmed"
+                    }
+                }
+                .None => "conn:${ctx.conn_id}"
+            }
+        }
+        .ForwardedFor { trusted_hops } => {
+            match ctx.client_ip(trusted_hops) {
+                .Some(ip) => "ip:$ip"
+                .None => "conn:${ctx.conn_id}"
+            }
+        }
+    }
+}
+
+pub fn rate_limit_apply_headers(dec: RateLimitDecision, mut res: Res) {
+    if !res_has_header_ci(res.headers.view_of(), "ratelimit-limit") {
+        res.add_header("RateLimit-Limit", "${dec.limit}")
+    }
+    if !res_has_header_ci(res.headers.view_of(), "ratelimit-remaining") {
+        res.add_header("RateLimit-Remaining", "${dec.remaining}")
+    }
+    if !res_has_header_ci(res.headers.view_of(), "ratelimit-reset") {
+        res.add_header("RateLimit-Reset", "${dec.reset_after_sec}")
+    }
+    if !dec.allowed && !res_has_header_ci(res.headers.view_of(), "retry-after") {
+        res.add_header("Retry-After", "${dec.retry_after_sec}")
+    }
+}
+
+pub fn rate_limit_reject_res(dec: RateLimitDecision) -> Res {
+    let res = too_many_requests("Too Many Requests")
+    rate_limit_apply_headers(dec, mut res)
+    res
+}
+
+// Shareable, cross-worker thread-safe rate limiter handle (mirrors SseHub lifecycle).
+pub struct RateLimiter {
+    priv inner: std.sync.Shared<std.sync.Mutex<RateLimitTable>>
+}
+
+pub fn RateLimiter.new(cfg: RateLimitConfig) -> RateLimiter {
+    RateLimiter {
+        inner: std.sync.Shared.new_mutex(RateLimitTable.new(cfg))
+    }
+}
+
+pub fn RateLimiter.share(lim: RateLimiter) -> RateLimiter {
+    RateLimiter {
+        inner: std.sync.Shared.share(lim.inner)
+    }
+}
+
+pub fn RateLimiter.release(move lim: RateLimiter) {
+    let RateLimiter { inner } = lim
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn RateLimiter.check(lim: RateLimiter, key: str, now_ns: u64) -> RateLimitDecision {
+    std.sync.Shared.with_mutex(lim.inner) { mut tbl =>
+        tbl.check(key, now_ns)
+    }
+}
+
+pub fn RateLimiter.check_now(lim: RateLimiter, key: str) -> RateLimitDecision {
+    lim.check(key, std.perf.now_ns())
+}
+
+pub fn RateLimiter.check_ctx<S>(lim: RateLimiter, ctx: Ctx<S>) -> RateLimitDecision {
+    let key = std.sync.Shared.with_mutex(lim.inner) { mut tbl =>
+        extract_rate_limit_key(tbl.config.key_source, ctx)
+    }
+    lim.check(key, std.perf.now_ns())
+}
+
+pub fn RateLimiter.key_count(lim: RateLimiter) -> u64 {
+    std.sync.Shared.with_mutex(lim.inner) { mut tbl =>
+        tbl.key_count()
+    }
+}
+
+// Shareable service used by multi-worker `serve` / `serve_with_hub` to enforce declarative
+// `App.with_rate_limit` quotas globally across all workers without making `App<S>` linear.
+// Defaults to `RateLimitStore.Local` (lock-free per-worker fallback in 1w listen / tests).
+pub shareable service RateLimitStore default RateLimitStore.Local {
+    fn check(rule_idx: u64, cfg: RateLimitConfig, key: str, now_ns: u64) -> Option<RateLimitDecision>
+}
+
+pub layer RateLimitStore.Local: RateLimitStore {
+    fn check(_rule_idx: u64, _cfg: RateLimitConfig, _key: str, _now_ns: u64) -> Option<RateLimitDecision> {
+        .None
+    }
+}
+
+layer SharedRateLimitStore(tables: std.sync.Shared<std.sync.Mutex<Vec<Option<RateLimitTable>>>>): RateLimitStore {
+    fn check(rule_idx: u64, cfg: RateLimitConfig, key: str, now_ns: u64) -> Option<RateLimitDecision> {
+        let dec = std.sync.Shared.with_mutex(tables) { mut ts =>
+            if ts.len() <= rule_idx {
+                let need = rule_idx + 1u64
+                ts.reserve(need - ts.len())
+                while ts.len() < need {
+                    ts.push(.None)
+                }
+            }
+            let tbl = match std.mem.replace(mut ts[rule_idx], .None) {
+                .Some(existing) => existing
+                .None => RateLimitTable.new(cfg)
+            }
+            let out = tbl.check(key, now_ns)
+            ts[rule_idx] = .Some(move tbl)
+            out
+        }
+        .Some(dec)
+    }
+}

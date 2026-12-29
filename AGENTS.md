@@ -6,7 +6,7 @@ Project instructions for coding agents working in this repository (`aortix`).
 
 - **Language:** Blood `0.0.26` (`workspace.blood` pins `toolchain: "0.0.26"`, zero external dependencies).
 - **Packages:**
-  - `packages/aortix` — pure library package (`aortix` v0.3.0, **no `entry`**, explicit `caps`). Never put a `fn main()` that provides host layers (`std.sys.Host` / `std.tasks.PoolTasks`) inside `packages/aortix`, or `blood pkg add` consumers will be refused by the compiler.
+  - `packages/aortix` — pure library package (`aortix` v0.4.0, **no `entry`**, explicit `caps`). Never put a `fn main()` that provides host layers (`std.sys.Host` / `std.tasks.PoolTasks`) inside `packages/aortix`, or `blood pkg add` consumers will be refused by the compiler.
   - `examples/cli` — demo & benchmark binary (`aortix_cli`, `entry: "aortix_cli.main"`) depending on `aortix`.
 - **Language reference:** Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics. Do not guess Blood syntax or stdlib APIs.
 - **Auto-sync:** `blood check` and `blood test` auto-sync disk files into the Blood store.
@@ -21,7 +21,7 @@ BLOOD_CPU=native blood build aortix_cli.main --opt 3 --lto thin -o aortix
 ./aortix --self-check
 ```
 
-- `blood test` must pass 100% (currently 36/36 tests across `aortix` and all examples).
+- `blood test` must pass 100% (currently 41/41 tests across `aortix` and all examples).
 - `blood lint` must report `0 lint findings`.
 - `./scripts/check_hotpath_spills.sh` must report `spills=0` on arm64 (`<=32` on x86_64) for `aortix.App.dispatch_slow`.
 - For any change under `packages/aortix/` or `examples/cli/`, also run the live TCP compliance suite:
@@ -71,6 +71,13 @@ Respect these verified compiler/runtime laws to avoid dead ends:
   - Deferred `AccessLogger` and `reject_bytes` ensure capacity-rejected SSE (`503`) logs `503` (not `200`), preserves CORS/`.after`/security headers, and rolls back `with_sse_publish`; `after` hooks setting `>= 400` also suppress `with_sse_publish`.
   - Multi-worker `serve_with_hub` shares ONE `std.sys.Waker` (`SPECIAL_TOKEN_RAW`) per worker poller for both `inbox` and `SseHub` (Blood `0.0.26` `Poller` permits only one waker token per poller).
 
+- **v0.4 Production API & Uploads (`auth.blood`, `ratelimit.blood`, `multipart.blood`, `response.blood`):**
+  - `Cookie.format` enforces RFC 6265bis case-insensitive `__Host-` (`Secure`, `Path=/`, no `Domain`) and `__Secure-` (`Secure`) prefixes plus `SameSite=None`/`Partitioned` requiring `Secure`.
+  - `extract_client_ip_from_header_bytes` parses raw `X-Forwarded-For` header bytes from right to left so `obs-text` (`0x80..0xFF`) in attacker-supplied left entries never drops a proxy-appended IP; `trusted_hops == 0` never trusts `X-Forwarded-For`.
+  - `RateLimitTable` runs epoch-relative overflow-safe integer-ns GCRA with HashDoS-immune sorted lookup and expired-first/LRU bounded eviction; `serve`/`serve_with_hub` automatically provides `SharedRateLimitStore` across all workers while `dispatch_slow` stays on 3 `needs` (`spills=0` on arm64) by routing `has_global_slow` directly to `dispatch_cold`.
+  - `Ctx.multipart`/`HostCtx.multipart` rejects duplicate `Content-Type` headers, duplicate `boundary`/part headers, unquoted boundary spaces, and desynchronized `\\"` quoted pairs, enforces `max_parts`/`max_header_bytes`/`max_field_bytes`/`max_file_bytes`/`max_preamble_bytes`, and provides `sanitize_upload_filename` stripping both `/` and `\`.
+  - Static file serving opens once with `std.sys.OpenHow.ReadNonBlockNoFollow` + `Fs.stat_fd` + `Fs.read_at`, evaluates `If-None-Match` and single-range `Range: bytes=...` (`206`/`416`) only on `res.status == 200`, enforces strong-only `If-Range`, falls back to `200` on multi-range / multiple `Range` or `If-Range` lines, returns `416` on inverted ranges, and skips gzip on `206`.
+
 ## Module Map
 
 | Path | Scope |
@@ -78,6 +85,9 @@ Respect these verified compiler/runtime laws to avoid dead ends:
 | `workspace.blood` | Workspace root (`packages/*`, `examples/*`, Blood `0.0.26`) |
 | `packages/aortix/wire.blood` | Wire parser (`WireRequest.is_http11`), `Span`, `Method`, URL percent-decode, cookie parser, `DateCache`, `StaticTemplate`, `Allow` |
 | `packages/aortix/router.blood` | `Router` (`exact_index` + dynamic segment matcher) and `ParamSpan` |
+| `packages/aortix/auth.blood` | RFC 6265bis `Cookie` builder, `const_eq`, `Bearer`/`Basic` auth, raw-byte `X-Forwarded-For` parser, `RequestIdConfig` |
+| `packages/aortix/ratelimit.blood` | Bounded GCRA `RateLimitTable`, shareable `RateLimiter`, and multi-worker `RateLimitStore` service |
+| `packages/aortix/multipart.blood` | Hardened RFC 7578 `multipart/form-data` parser and upload filename sanitizer |
 | `packages/aortix/stream.blood` | RFC 9112 hex chunked framing, WHATWG §9.2.6 SSE encoder, `StreamPull`, `SseSpec`, `SseConfig`, and `SseHub` pub/sub + replay ring |
 | `packages/aortix/response.blood` | `Res`, `BodyKind` (incl. `Chunked`/`Stream`/`Sse`), `HttpError`, MIME table, `is_safe_file_path`, `resolve_file_body`, buffered & streaming wire encoders |
 | `packages/aortix/context.blood` | `Ctx<S>`, reusable `CtxScratch` (+ lazy `CompressScratch` & deferred SSE/publish fields), `HostCtx`, `HostHandler`, decoded params/query, cookies, `parse_json` |
@@ -91,10 +101,10 @@ Respect these verified compiler/runtime laws to avoid dead ends:
 | `examples/url_shortener/` | Showcase URL shortener with Web UI, `ETag`/`304`, thread-safe `Shared<Mutex>` clicks, scoped admin auth, `AccessLogger.Stderr` |
 | `examples/tasks_api/` | Showcase REST CRUD API (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`) with full contract `422` validation, gzip, security headers, `.on_error`, atomic JSON |
 | `examples/live_events/` | Showcase live SSE rooms app with HTML `EventSource` client, `Last-Event-ID` replay, background `fork` ticker, token pull stream, `HostHandler` stats, Scalar `/docs` |
-| `verify_aortix.py` | Live socket regression suite (17 suites covering features, chunked req/res, SSE pub/sub/replay/heartbeat/backpressure/SHUT_WR, contract `422`, gzip, ETag/304, OpenAPI/Scalar, burst, timeouts, SIGTERM 1w+2w, live `tasks_api`, `url_shortener`, `live_events`) |
+| `verify_aortix.py` | Live socket regression suite (18 suites covering features, chunked req/res, SSE pub/sub/replay/heartbeat/backpressure/SHUT_WR, contract `422`, gzip, ETag/304, Range `206`/`416`, GCRA `429`, multipart upload, OpenAPI/Scalar, burst, timeouts, SIGTERM 1w+2w, live `tasks_api`, `url_shortener`, `live_events`) |
 | `scripts/check_release_hygiene.sh` | Pre-release hygiene, `SECURITY.md`, toolchain pin parity, Quick Start compile/lint, and README-vs-`bench_results.json` parity gate |
 | `scripts/check_hotpath_spills.sh` | Static register-spill gate (`spills=0` on arm64, `<=32` on x86_64 for `aortix.App.dispatch_slow`) |
-| `scripts/check_pkg_consumer.sh` | External `blood pkg` consumer smoke check (v0.1 + v0.2 + v0.3 public APIs; catches library manifest/host-layer regressions) |
+| `scripts/check_pkg_consumer.sh` | External `blood pkg` consumer smoke check (v0.1 + v0.2 + v0.3 + v0.4 public APIs; catches library manifest/host-layer regressions) |
 | `bench_aortix.py` | Interleaved benchmark script (`AORTIX_BENCH_DIR`, `--min-static-ratio`, `bench_results.json`) |
 | `.github/workflows/ci.yml` | CI workflow enforcing tests, lint, live compliance, and consumer installability |
 

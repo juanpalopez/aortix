@@ -56,4 +56,4 @@ let app = aortix.App.new()
 
 - Compiled once AOT in `App.compile()` as zero-alloc `StaticTemplate`s (with AOT gzip when enabled).
 - Auth helpers: `.with_api_key_auth(name, header)` and `.with_bearer_auth(name, format)`.
-- Document SSE endpoints with `.with_response_sse(200u16, "Event stream")`.
+- Document SSE endpoints with `.with_response_sse(200u16, "Event stream")` and file uploads with `.with_multipart_body(schema)` (parsed lazily via `ctx.multipart(cfg)`).
