@@ -571,7 +571,7 @@ app.listen_with_hub("127.0.0.1:8080", hub)?"""
   <main class="landing">
     <section class="hero">
       <div>
-        <div class="eyebrow"><span class="pulse-dot"></span> Blood {html.escape(meta['toolchain'])} · Zero Deps · Blood Scan 100/100 (A)</div>
+        <div class="eyebrow"><span class="pulse-dot"></span> Blood {html.escape(meta['toolchain'])} · Zero Deps · Blood Scan Grade A</div>
         <h1>Fast, zero-dependency, <span class="text-grad">contract-first</span> HTTP/1.1 for Blood.</h1>
         <p class="hero-sub">
           Explicit APIs, zero-alloc hot paths, single-source <code>422</code> + Scalar UI, and native SSE —
@@ -713,7 +713,7 @@ app.listen_with_hub("127.0.0.1:8080", hub)?"""
         <div class="bento-card">
           <span class="bento-badge">Hardened HTTP/1.1</span>
           <h3>RFC 9110/9112 Defenses</h3>
-          <p>Blocks <code>TE+CL</code>, CRLF/NUL, symlink escape, and Slowloris. 17 live suites · 100/100 Blood Scan.</p>
+          <p>Blocks <code>TE+CL</code>, CRLF/NUL, symlink escape, and Slowloris. 17 live suites · Blood Scan Grade A.</p>
           <a class="bento-link" href="{base}/docs/deployment-and-security/">Security &amp; deploy &rarr;</a>
         </div>
 

@@ -44,6 +44,6 @@ location /events {
 - **HTTP/1.1 anti-smuggling:** Strict `tchar` + single `Host`, blocks `TE+CL`, duplicate `TE`, bare LF, and bad `chunk-ext`.
 - **Header & path safety:** CRLF/NUL guards everywhere; `.`/`..` and symlink containment on static files.
 - **Schema DoS guards:** `O(n log n)` deep duplicate-key checks and 64-issue `422` cap.
-- **Supply chain:** Zero external deps, 40-char SHA-pinned CI actions, **`100/100 (A)`** on `blood-scanner`.
+- **Supply chain:** Zero external deps, 40-char SHA-pinned CI actions, **Blood Scan Grade A** (`Gate: Clear`).
 
 Vulnerability reporting: [`SECURITY.md`](https://github.com/pichxyaponn/aortix/blob/main/SECURITY.md).
