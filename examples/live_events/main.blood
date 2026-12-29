@@ -211,6 +211,17 @@ pub fn main() -> u8 {
         }
 
         let app = build_events_app().with_access_log()
+        // Open a signal watcher before `fork` so worker threads inherit SIGINT/SIGTERM masked on Linux signalfd.
+        let sig_mask_opt: Option<std.sys.SignalWatcher> = match try std.sys.Signals.open([.Int, .Term]) {
+            .Ok(w) => .Some(move w)
+            .Err(_) => .None
+        }
+        defer {
+            match move sig_mask_opt {
+                .Some(w) => { let _ = try std.sys.Signals.close(move w) }
+                .None => ()
+            }
+        }
         scope {
             let ticker = fork {
                 let seq: u64 = 1u64
