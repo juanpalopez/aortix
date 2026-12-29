@@ -1,0 +1,14 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "aortix"
+      url: "https://github.com/pichxyaponn/aortix.git"
+      version: "0.3.0"
+      ref: "refs/tags/v0.3.0"
+      commit: "d057f16eea62c580ce1daab91b4d44c8f293ea95"
+      hash: "blake3:46f51bec4f87ee78cf7915d350bb987f35a203ea5c3cd5c5f8e51e134ece856f"
+      path: "packages/aortix"
+      caps: [.Clock, .Fs, .Net, .Process, .Scheduler, .Stdio]
+    }
+  ]
+}
