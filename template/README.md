@@ -26,6 +26,13 @@ BLOOD_CPU=native blood build my_app.main --opt 3 --lto thin -o my_app
 ./my_app 127.0.0.1:8080
 ```
 
+Or build and run via Docker (multi-stage, non-root, `SIGTERM` graceful shutdown):
+
+```sh
+docker build -t my-aortix-app .
+docker run --rm -p 8080:8080 my-aortix-app
+```
+
 ## Try it
 
 ```sh

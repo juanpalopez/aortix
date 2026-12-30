@@ -21,7 +21,7 @@ BLOOD_CPU=native blood build aortix_cli.main --opt 3 --lto thin -o aortix
 ./aortix --self-check
 ```
 
-- `blood test` must pass 100% (currently 41/41 tests across `aortix` and all examples).
+- `blood test` must pass 100% (currently 42/42 tests across `aortix` and all examples).
 - `blood lint` must report `0 lint findings`.
 - `./scripts/check_hotpath_spills.sh` must report `spills=0` on arm64 (`<=32` on x86_64) for `aortix.App.dispatch_slow`.
 - For any change under `packages/aortix/` or `examples/cli/`, also run the live TCP compliance suite:
@@ -101,7 +101,9 @@ Respect these verified compiler/runtime laws to avoid dead ends:
 | `examples/url_shortener/` | Showcase URL shortener with Web UI, `ETag`/`304`, thread-safe `Shared<Mutex>` clicks, scoped admin auth, `AccessLogger.Stderr` |
 | `examples/tasks_api/` | Showcase REST CRUD API (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`) with full contract `422` validation, gzip, security headers, `.on_error`, atomic JSON |
 | `examples/live_events/` | Showcase live SSE rooms app with HTML `EventSource` client, `Last-Event-ID` replay, background `fork` ticker, token pull stream, `HostHandler` stats, Scalar `/docs` |
-| `verify_aortix.py` | Live socket regression suite (18 suites covering features, chunked req/res, SSE pub/sub/replay/heartbeat/backpressure/SHUT_WR, contract `422`, gzip, ETag/304, Range `206`/`416`, GCRA `429`, multipart upload, OpenAPI/Scalar, burst, timeouts, SIGTERM 1w+2w, live `tasks_api`, `url_shortener`, `live_events`) |
+| `examples/notes_sqlite/` | Showcase full-stack `bsqlite` + FTS5 Notes API with CRUD, Schema `422`, SSE broadcasts, and Scalar `/docs` |
+| `skills/aortix/SKILL.md` | Drop-in coding-agent skill for Claude Code, Codex, and Antigravity |
+| `verify_aortix.py` | Live socket regression suite (19 suites covering features, chunked req/res, SSE pub/sub/replay/heartbeat/backpressure/SHUT_WR, contract `422`, gzip, ETag/304, Range `206`/`416`, GCRA `429`, multipart upload, OpenAPI/Scalar, burst, timeouts, SIGTERM 1w+2w, live `tasks_api`, `url_shortener`, `live_events`, `notes_sqlite`) |
 | `scripts/check_release_hygiene.sh` | Pre-release hygiene, `SECURITY.md`, toolchain pin parity, Quick Start compile/lint, and README-vs-`bench_results.json` parity gate |
 | `scripts/check_hotpath_spills.sh` | Static register-spill gate (`spills=0` on arm64, `<=32` on x86_64 for `aortix.App.dispatch_slow`) |
 | `scripts/check_pkg_consumer.sh` | External `blood pkg` consumer smoke check (v0.1 + v0.2 + v0.3 + v0.4 public APIs; catches library manifest/host-layer regressions) |

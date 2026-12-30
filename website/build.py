@@ -222,7 +222,7 @@ def render_bench_panel(bench: dict) -> str:
     axum_ver = vers.get("axum", "0.8")
     elysia_ver = vers.get("elysia", "1.4")
     hono_ver = vers.get("hono", "5")
-    blood_rows = [
+    blood_candidates = [
         ("aortix_static", "aortix static", True, "primary"),
         ("aortix_dynamic", "aortix dynamic", True, "secondary"),
         ("blood_pkg_http", "Blood pkg/http", False, "peer"),
@@ -235,19 +235,27 @@ def render_bench_panel(bench: dict) -> str:
         ("elysia_dynamic", f"Elysia {elysia_ver} dyn", False, "cross"),
         ("hono_bun", f"Hono {hono_ver} (Bun)", False, "cross"),
     ]
+    scenario_specs = [
+        ("pipe16_1w", "pipe16 · Plaintext", False, "64 conns · depth-16 pipelined · 1 worker saturated"),
+        ("oha_ka_1w", "oha · Plaintext", True, "64 conns · non-pipelined keep-alive (oha) · 1 worker"),
+        ("oha_json_1w", "oha · JSON", True, "GET /json · 146B exact parity · real per-request JSON encode"),
+        ("oha_param_1w", "oha · :id + Query", True, "GET /users/42?lang=en · 140B exact parity · param + query + JSON"),
+    ]
+    active_specs = [spec for spec in scenario_specs if spec[0] in scenarios]
+    tabs_html = []
     views = []
-    for idx_sc, (sc_key, show_p99, note) in enumerate(
-        [
-            ("pipe16_1w", False, "64 conns · depth-16 pipelined · 1 worker saturated"),
-            ("oha_ka_1w", True, "64 conns · non-pipelined keep-alive (oha) · 1 worker"),
-        ]
-    ):
+    for idx_sc, (sc_key, tab_label, show_p99, note) in enumerate(active_specs):
         sc = scenarios[sc_key]
+        blood_rows = [r for r in blood_candidates if r[0] in sc]
         cross_rows = [r for r in cross_candidates if r[0] in sc]
         all_rows = blood_rows + cross_rows
-        raw_med = sc["blood_raw"]["median"]
-        max_val = max([raw_med] + [sc[k]["median"] for k, _, _, _ in all_rows]) * 1.04
-        ceil_pct = min(98.0, (raw_med / max_val) * 100.0)
+        has_raw = "blood_raw" in sc
+        raw_med = sc["blood_raw"]["median"] if has_raw else 0.0
+        vals = [sc[k]["median"] for k, _, _, _ in all_rows]
+        if has_raw:
+            vals.append(raw_med)
+        max_val = max(vals) * 1.04
+        ceil_pct = min(98.0, (raw_med / max_val) * 100.0) if has_raw else 0.0
         rows_html = []
         for idx_r, (key, label, is_aortix, cls) in enumerate(all_rows):
             if cross_rows and idx_r == len(blood_rows):
@@ -256,27 +264,40 @@ def render_bench_panel(bench: dict) -> str:
             med = st["median"]
             pct = (med / max_val) * 100.0
             sub = (
-                f"p50 {st['p50_ms_med']:.2f}ms · p99 {st['p99_ms_med']:.2f}ms"
+                f"p50 {st['p50_ms_med']:.2f}ms · p99 {st['p99_ms_med']:.2f}ms · {st['resp_len']}B"
                 if show_p99 and st.get("p99_ms_med") is not None
                 else f"RSS {st['srv_rss_mb']:.1f} MB · {st['resp_len']}B · 0 err"
             )
             name_cls = "bench-name strong" if is_aortix else "bench-name"
+            ceil_el = (
+                f'<div class="bench-ceiling" style="left:{ceil_pct:.2f}%" title="raw TCP ceiling: {round(raw_med):,} req/s"></div>'
+                if has_raw
+                else ""
+            )
             rows_html.append(
                 f'<div class="bench-row">'
                 f'<div class="{name_cls}">{html.escape(label)}</div>'
                 f'<div class="bench-track">'
                 f'<div class="bench-fill {cls} ready" style="--pct:{pct:.2f}%"></div>'
-                f'<div class="bench-ceiling" style="left:{ceil_pct:.2f}%" title="raw TCP ceiling: {round(raw_med):,} req/s"></div>'
+                f'{ceil_el}'
                 f'</div>'
                 f'<div class="bench-val">{round(med):,} req/s<small>{html.escape(sub)}</small></div>'
                 f'</div>'
             )
         active = " active" if idx_sc == 0 else ""
+        tabs_html.append(
+            f'<button class="seg-btn{active}" type="button" data-bench-tab="{sc_key}">{html.escape(tab_label)}</button>'
+        )
+        foot_left = (
+            f'<span>Dashed line = raw Blood TCP ceiling (no router): <strong>{round(raw_med):,} req/s</strong> ({sc["blood_raw"]["srv_rss_mb"]:.1f} MB RSS)</span>'
+            if has_raw
+            else f'<span>All {len(all_rows)} targets emit exact {sc[all_rows[0][0]]["resp_len"]}B JSON wire parity · 0 errors</span>'
+        )
         views.append(
             f'<div class="bench-scenario{active}" data-bench-view="{sc_key}">'
             f'<div class="bench-bars">{"".join(rows_html)}</div>'
             f'<div class="bench-ceiling-foot">'
-            f'<span>Dashed line = raw Blood TCP ceiling (no router): <strong>{round(raw_med):,} req/s</strong> ({sc["blood_raw"]["srv_rss_mb"]:.1f} MB RSS)</span>'
+            f'{foot_left}'
             f'<span>{html.escape(note)}</span>'
             f'</div>'
             f'</div>'
@@ -291,11 +312,8 @@ def render_bench_panel(bench: dict) -> str:
     return (
         '<div class="bench-panel" data-bench-panel>'
         '<div class="bench-toolbar">'
-        '<div class="seg-tabs" role="tablist">'
-        '<button class="seg-btn active" type="button" data-bench-tab="pipe16_1w">pipe16_1w · Pipelined</button>'
-        '<button class="seg-btn" type="button" data-bench-tab="oha_ka_1w">oha_ka_1w · Keep-Alive</button>'
-        '</div>'
-        f'<span class="bench-meta-note">Apple M2 · 5 interleaved rounds · 10 targets · {drift_note}</span>'
+        f'<div class="seg-tabs" role="tablist">{"".join(tabs_html)}</div>'
+        f'<span class="bench-meta-note">Apple M2 · 5 interleaved rounds · {len(active_specs)} scenarios · {drift_note}</span>'
         '</div>'
         + "".join(views)
         + "</div>"
@@ -885,8 +903,9 @@ def generate_llms_txt(meta: dict) -> str:
         f"> Fast, zero-dependency, contract-first HTTP/1.1 web framework for Blood ({meta['toolchain']}) — explicit APIs, zero-allocation hot paths, Schema 422 + OpenAPI 3.1/Scalar, chunked streaming, native SSE, and microsecond in-memory tests. Predictable for humans and coding agents.",
         "",
         "## Start here",
+        f"- [Coding Agent Skill (SKILL.md)]({RAW_BASE}/skills/aortix/SKILL.md): drop-in skill for Claude Code, Codex, and Antigravity.",
         f"- [Starter template AGENTS.md]({RAW_BASE}/template/AGENTS.md): concise API rules and patterns for apps built on aortix.",
-        f"- [Standalone starter template]({REPO_URL}/tree/main/template): 1 dependency, 0 Grants, REST + Schema 422 + Scalar /docs + SSE + unit tests.",
+        f"- [Standalone starter template]({REPO_URL}/tree/main/template): 1 dependency, 0 Grants, REST + Schema 422 + Scalar /docs + SSE + Dockerfile + unit tests.",
         f"- [Repository README]({RAW_BASE}/README.md): overview, install command, Quick Start, and verified benchmarks.",
         "",
         "## Guides",
@@ -900,6 +919,7 @@ def generate_llms_txt(meta: dict) -> str:
             f"- [URL Shortener]({REPO_URL}/tree/main/examples/url_shortener): Web UI, ETag/304, scoped admin auth, OpenAPI/Scalar.",
             f"- [Tasks REST CRUD API]({REPO_URL}/tree/main/examples/tasks_api): full CRUD + Schema 422 validation + atomic JSON store.",
             f"- [Live Events (SSE)]({REPO_URL}/tree/main/examples/live_events): SSE rooms, Last-Event-ID replay, background fork ticker, token pull stream.",
+            f"- [Notes SQLite (`bsqlite` + FTS5)]({REPO_URL}/tree/main/examples/notes_sqlite): pure-Blood SQLite CRUD, FTS5 full-text search, Schema 422, SSE broadcast, Scalar /docs.",
             f"- [Security policy]({RAW_BASE}/SECURITY.md)",
             f"- [Raw benchmark results JSON]({RAW_BASE}/bench_results.json)",
             "",

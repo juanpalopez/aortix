@@ -1,6 +1,17 @@
 namespace aortix_cli
 
 @derive(std.Json)
+struct JsonMsg {
+    pub message: str
+}
+
+@derive(std.Json)
+struct ParamJsonDto {
+    pub id: u64
+    pub lang: str
+}
+
+@derive(std.Json)
 struct UserDto {
     pub id: u64
     pub page: str
@@ -93,6 +104,14 @@ priv fn build_dynamic_app() -> aortix.App<()> {
     aortix.App.new()
         .with_config(aortix.AppConfig { server_name: "A", ..aortix.AppConfig {} })
         .get("/plaintext") { _ => aortix.text("Hello, World!") }
+        .get("/json") { _ => aortix.json(JsonMsg { message: "Hello, World!" }) }
+        .get("/users/:id") { ctx =>
+            let .Some(id) = ctx.param_u64("id") else {
+                return aortix.bad_request("invalid id")
+            }
+            let lang = ctx.query_or("lang", "en")
+            aortix.json(ParamJsonDto { id: id, lang: lang })
+        }
         .static_json("/health", r#"{"ok":true,"framework":"aortix"}"#)
 }
 

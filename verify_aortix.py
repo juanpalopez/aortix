@@ -1181,6 +1181,40 @@ def main() -> None:
         finally:
             stop_aortix(ps18_2w)
         print("PASS 18: v0.4 live Production API & Uploads (X-Request-Id, Bearer/IP/__Host- Cookie, 1w/2w shared GCRA 429, multipart upload + 413, Range 206/416 + If-Range)")
+
+        # 19. Live showcase example: notes_sqlite (bsqlite disk persistence + FTS5 search + Schema 422 + SIGTERM)
+        notes_bin = resolve_example_bin("AORTIX_NOTES_BIN", "/tmp/aortix_notes_sqlite", "aortix_notes_sqlite.main", ex_tmp)
+        notes_db = os.path.join(ex_tmp, "notes.db")
+        pn1 = start_cmd([notes_bin, "127.0.0.1:18520", notes_db], 18520)
+        try:
+            assert probe(18520, b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").startswith(b"HTTP/1.1 200 OK\r\n")
+            nb_bad = b'{"title":"","body":"x"}'
+            assert probe(
+                18520,
+                f"POST /api/v1/notes HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {len(nb_bad)}\r\n\r\n".encode() + nb_bad,
+            ).startswith(b"HTTP/1.1 422 ")
+            nb = b'{"title":"Zero-FFI SQLite","body":"Full text search powered by bsqlite FTS5","tag":"db"}'
+            r_nc = probe(
+                18520,
+                f"POST /api/v1/notes HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {len(nb)}\r\n\r\n".encode() + nb,
+            )
+            assert r_nc.startswith(b"HTTP/1.1 201 Created\r\n") and b"Zero-FFI SQLite" in r_nc, r_nc
+            r_ns = probe(18520, b"GET /api/v1/notes/search?q=bsqlite HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert r_ns.startswith(b"HTTP/1.1 200 OK\r\n") and b'"count":1' in r_ns and b"Zero-FFI SQLite" in r_ns, r_ns
+            pn1.terminate()
+            assert pn1.wait(timeout=3.0) == 0
+        finally:
+            stop_aortix(pn1)
+        # Re-open persisted disk database and confirm note + FTS5 index survived restart
+        pn2 = start_cmd([notes_bin, "127.0.0.1:18520", notes_db], 18520)
+        try:
+            r_ns2 = probe(18520, b"GET /api/v1/notes/search?q=bsqlite HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert r_ns2.startswith(b"HTTP/1.1 200 OK\r\n") and b'"count":1' in r_ns2 and b"Zero-FFI SQLite" in r_ns2, r_ns2
+            pn2.terminate()
+            assert pn2.wait(timeout=3.0) == 0
+        finally:
+            stop_aortix(pn2)
+        print("PASS 19: live notes_sqlite (bsqlite disk persistence across restart, FTS5 search, Schema 422, graceful SIGTERM)")
     finally:
         shutil.rmtree(ex_tmp, ignore_errors=True)
 

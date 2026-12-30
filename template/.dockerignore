@@ -1,0 +1,5 @@
+.blood/
+.git/
+my_app
+*.log
+.DS_Store

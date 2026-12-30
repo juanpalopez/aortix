@@ -1,0 +1,9 @@
+Package {
+    name: "aortix_notes_sqlite"
+    version: "0.1.0"
+    entry: "aortix_notes_sqlite.main"
+    deps: [
+        Dep { name: "aortix", caps: [.Fs, .Net, .Clock, .Stdio, .Scheduler, .Process] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

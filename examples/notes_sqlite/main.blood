@@ -1,0 +1,483 @@
+namespace aortix_notes_sqlite
+
+@derive(std.Json)
+struct Note {
+    pub id: i64
+    pub title: str
+    pub body: str
+    pub tag: str
+    pub created_at: i64
+}
+
+@derive(std.Json)
+struct CreateNoteReq {
+    pub title: str
+    pub body: str
+    pub tag: str = "general"
+}
+
+@derive(std.Json)
+struct UpdateNoteReq {
+    pub title: str
+    pub body: str
+    pub tag: str = "general"
+}
+
+@derive(std.Json)
+struct NoteListResp {
+    pub count: u64
+    pub items: Vec<Note>
+}
+
+@derive(Copy, std.Json)
+struct DeleteResp {
+    pub deleted: bool
+    pub id: i64
+}
+
+@derive(std.Json)
+struct ErrorDto {
+    pub status: u16
+    pub error: str
+}
+
+const HOST_LIST: u64 = 1u64
+const HOST_SEARCH: u64 = 2u64
+const HOST_GET: u64 = 3u64
+const HOST_CREATE: u64 = 4u64
+const HOST_UPDATE: u64 = 5u64
+const HOST_DELETE: u64 = 6u64
+
+priv fn val_to_i64(v: Option<view bsqlite.OwnedVal>) -> i64 {
+    match v {
+        .Some(cell) => match cell {
+            .Int(n) => n
+            _ => 0i64
+        }
+        .None => 0i64
+    }
+}
+
+priv fn val_to_str(v: Option<view bsqlite.OwnedVal>) -> str {
+    match v {
+        .Some(cell) => match cell {
+            .Text(bs) => match try std.text.from_utf8_slice(bs.view_of()) {
+                .Ok(s) => s
+                .Err(_) => ""
+            }
+            _ => ""
+        }
+        .None => ""
+    }
+}
+
+priv fn rows_to_notes(rows: bsqlite.RowSet) -> Vec<Note> {
+    let items: Vec<Note> = []
+    let n = rows.len()
+    let i: u64 = 0u64
+    while i < n {
+        items.push(Note {
+            id: val_to_i64(rows.cell(i, 0u64))
+            title: val_to_str(rows.cell(i, 1u64))
+            body: val_to_str(rows.cell(i, 2u64))
+            tag: val_to_str(rows.cell(i, 3u64))
+            created_at: val_to_i64(rows.cell(i, 4u64))
+        })
+        i += 1u64
+    }
+    items
+}
+
+priv fn quote_fts5_phrase(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() + 4u64)
+    out.push_byte(34u8)
+    let bs = std.bytes.of_str(trimmed)
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let b = bs[i]
+        if b == 34u8 {
+            out.push_byte(34u8)
+            out.push_byte(34u8)
+        } else if b >= 32u8 && b != 127u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(32u8)
+        }
+        i += 1u64
+    }
+    out.push_byte(34u8)
+    match try out.to_str() {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(
+        """
+        CREATE TABLE IF NOT EXISTS notes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            tag TEXT NOT NULL DEFAULT 'general',
+            created_at INTEGER NOT NULL
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(title, body);
+        """,
+    )?
+}
+
+priv fn open_notes_db(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    errdefer bsqlite.Database.close(move db)
+    init_schema(mut db)?
+    db
+}
+
+priv fn db_err(e: bsqlite.Error) -> aortix.HttpError {
+    aortix.HttpError.Internal { msg: "sqlite: ${bsqlite.error_text(e)}" }
+}
+
+priv fn db_list(mut conn: bsqlite.Database, tag: str, limit: i64) -> Vec<Note> needs { std.sys.Fs } fails { aortix.HttpError } {
+    let cap = if limit <= 0i64 { 50i64 } else if limit > 200i64 { 200i64 } else { limit }
+    let rows = if tag.is_empty() {
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(cap)]
+        conn.query_params(
+            "SELECT id, title, body, tag, created_at FROM notes ORDER BY id DESC LIMIT ?",
+            params.view_of(),
+        ) catch { e => fail db_err(e) }
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(tag), bsqlite.OwnedVal.Int(cap)]
+        conn.query_params(
+            "SELECT id, title, body, tag, created_at FROM notes WHERE tag = ? ORDER BY id DESC LIMIT ?",
+            params.view_of(),
+        ) catch { e => fail db_err(e) }
+    }
+    rows_to_notes(rows)
+}
+
+priv fn db_search(mut conn: bsqlite.Database, query: str, limit: i64) -> Vec<Note> needs { std.sys.Fs } fails { aortix.HttpError } {
+    let fts_q = quote_fts5_phrase(query)
+    if fts_q.is_empty() {
+        return []
+    }
+    let cap = if limit <= 0i64 { 20i64 } else if limit > 100i64 { 100i64 } else { limit }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(fts_q), bsqlite.OwnedVal.Int(cap)]
+    let rows = conn.query_params(
+        "SELECT n.id, n.title, n.body, n.tag, n.created_at FROM notes_fts f JOIN notes n ON n.id = f.rowid WHERE notes_fts MATCH ? ORDER BY n.id DESC LIMIT ?",
+        params.view_of(),
+    ) catch { e => fail db_err(e) }
+    rows_to_notes(rows)
+}
+
+priv fn db_get_by_id(mut conn: bsqlite.Database, id: i64) -> Note needs { std.sys.Fs } fails { aortix.HttpError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let rows = conn.query_params(
+        "SELECT id, title, body, tag, created_at FROM notes WHERE id = ?",
+        params.view_of(),
+    ) catch { e => fail db_err(e) }
+    let items = rows_to_notes(rows)
+    if items.is_empty() {
+        fail .NotFound { msg: "note $id not found" }
+    }
+    items[0u64].clone()
+}
+
+priv fn db_create(mut conn: bsqlite.Database, req: CreateNoteReq, now_sec: i64) -> Note needs { std.sys.Fs } fails { aortix.HttpError } {
+    let tag = if req.tag.is_empty() { "general" } else { req.tag.clone() }
+    let ins_params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(req.title),
+        bsqlite.OwnedVal.text(req.body),
+        bsqlite.OwnedVal.text(tag),
+        bsqlite.OwnedVal.Int(now_sec),
+    ]
+    let _ = conn.exec_params(
+        "INSERT INTO notes (title, body, tag, created_at) VALUES (?, ?, ?, ?)",
+        ins_params.view_of(),
+    ) catch { e => fail db_err(e) }
+    let new_id = conn.last_insert_rowid()
+    let fts_params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(new_id),
+        bsqlite.OwnedVal.text(req.title),
+        bsqlite.OwnedVal.text(req.body),
+    ]
+    let _ = conn.exec_params(
+        "INSERT INTO notes_fts (rowid, title, body) VALUES (?, ?, ?)",
+        fts_params.view_of(),
+    ) catch { e => fail db_err(e) }
+    Note {
+        id: new_id
+        title: req.title.clone()
+        body: req.body.clone()
+        tag: tag
+        created_at: now_sec
+    }
+}
+
+priv fn db_update(mut conn: bsqlite.Database, id: i64, req: UpdateNoteReq) -> Note needs { std.sys.Fs } fails { aortix.HttpError } {
+    let tag = if req.tag.is_empty() { "general" } else { req.tag.clone() }
+    let upd_params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(req.title),
+        bsqlite.OwnedVal.text(req.body),
+        bsqlite.OwnedVal.text(tag),
+        bsqlite.OwnedVal.Int(id),
+    ]
+    let changed = conn.exec_params(
+        "UPDATE notes SET title = ?, body = ?, tag = ? WHERE id = ?",
+        upd_params.view_of(),
+    ) catch { e => fail db_err(e) }
+    if changed == 0i64 {
+        fail .NotFound { msg: "note $id not found" }
+    }
+    let del_fts: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let _ = conn.exec_params("DELETE FROM notes_fts WHERE rowid = ?", del_fts.view_of()) catch {
+        e => fail db_err(e)
+    }
+    let ins_fts: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(id),
+        bsqlite.OwnedVal.text(req.title),
+        bsqlite.OwnedVal.text(req.body),
+    ]
+    let _ = conn.exec_params(
+        "INSERT INTO notes_fts (rowid, title, body) VALUES (?, ?, ?)",
+        ins_fts.view_of(),
+    ) catch { e => fail db_err(e) }
+    db_get_by_id(mut conn, id)?
+}
+
+priv fn db_remove(mut conn: bsqlite.Database, id: i64) -> bool needs { std.sys.Fs } fails { aortix.HttpError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let changed = conn.exec_params("DELETE FROM notes WHERE id = ?", params.view_of()) catch {
+        e => fail db_err(e)
+    }
+    if changed == 0i64 {
+        return false
+    }
+    let _ = conn.exec_params("DELETE FROM notes_fts WHERE rowid = ?", params.view_of()) catch {
+        e => fail db_err(e)
+    }
+    true
+}
+
+priv fn release_db(move shared_db: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move shared_db) { move conn =>
+        bsqlite.Database.close(move conn)
+    }
+}
+
+priv layer NotesHostHandler(db: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>): aortix.HostHandler needs { std.sys.Fs } {
+    fn handle(tag: u64, ctx: aortix.HostCtx) -> aortix.Res fails { aortix.HttpError } {
+        if tag == HOST_LIST {
+            let filter_tag = ctx.query_decoded("tag") ?? ""
+            let lim = (ctx.query_u64("limit") ?? 50u64).to_i64()
+            let res: Result<Vec<Note>, aortix.HttpError> = std.sync.Shared.with_mutex(db) { mut conn =>
+                try db_list(mut conn, filter_tag, lim)
+            }
+            let items = res?
+            return aortix.json(NoteListResp { count: items.len(), items: move items })
+        }
+        if tag == HOST_SEARCH {
+            let q = ctx.query_decoded("q") ?? ""
+            let lim = (ctx.query_u64("limit") ?? 20u64).to_i64()
+            let res: Result<Vec<Note>, aortix.HttpError> = std.sync.Shared.with_mutex(db) { mut conn =>
+                try db_search(mut conn, q, lim)
+            }
+            let items = res?
+            return aortix.json(NoteListResp { count: items.len(), items: move items })
+        }
+        if tag == HOST_GET {
+            let .Some(id_u) = ctx.param_u64("id") else {
+                fail .BadRequest { msg: "invalid note id" }
+            }
+            let res: Result<Note, aortix.HttpError> = std.sync.Shared.with_mutex(db) { mut conn =>
+                try db_get_by_id(mut conn, id_u.to_i64())
+            }
+            return aortix.json(res?)
+        }
+        if tag == HOST_CREATE {
+            let .Ok(req) = aortix.parse_json<CreateNoteReq>(ctx.body_str()) else {
+                fail .BadRequest { msg: "invalid json body" }
+            }
+            let res: Result<Note, aortix.HttpError> = std.sync.Shared.with_mutex(db) { mut conn =>
+                try db_create(mut conn, req, ctx.now_sec)
+            }
+            let created = res?
+            let ev_data = std.json.encode(created)
+            return aortix.json(created)
+                .with_status(201u16)
+                .with_sse_publish("notes", aortix.SseEvent.named("note.created", ev_data))
+        }
+        if tag == HOST_UPDATE {
+            let .Some(id_u) = ctx.param_u64("id") else {
+                fail .BadRequest { msg: "invalid note id" }
+            }
+            let .Ok(req) = aortix.parse_json<UpdateNoteReq>(ctx.body_str()) else {
+                fail .BadRequest { msg: "invalid json body" }
+            }
+            let res: Result<Note, aortix.HttpError> = std.sync.Shared.with_mutex(db) { mut conn =>
+                try db_update(mut conn, id_u.to_i64(), req)
+            }
+            let updated = res?
+            let ev_data = std.json.encode(updated)
+            return aortix.json(updated)
+                .with_sse_publish("notes", aortix.SseEvent.named("note.updated", ev_data))
+        }
+        if tag == HOST_DELETE {
+            let .Some(id_u) = ctx.param_u64("id") else {
+                fail .BadRequest { msg: "invalid note id" }
+            }
+            let id = id_u.to_i64()
+            let res: Result<bool, aortix.HttpError> = std.sync.Shared.with_mutex(db) { mut conn =>
+                try db_remove(mut conn, id)
+            }
+            if !res? {
+                fail .NotFound { msg: "note $id not found" }
+            }
+            return aortix.json(DeleteResp { deleted: true, id: id })
+                .with_sse_publish("notes", aortix.SseEvent.named("note.deleted", "{\"id\":$id}"))
+        }
+        fail .NotFound { msg: "unknown host route" }
+    }
+}
+
+priv fn build_notes_app() -> aortix.App<()> {
+    let note_schema = aortix.Schema.object()
+        .prop("id", aortix.Schema.integer().min_i64(1i64).example("1"))
+        .prop("title", aortix.Schema.string().example("SQLite FTS5 in Blood"))
+        .prop("body", aortix.Schema.string().example("Pure-Blood bsqlite search with aortix"))
+        .prop("tag", aortix.Schema.string().example("engineering"))
+        .prop("created_at", aortix.Schema.integer().example("1767000000"))
+
+    let create_schema = aortix.Schema.object()
+        .prop("title", aortix.Schema.string().min_len(1u64).max_len(160u64).example("SQLite FTS5 in Blood"))
+        .prop("body", aortix.Schema.string().min_len(1u64).max_len(8192u64).example("Zero-C-FFI full-text search"))
+        .optional("tag", aortix.Schema.string().min_len(1u64).max_len(32u64).example("engineering"))
+        .strict()
+
+    let list_schema = aortix.Schema.object()
+        .prop("count", aortix.Schema.integer().min_i64(0i64))
+        .prop("items", aortix.Schema.array(aortix.Schema.ref_name("Note")))
+
+    aortix.App.new()
+        .with_config(aortix.AppConfig { server_name: "AortixNotes", ..aortix.AppConfig {} })
+        .with_gzip()
+        .with_security_headers()
+        .with_request_id(aortix.RequestIdConfig {})
+        .with_openapi(aortix.OpenApiConfig {
+            title: "Aortix Notes (bsqlite + FTS5)"
+            version: "0.1.0"
+            ..aortix.OpenApiConfig {}
+        })
+        .with_schema("Note", move note_schema)
+        .with_schema("CreateNoteReq", move create_schema)
+        .with_schema("NoteListResp", move list_schema)
+        .static_json("/health", r#"{"ok":true,"engine":"bsqlite"}"#)
+        .group("/api/v1") { move g =>
+            g.with_rate_limit(aortix.RateLimitConfig {
+                requests: 200u64
+                window_sec: 60u64
+                burst: 50u64
+                ..aortix.RateLimitConfig {}
+            })
+            .host_get("/notes", HOST_LIST)
+            .doc(
+                aortix.RouteDoc.new("List notes")
+                    .with_tag("notes")
+                    .with_query_param("tag", "Optional tag filter", false, aortix.Schema.string().min_len(1u64).max_len(32u64))
+                    .with_query_param("limit", "Page size (1..200)", false, aortix.Schema.integer().min_i64(1i64).max_i64(200i64))
+                    .with_response(200u16, "Notes list", aortix.Schema.ref_name("NoteListResp"))
+            )
+            .host_get("/notes/search", HOST_SEARCH)
+            .doc(
+                aortix.RouteDoc.new("Full-text search notes via bsqlite FTS5")
+                    .with_tag("notes")
+                    .with_query_param("q", "Search phrase", true, aortix.Schema.string().min_len(1u64).max_len(128u64))
+                    .with_query_param("limit", "Max hits (1..100)", false, aortix.Schema.integer().min_i64(1i64).max_i64(100i64))
+                    .with_response(200u16, "Matching notes", aortix.Schema.ref_name("NoteListResp"))
+            )
+            .host_get("/notes/:id", HOST_GET)
+            .doc(
+                aortix.RouteDoc.new("Get note by ID")
+                    .with_tag("notes")
+                    .with_path_param("id", "Note ID", aortix.Schema.integer().min_i64(1i64))
+                    .with_response(200u16, "Note", aortix.Schema.ref_name("Note"))
+            )
+            .host_post("/notes", HOST_CREATE)
+            .doc(
+                aortix.RouteDoc.new("Create note (persisted in bsqlite + indexed in FTS5 + broadcast SSE)")
+                    .with_tag("notes")
+                    .with_body(aortix.Schema.ref_name("CreateNoteReq"))
+                    .with_response(201u16, "Created note", aortix.Schema.ref_name("Note"))
+            )
+            .host_put("/notes/:id", HOST_UPDATE)
+            .doc(
+                aortix.RouteDoc.new("Update note")
+                    .with_tag("notes")
+                    .with_path_param("id", "Note ID", aortix.Schema.integer().min_i64(1i64))
+                    .with_body(aortix.Schema.ref_name("CreateNoteReq"))
+                    .with_response(200u16, "Updated note", aortix.Schema.ref_name("Note"))
+            )
+            .host_delete("/notes/:id", HOST_DELETE)
+            .doc(
+                aortix.RouteDoc.new("Delete note")
+                    .with_tag("notes")
+                    .with_path_param("id", "Note ID", aortix.Schema.integer().min_i64(1i64))
+            )
+        }
+        .get("/events") { ctx =>
+            aortix.sse_subscribe("notes")
+                .with_last_event_id(ctx.header("last-event-id") ?? "")
+                .with_retry_ms(2000u64)
+                .with_sse_event(aortix.SseEvent.named("connected", "notes"))
+        }
+        .doc(aortix.RouteDoc.new("Live notes SSE stream").with_tag("notes").with_response_sse(200u16, "SSE stream"))
+        .on_error { _ctx, err =>
+            aortix.json(ErrorDto { status: err.status_code(), error: err.message() })
+                .with_status(err.status_code())
+        }
+}
+
+pub fn main() -> u8 {
+    let exit_code: u8 = 0u8
+    let hub = aortix.SseHub.default()
+    defer hub.release()
+
+    provide { std.sys.Host, aortix.AccessLogger.JsonStderr } {
+        let args = std.os.args()
+        let addr = if args.len() > 0u64 { args[0u64] } else { "127.0.0.1:8083" }
+        let db_path = if args.len() > 1u64 { args[1u64] } else { "notes.db" }
+
+        let db_res = try open_notes_db(db_path)
+        match move db_res {
+            .Err(e) => {
+                std.sys.Stdio.eprintln("failed to open bsqlite db '$db_path': ${bsqlite.error_text(e)}")
+                return 1u8
+            }
+            .Ok(db) => {
+                let shared_db = std.sync.Shared.new_mutex(move db)
+                defer release_db(move shared_db)
+                provide { NotesHostHandler(shared_db) } {
+                    let app = build_notes_app().with_access_log()
+                    exit_code = try {
+                        app.listen_with_hub(addr, hub)?
+                        0u8
+                    } catch {
+                        std.sys.IoError { path, .. } => {
+                            std.sys.Stdio.eprintln("io error: $path")
+                            1u8
+                        }
+                        std.Malformed { .. } => {
+                            std.sys.Stdio.eprintln("invalid listen address: $addr")
+                            2u8
+                        }
+                    }
+                }
+            }
+        }
+    }
+    exit_code
+}

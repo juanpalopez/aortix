@@ -10,6 +10,19 @@ Internet (HTTPS / HTTP/2 / HTTP/3)
 
 > **Why external TLS:** Blood's `pkg/tls` and `std.crypto` are unaudited pre-alpha. Offloading TLS keeps `aortix` zero-dep and production-safe.
 
+## Docker (multi-stage, non-root, graceful `SIGTERM`)
+
+[`template/Dockerfile`](https://github.com/pichxyaponn/aortix/blob/main/template/Dockerfile) builds a portable `--opt 3 --lto thin` binary (`BLOOD_CPU=generic`) with SHA-256 verified Blood `0.0.28`, runs `--frozen` checks and tests during build, and ships a minimal non-root runtime image with `STOPSIGNAL SIGTERM`:
+
+```sh
+cd template
+docker build -t my-aortix-app .
+docker run --rm -p 8080:8080 my-aortix-app
+```
+
+- Always use exec-form `ENTRYPOINT` (`["/usr/local/bin/my_app"]`) so PID 1 receives `SIGTERM` directly and drains in-flight requests + SSE streams cleanly within `shutdown_timeout_sec`.
+- Set `AppConfig.shutdown_timeout_sec` slightly below your orchestrator's `stop_grace_period` / Kubernetes `terminationGracePeriodSeconds`.
+
 ## Nginx config for SSE
 
 `aortix` sends `Cache-Control: no-cache, no-transform` and `X-Accel-Buffering: no` automatically.

@@ -162,8 +162,11 @@ files = [
     "template/package.blood",
     "template/README.md",
     "template/AGENTS.md",
+    "template/Dockerfile",
+    "skills/aortix/SKILL.md",
     "docs/getting-started.md",
     "docs/benchmarks.md",
+    "docs/deployment-and-security.md",
     "examples/url_shortener/public/index.html",
 ]
 errs = []

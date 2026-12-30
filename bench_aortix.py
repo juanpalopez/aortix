@@ -73,22 +73,57 @@ def wait_port(port: int, proc: subprocess.Popen, timeout: float = 5.0) -> None:
     raise RuntimeError(f"Port {port} did not open")
 
 
-def preflight(port: int, expected_srv: str) -> int:
-    with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
-        s.settimeout(2.0)
-        s.sendall(b"GET /plaintext HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-        resp = b""
-        while b"\r\n\r\nHello, World!" not in resp:
+def recv_http_response(s: socket.socket) -> bytes:
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        c = s.recv(4096)
+        if not c:
+            break
+        buf += c
+    head, _, body = buf.partition(b"\r\n\r\n")
+    cl_match = re.search(rb"(?i)^content-length:\s*(\d+)\r?$", head, re.M)
+    if cl_match:
+        need = int(cl_match.group(1))
+        while len(body) < need:
             c = s.recv(4096)
             if not c:
                 break
-            resp += c
-        low = resp.lower()
-        assert resp.startswith(b"HTTP/1.1 200 OK\r\n") or resp.startswith(b"HTTP/1.1 200 Ok\r\n"), resp
+            body += c
+    return head + b"\r\n\r\n" + body
+
+
+def preflight_route(port: int, expected_srv: str, route_kind: str = "plaintext") -> int:
+    if route_kind == "plaintext":
+        path = "/plaintext"
+        expected_ct = b"content-type: text/plain"
+        expected_body = b"Hello, World!"
+    elif route_kind == "json":
+        path = "/json"
+        expected_ct = b"content-type: application/json"
+        expected_body = b'{"message":"Hello, World!"}'
+    elif route_kind == "param":
+        path = "/users/42?lang=en"
+        expected_ct = b"content-type: application/json"
+        expected_body = b'{"id":42,"lang":"en"}'
+    else:
+        raise ValueError(route_kind)
+
+    with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+        s.settimeout(2.0)
+        s.sendall(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode())
+        resp = recv_http_response(s)
+        head, _, body = resp.partition(b"\r\n\r\n")
+        low = head.lower() + b"\r\n"
+        assert head.startswith(b"HTTP/1.1 200 OK\r\n") or head.startswith(b"HTTP/1.1 200 Ok\r\n"), resp
         assert f"server: {expected_srv.lower()}\r\n".encode() in low, resp
-        assert DATE_RE.search(resp), resp
-        assert b"content-type: text/plain" in low and b"content-length: 13\r\n" in low, resp
-        assert resp.endswith(b"\r\n\r\nHello, World!"), resp
+        assert DATE_RE.search(head + b"\r\n"), resp
+        assert expected_ct in low, resp
+        assert f"content-length: {len(expected_body)}\r\n".encode() in low, resp
+        if route_kind == "plaintext":
+            assert body == expected_body, resp
+        else:
+            assert json.loads(body.decode("utf-8")) == json.loads(expected_body.decode("utf-8")), resp
+            assert body == expected_body, resp
         return len(resp)
 
 
@@ -137,7 +172,7 @@ def detect_thermal_drift(sc_sum: dict) -> dict:
     }
 
 
-def start_target(name: str, port: int) -> tuple[subprocess.Popen, int, int]:
+def target_spec(name: str, port: int) -> tuple[list[str], str, dict[str, str], str, int]:
     env = os.environ.copy()
     cwd = BENCH_DIR
     actual_port = port
@@ -186,12 +221,16 @@ def start_target(name: str, port: int) -> tuple[subprocess.Popen, int, int]:
         expected = "H"
     else:
         raise ValueError(name)
+    return cmd, cwd, env, expected, actual_port
 
+
+def start_target(name: str, port: int, route_kind: str = "plaintext") -> tuple[subprocess.Popen, int, int]:
+    cmd, cwd, env, expected, actual_port = target_spec(name, port)
     assert_port_free(actual_port)
     proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
     try:
         wait_port(actual_port, proc)
-        resp_len = preflight(actual_port, expected)
+        resp_len = preflight_route(actual_port, expected, route_kind)
     except Exception:
         stop_target(proc)
         raise
@@ -210,8 +249,48 @@ def stop_target(proc: subprocess.Popen) -> None:
         proc.stderr.close()
 
 
+def measure_startup_ms(name: str, port: int, runs: int = 10) -> dict:
+    cmd, cwd, env, _expected, actual_port = target_spec(name, port)
+    samples: list[float] = []
+    for _ in range(runs):
+        assert_port_free(actual_port)
+        t0 = time.perf_counter()
+        proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
+        try:
+            deadline = t0 + 5.0
+            got_ok = False
+            while time.perf_counter() < deadline:
+                if proc.poll() is not None:
+                    err = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
+                    raise RuntimeError(f"Startup exited early for {name}: {err}")
+                try:
+                    with socket.create_connection(("127.0.0.1", actual_port), timeout=0.2) as s:
+                        s.settimeout(0.5)
+                        s.sendall(b"GET /plaintext HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                        resp = recv_http_response(s)
+                        if resp.startswith(b"HTTP/1.1 200 OK\r\n") or resp.startswith(b"HTTP/1.1 200 Ok\r\n"):
+                            dt_ms = (time.perf_counter() - t0) * 1000.0
+                            samples.append(round(dt_ms, 2))
+                            got_ok = True
+                            break
+                except OSError:
+                    time.sleep(0.0005)
+            if not got_ok:
+                raise RuntimeError(f"Startup timed out for {name}")
+        finally:
+            stop_target(proc)
+            time.sleep(0.05)
+    return {
+        "median_ms": round(statistics.median(samples), 2),
+        "min_ms": round(min(samples), 2),
+        "max_ms": round(max(samples), 2),
+        "runs": len(samples),
+        "samples_ms": samples,
+    }
+
+
 def run_pipe(name: str, port: int, secs: int) -> dict:
-    srv, resp_len, actual_port = start_target(name, port)
+    srv, resp_len, actual_port = start_target(name, port, "plaintext")
     try:
         subprocess.run([PIPEBENCH, f"127.0.0.1:{actual_port}", "2", "64", "16", "1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
         srv_t0, _ = sample_cputime_rss(srv.pid)
@@ -238,20 +317,20 @@ def run_pipe(name: str, port: int, secs: int) -> dict:
         time.sleep(0.15)
 
 
-def run_oha(name: str, port: int, secs: int) -> dict:
-    srv, resp_len, actual_port = start_target(name, port)
+def run_oha(name: str, port: int, secs: int, path: str = "/plaintext", route_kind: str = "plaintext") -> dict:
+    srv, resp_len, actual_port = start_target(name, port, route_kind)
+    url = f"http://127.0.0.1:{actual_port}{path}"
     try:
         subprocess.run(
             ["oha", "--no-tui", "--http-version", "1.1", "--disable-compression",
-             "-w", "-t", "2s", "-c", "64", "-z", "1s", f"http://127.0.0.1:{actual_port}/plaintext"],
+             "-w", "-t", "2s", "-c", "64", "-z", "1s", url],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
         )
         srv_t0, _ = sample_cputime_rss(srv.pid)
         wall_t0 = time.monotonic()
         cli = subprocess.Popen(
             ["oha", "--no-tui", "--http-version", "1.1", "--disable-compression",
-             "-w", "-t", "2s", "--output-format", "json", "-c", "64", "-z", f"{secs}s",
-             f"http://127.0.0.1:{actual_port}/plaintext"],
+             "-w", "-t", "2s", "--output-format", "json", "-c", "64", "-z", f"{secs}s", url],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         time.sleep(max(0.8, secs * 0.7))
@@ -280,7 +359,7 @@ def run_oha(name: str, port: int, secs: int) -> dict:
             "resp_len": resp_len,
         }
         if ok_200 == 0 or res["err"] > 0:
-            raise RuntimeError(f"unhealthy oha for {name}: {res}")
+            raise RuntimeError(f"unhealthy oha for {name} ({path}): {res}")
         return res
     finally:
         stop_target(srv)
@@ -356,14 +435,20 @@ def main() -> None:
         help="Optional cooldown seconds between rounds within a scenario (default 0, useful on fanless CPUs)",
     )
     parser.add_argument(
+        "--suite",
+        choices=["core", "full"],
+        default="full",
+        help="Benchmark suite: core (plaintext pipe16 + oha_ka) or full (adds oha_json, oha_param, startup_ms)",
+    )
+    parser.add_argument(
         "--blood-only",
         action="store_true",
-        help="Run only Blood targets (blood_raw, aortix_static, aortix_dynamic, blood_pkg_http, blood_blust)",
+        help="Run only Blood targets",
     )
     parser.add_argument(
         "--preflight-only",
         action="store_true",
-        help="Start each selected target, verify HTTP/1.1 preflight parity, print response byte length, and exit",
+        help="Start each selected target, verify HTTP/1.1 preflight parity across all routes, print lengths, and exit",
     )
     parser.add_argument(
         "--min-static-ratio",
@@ -393,6 +478,17 @@ def main() -> None:
     blood_targets = ["blood_raw", "aortix_static", "aortix_dynamic", "blood_pkg_http", "blood_blust"]
     cross_targets = ["rust_ntex", "rust_axum", "elysia_static", "elysia_dynamic", "hono_bun"]
     targets = blood_targets if args.blood_only else blood_targets + cross_targets
+
+    blood_dyn = ["aortix_dynamic", "blood_pkg_http", "blood_blust"]
+    cross_dyn = ["rust_ntex", "rust_axum", "elysia_dynamic", "hono_bun"]
+    dyn_targets = blood_dyn if args.blood_only else blood_dyn + cross_dyn
+
+    startup_targets = (
+        ["aortix_static", "blood_pkg_http", "blood_blust"]
+        if args.blood_only
+        else ["aortix_static", "blood_pkg_http", "blood_blust", "rust_ntex", "rust_axum", "elysia_dynamic", "hono_bun"]
+    )
+
     ports = {
         "blood_raw": 18602,
         "aortix_static": 18603,
@@ -408,9 +504,15 @@ def main() -> None:
 
     if args.preflight_only:
         for t in targets:
-            srv, resp_len, actual_port = start_target(t, ports[t])
+            srv, resp_len, actual_port = start_target(t, ports[t], "plaintext")
             try:
-                print(f"PREFLIGHT OK {t:15s} port={actual_port} resp_len={resp_len}B", flush=True)
+                extra = ""
+                if args.suite == "full" and t in dyn_targets:
+                    _, _, _, expected, _ = target_spec(t, ports[t])
+                    j_len = preflight_route(actual_port, expected, "json")
+                    p_len = preflight_route(actual_port, expected, "param")
+                    extra = f" json={j_len}B param={p_len}B"
+                print(f"PREFLIGHT OK {t:15s} port={actual_port} plaintext={resp_len}B{extra}", flush=True)
             finally:
                 stop_target(srv)
                 time.sleep(0.1)
@@ -455,37 +557,54 @@ def main() -> None:
         "cpu": subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip(),
         "rounds": rounds,
         "secs_per_run": secs,
+        "suite": args.suite,
         "source_sha256": compute_source_hash(AORTIX_DIR),
         "versions": versions,
         "aortix_bin_bytes": os.path.getsize(AORTIX_BIN),
         "blood_raw_bin_bytes": os.path.getsize(BLOOD_RAW_BIN),
     }
 
-    results = {"meta": meta, "scenarios": {}, "thermal_drift": {}}
-    for sc_idx, (sc_name, kind) in enumerate([("pipe16_1w", "pipe"), ("oha_ka_1w", "oha")]):
+    scenario_plan: list[tuple[str, str, list[str], str, str]] = [
+        ("pipe16_1w", "pipe", targets, "/plaintext", "plaintext"),
+        ("oha_ka_1w", "oha", targets, "/plaintext", "plaintext"),
+    ]
+    if args.suite == "full":
+        scenario_plan.extend(
+            [
+                ("oha_json_1w", "oha", dyn_targets, "/json", "json"),
+                ("oha_param_1w", "oha", dyn_targets, "/users/42?lang=en", "param"),
+            ]
+        )
+
+    results: dict = {"meta": meta, "scenarios": {}, "thermal_drift": {}}
+    for sc_idx, (sc_name, kind, sc_targets, path, route_kind) in enumerate(scenario_plan):
         if sc_idx > 0 and cooldown > 0:
             print(f"--- Cooldown {cooldown}s before {sc_name} ---", flush=True)
             time.sleep(cooldown)
-        print(f"=== {sc_name} ({rounds} interleaved rounds, {secs}s/run) ===", flush=True)
-        raw = {t: [] for t in targets}
+        print(f"=== {sc_name} ({rounds} interleaved rounds, {secs}s/run, {len(sc_targets)} targets, {path}) ===", flush=True)
+        raw = {t: [] for t in sc_targets}
         for r in range(rounds):
             if r > 0 and round_cooldown > 0:
                 time.sleep(round_cooldown)
-            order = targets[r % len(targets):] + targets[:r % len(targets)]
+            order = sc_targets[r % len(sc_targets):] + sc_targets[:r % len(sc_targets)]
             for t in order:
-                res = run_pipe(t, ports[t], secs) if kind == "pipe" else run_oha(t, ports[t], secs)
+                res = (
+                    run_pipe(t, ports[t], secs)
+                    if kind == "pipe"
+                    else run_oha(t, ports[t], secs, path, route_kind)
+                )
                 raw[t].append(res)
                 print(
                     f"  r{r+1} {t:14s}: rps={res['rps']:10.1f} ok={res['ok']:8d} err={res['err']} "
                     f"srv={res['srv_cpu']:5.1f}% cli={res['cli_cpu']:5.1f}% rss={res['srv_rss_kb']/1024:5.1f}MB",
                     flush=True,
                 )
-        sc_sum = {t: summarize(raw[t], kind) for t in targets}
+        sc_sum = {t: summarize(raw[t], kind) for t in sc_targets}
         results["scenarios"][sc_name] = sc_sum
         drift = detect_thermal_drift(sc_sum)
         results["thermal_drift"][sc_name] = drift
         print(f"  SUMMARY {sc_name}:", flush=True)
-        for t in targets:
+        for t in sc_targets:
             s = sc_sum[t]
             extra = f" p50={s['p50_ms_med']:.3f}ms p99={s['p99_ms_med']:.3f}ms" if kind == "oha" else ""
             print(
@@ -495,6 +614,18 @@ def main() -> None:
             )
         if drift["detected"]:
             print(f"  [WARN] Thermal drift detected in {sc_name}: {drift}", flush=True)
+
+    if args.suite == "full":
+        print(f"=== startup_ms (10 cold starts -> first 200 OK over TCP) ===", flush=True)
+        startup_res = {}
+        for t in startup_targets:
+            st = measure_startup_ms(t, ports[t], runs=10)
+            startup_res[t] = st
+            print(
+                f"    {t:14s}: med={st['median_ms']:6.2f}ms [{st['min_ms']:6.2f}..{st['max_ms']:6.2f}ms]",
+                flush=True,
+            )
+        results["startup_ms"] = startup_res
 
     meta["uptime_end"] = subprocess.check_output(["uptime"], text=True).strip()
     with open(out_path, "w") as f:

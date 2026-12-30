@@ -48,6 +48,7 @@ jobs:
 
       - name: Unit tests, type check, and lint
         run: |
+          blood pkg fetch --frozen
           blood test
           blood check
           blood lint
@@ -58,6 +59,7 @@ jobs:
           blood build aortix_url_shortener.main --opt 2 -o /tmp/aortix_url_shortener
           blood build aortix_tasks_api.main --opt 2 -o /tmp/aortix_tasks_api
           blood build aortix_live_events.main --opt 2 -o /tmp/aortix_live_events
+          blood build aortix_notes_sqlite.main --opt 2 -o /tmp/aortix_notes_sqlite
           ./aortix --self-check
 
       - name: Release hygiene and README benchmark parity
