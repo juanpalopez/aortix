@@ -160,6 +160,13 @@ for path in files:
     found = sorted({v for v in re.findall(r'(?<![0-9.])0\.0\.\d+(?![0-9.])', text) if v != pin})
     if found:
         errs.append(f"{path} contains Blood toolchain version(s) differing from workspace.blood ({pin}): {' '.join(found)}")
+if os.path.isfile("SECURITY.md"):
+    with open("SECURITY.md", encoding="utf-8") as f:
+        sec_txt = f.read()
+    if f"Blood (`{pin}`)" not in sec_txt:
+        errs.append(f"SECURITY.md scope note missing current Blood (`{pin}`)")
+    if not re.search(rf"^\|\s*`0\.4\.x`\s*\|\s*`{re.escape(pin)}`\s*\|\s*Yes\s*\|", sec_txt, re.M):
+        errs.append(f"SECURITY.md active 0.4.x row does not match Blood toolchain {pin}")
 if errs:
     for e in errs:
         print(f"FAIL: {e}", file=sys.stderr)

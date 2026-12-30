@@ -48,8 +48,8 @@ Head-to-head Blood `0.0.27` and cross-language (Rust & Bun) HTTP/1.1 benchmarks 
 
 - **AOT templates:** Pre-rendered once in `App.compile()` with an in-place 29-byte `Date` stamp.
 - **Zero-alloc dynamic path:** Reusable `CtxScratch` enforced by `@budget(max_heap_allocs: 0)`.
-- **Zero arm64 spills:** `aortix.App.dispatch_slow` gated at `spills=0` in CI (`check_hotpath_spills.sh`).
-- **Honest tradeoff on `oha_ka_1w`:** Non-pipelined keep-alive is bound by loopback syscall/RTT cost; `aortix` leads on throughput and `p50` (`0.283 ms`), while Rust `axum`/`ntex` achieve slightly tighter `p99` (`0.495–0.510 ms` vs `0.593 ms`).
+- **Zero arm64 spills:** `aortix.App.dispatch_slow` gated in CI (`spills=0` on arm64 `macos-15`, `<=32` on x86_64 `ubuntu-latest` via `check_hotpath_spills.sh`).
+- **Wire parity & honest tradeoffs:** Blood targets, Rust `ntex`/`axum`, and `Elysia` dynamic emit exact `126B` responses (`Elysia` static adds Bun's `etag` header = `152B`; `Hono` `c.text()` adds `; charset=UTF-8` = `141B`). Non-pipelined `oha_ka_1w` is bound by loopback syscall/RTT cost: `aortix` leads on throughput and `p50` (`0.283 ms`), while Rust `axum`/`ntex` hold tighter `p99` (`0.495–0.510 ms` vs `0.593 ms`).
 
 ## Reproduce
 

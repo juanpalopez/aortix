@@ -244,7 +244,7 @@ python3 bench_aortix.py 5 2 --cooldown 60 --round-cooldown 12 --min-static-ratio
 
 ## Measured performance (Blood `0.0.27`, Rust & Bun)
 
-Measured on Apple M2 (macOS arm64), **1 worker / 1 CPU core saturated**, **5 interleaved rounds across all 10 targets** (2s/run + 1s warmup, 60s scenario cooldown + 12s round cooldown, `thermal_drift.detected: false` — `-0.09%` median drop on `pipe16_1w`, `-0.20%` median drop on `oha_ka_1w`, `0/10` affected targets), **0 errors across all 100 timed runs**, returning HTTP/1.1 `200 OK` with RFC 7231 `Date`, `Server`, `Content-Type: text/plain`, `Content-Length: 13`, and `"Hello, World!"` (`126B` exact wire parity on Blood, Rust, and Elysia dynamic; `152B` on Elysia static and `141B` on Hono due to Bun/Hono default response headers; raw data in [`bench_results.json`](bench_results.json)):
+Measured on Apple M2 (macOS arm64), **1 worker / 1 CPU core saturated**, **5 interleaved rounds across all 10 targets** (2s/run + 1s warmup, 60s scenario cooldown + 12s round cooldown, `thermal_drift.detected: false` — `-0.09%` median drop on `pipe16_1w`, `-0.20%` median drop on `oha_ka_1w`, `0/10` affected targets), **0 errors across all 100 timed runs**, returning HTTP/1.1 `200 OK` with RFC 7231 `Date`, `Server`, `Content-Type: text/plain`, `Content-Length: 13`, and `"Hello, World!"` (`126B` exact wire parity on Blood, Rust, and Elysia dynamic; `152B` on Elysia static because Bun appends `etag: "..."` on static routes, and `141B` on Hono because `c.text()` appends `; charset=UTF-8`; raw data in [`bench_results.json`](bench_results.json)):
 
 - **Workloads:**
   - `pipe16_1w` — HTTP/1.1 pipelined plaintext (`64` connections, pipeline depth `16`, `2` load-generator threads)
@@ -275,7 +275,7 @@ Measured on Apple M2 (macOS arm64), **1 worker / 1 CPU core saturated**, **5 int
 | `Hono` `5.0.6` (Bun `1.5.0`, `Bun.serve`) | 141B | 217,152 | 145,146 | 0.387 / 0.841 ms | 51.2 MB |
 
 Key takeaways (same machine, same interleaved 10-target harness, server CPU `86.4%`–`100.1%`):
-- **Within Blood `0.0.27`:** `aortix` static runs **1.49x** faster than Blood's first-party `pkg/http` and **2.27x** faster than `Blust v0.6.0` on `pipe16_1w` (**+3.2%** / **+8.8%** on `oha_ka_1w`), matching our raw TCP ceiling (**100.2%**) at **2.5 MB RSS**. `aortix` dynamic (0 allocs) runs **1.21x** faster than `pkg/http` and **1.84x** faster than `Blust v0.6.0` on `pipe16_1w`.
+- **Within Blood `0.0.27`:** `aortix` static runs **1.49x** faster than Blood's first-party `pkg/http` and **2.27x** faster than `Blust v0.6.0` on `pipe16_1w` (**+3.2%** / **+8.8%** on `oha_ka_1w`), at parity with our raw TCP ceiling (**100.2%**, within run-to-run spread) at **2.5 MB RSS**. `aortix` dynamic (0 allocs) runs **1.21x** faster than `pkg/http` and **1.84x** faster than `Blust v0.6.0` on `pipe16_1w`.
 - **Cross-language (`pipe16_1w` & `oha_ka_1w`):** On pipelined `pipe16_1w`, `aortix` static leads `Elysia` static by **2.21x**, Rust `ntex` by **2.40x**, and Rust `axum` by **7.19x**; `aortix` dynamic leads `ntex` by **1.95x**, `axum` by **5.84x**, `Elysia` dynamic by **12.75x**, and `Hono` (Bun) by **14.07x**. On non-pipelined `oha_ka_1w` (where macOS loopback syscall/RTT dominates), `aortix` leads on throughput (**+8.9%** vs `ntex`, **+10.8%** vs `Elysia` static, **+19.9%** vs `axum`, **+28.7%** vs `Hono`) and `p50` (`0.283 ms`), while Rust `axum`/`ntex` hold tighter `p99` tail latency (`0.495–0.510 ms` vs `0.593 ms`) and `aortix` uses `16x–22x` less RSS than Bun runtimes (`2.5 MB` vs `41–57 MB`).
 
 ## Workspace structure
@@ -311,7 +311,7 @@ Key takeaways (same machine, same interleaved 10-target harness, server CPU `86.
 | `scripts/check_hotpath_spills.sh` | Static register-spill gate (`spills=0` on arm64, `<=32` on x86_64 for `aortix.App.dispatch_slow`) |
 | `scripts/check_pkg_consumer.sh` | External `blood pkg` consumer smoke check (v0.1 + v0.2 + v0.3 + v0.4 public APIs, supports `--snapshot`) |
 | `scripts/check_template.sh` | Standalone `template/` smoke check (`blood pkg lock && blood check && blood test && blood lint`, supports `--snapshot`) |
-| `bench_aortix.py` | Interleaved Blood-framework benchmark harness with thermal-drift check and `--min-static-ratio` gate (`bench_results.json`) |
+| `bench_aortix.py` | Interleaved Blood + cross-language (Rust/Bun) benchmark harness with thermal-drift check and `--min-static-ratio` gate (`bench_results.json`) |
 | `.github/workflows/ci.yml` | GitHub Actions CI matrix (`macos-15` + `ubuntu-latest`) running tests, lint, live suite, consumer & template checks |
 | `.github/workflows/pages.yml` | GitHub Pages deployment workflow building and link-checking `website/dist/` |
 | `LICENSE` | MIT License |
