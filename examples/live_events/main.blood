@@ -109,7 +109,7 @@ priv fn build_events_app() -> aortix.App<()> {
         .with_request_id(aortix.RequestIdConfig {})
         .with_openapi(aortix.OpenApiConfig {
             title: "Aortix Live Events API"
-            version: "0.4.1"
+            version: "0.4.2"
             description: "Native Server-Sent Events pub/sub with Last-Event-ID replay, chunked streaming, and background ticker"
             ..aortix.OpenApiConfig {}
         })

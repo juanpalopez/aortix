@@ -53,7 +53,7 @@ cat > "$TMP_DIR/consumer/package.blood" <<EOF
 Package {
     name: "aortix_consumer_smoke"
     entry: "aortix_consumer_smoke.main"
-    toolchain: "0.0.27"
+    toolchain: "0.0.28"
     deps: [
         Dep {
             name: "aortix"
@@ -122,7 +122,7 @@ test "external aortix package consumer smoke (v0.1 + v0.2 + v0.3 + v0.4 public A
             .with_security_headers()
             .with_default_header("X-Consumer", "ok")
             .with_request_id(aortix.RequestIdConfig {})
-            .with_openapi(aortix.OpenApiConfig { title: "Consumer API", version: "0.4.1", ..aortix.OpenApiConfig {} })
+            .with_openapi(aortix.OpenApiConfig { title: "Consumer API", version: "0.4.2", ..aortix.OpenApiConfig {} })
             .post("/ping") { ctx =>
                 aortix.json(PingResp { ok: true, size: ctx.body_len() })
             }
