@@ -122,7 +122,7 @@ test "external aortix package consumer smoke (v0.1 + v0.2 + v0.3 + v0.4 public A
             .with_security_headers()
             .with_default_header("X-Consumer", "ok")
             .with_request_id(aortix.RequestIdConfig {})
-            .with_openapi(aortix.OpenApiConfig { title: "Consumer API", version: "0.4.0", ..aortix.OpenApiConfig {} })
+            .with_openapi(aortix.OpenApiConfig { title: "Consumer API", version: "0.4.1", ..aortix.OpenApiConfig {} })
             .post("/ping") { ctx =>
                 aortix.json(PingResp { ok: true, size: ctx.body_len() })
             }

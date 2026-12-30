@@ -85,18 +85,33 @@ if os.path.isdir(pkg_dir):
 cli_main = os.path.join("examples", "cli", "main.blood")
 if os.path.isfile(cli_main):
     rel_paths.append(cli_main)
-h = hashlib.sha256()
-for rel in sorted(rel_paths):
-    h.update(rel.replace(os.sep, "/").encode("utf-8"))
-    h.update(b"\0")
-    with open(rel, "rb") as sf:
-        h.update(sf.read())
-    h.update(b"\0")
-actual_hash = h.hexdigest()
+def hash_sources(manifest_version_override=None):
+    h = hashlib.sha256()
+    for rel in sorted(rel_paths):
+        h.update(rel.replace(os.sep, "/").encode("utf-8"))
+        h.update(b"\0")
+        with open(rel, "rb") as sf:
+            raw = sf.read()
+        if manifest_version_override and rel.replace(os.sep, "/") == "packages/aortix/package.blood":
+            import re
+            raw = re.sub(
+                rb'(^\s*version:\s*")[^"]+(")',
+                lambda m: m.group(1) + manifest_version_override.encode("utf-8") + m.group(2),
+                raw,
+                count=1,
+                flags=re.M,
+            )
+        h.update(raw)
+        h.update(b"\0")
+    return h.hexdigest()
+
+actual_hash = hash_sources()
 recorded_hash = meta.get("source_sha256")
+benched_ver = meta.get("versions", {}).get("aortix")
+manifest_only_match = bool(benched_ver) and recorded_hash == hash_sources(benched_ver)
 if not recorded_hash:
     errs.append("bench_results.json missing meta.source_sha256; re-run bench_aortix.py")
-elif recorded_hash != actual_hash:
+elif recorded_hash != actual_hash and not manifest_only_match:
     errs.append(
         f"bench_results.json is stale (source_sha256={recorded_hash[:12]} != current {actual_hash[:12]}); "
         "re-run full 5-round bench_aortix.py"

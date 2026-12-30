@@ -13,7 +13,7 @@ Head-to-head Blood `0.0.27` and cross-language (Rust & Bun) HTTP/1.1 benchmarks 
 <!-- BEGIN:BENCH_TABLE -->
 | Blood `0.0.27` Framework | `pipe16_1w` median (req/s) | `oha_ka_1w` median (req/s) | `oha` p50 / p99 | RSS |
 |---|---:|---:|---|---:|
-| **`aortix` static** (`.static_text`, `v0.4.0`) | **3,760,427** | **186,785** | **0.283 / 0.593 ms** | **2.5 MB** |
+| **`aortix` static** (`.static_text`, `v0.4.1`) | **3,760,427** | **186,785** | **0.283 / 0.593 ms** | **2.5 MB** |
 | **`aortix` dynamic** (`.get` closure, 0 allocs) | **3,055,797** | **186,706** | **0.283 / 0.594 ms** | **2.5 MB** |
 | Blood `pkg/http` (`0.0.27`, first-party) | 2,526,673 | 181,024 | 0.294 / 0.623 ms | 2.0 MB |
 | `Blust` `v0.6.0` | 1,658,553 | 171,643 | 0.314 / 0.674 ms | 2.1 MB |

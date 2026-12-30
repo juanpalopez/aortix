@@ -56,7 +56,7 @@ def read_meta() -> dict:
     m_tc = re.search(r'^\s*toolchain:\s*"([^"]+)"', ws_txt, re.M)
     bench = json.loads(read_text(ROOT / "bench_results.json"))
     return {
-        "version": m_ver.group(1) if m_ver else "0.4.0",
+        "version": m_ver.group(1) if m_ver else "0.4.1",
         "toolchain": m_tc.group(1) if m_tc else "0.0.27",
         "bench": bench,
     }
@@ -554,7 +554,7 @@ let item_schema = aortix.Schema.object()
     .strict()
 
 let app = aortix.App.new()
-    .with_openapi(aortix.OpenApiConfig { title: "Items API", version: "0.4.0", ..aortix.OpenApiConfig {} })
+    .with_openapi(aortix.OpenApiConfig { title: "Items API", version: "0.4.1", ..aortix.OpenApiConfig {} })
     .with_schema("CreateItem", move item_schema)
     .post("/api/v1/items") { ctx =>
         aortix.json_raw(ctx.body_str()).with_status(201u16)
@@ -717,7 +717,7 @@ app.listen_with_hub("127.0.0.1:8080", hub)?"""
         </div>
 
         <div class="bento-card bento-span-2">
-          <span class="bento-badge"><span class="pulse-dot"></span> Native Streaming &amp; Uploads · v0.4.0</span>
+          <span class="bento-badge"><span class="pulse-dot"></span> Native Streaming &amp; Uploads · v0.4.1</span>
           <h3>Chunked Streaming, SSE &amp; Production APIs</h3>
           <p>RFC 9112 pull streams, lock-safe <code>SseHub</code>, GCRA <code>429</code> rate limiting, RFC 7578 multipart uploads, and Range <code>206</code>.</p>
           <div class="chip-row">

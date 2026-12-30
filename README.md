@@ -21,7 +21,7 @@
 `aortix` is published as a pure library package under `packages/aortix` (**1 dependency, 0 `Grant` blocks** — separate from workspace examples so `blood pkg` capability checks pass cleanly). For a ready-to-run standalone app with REST, Schema `422`, Scalar `/docs`, native SSE, and tests, copy [`template/`](template/).
 
 ```sh
-blood pkg add github:pichxyaponn/aortix@v0.4.0 --path packages/aortix --caps Clock,Fs,Net,Process,Scheduler,Stdio
+blood pkg add github:pichxyaponn/aortix@v0.4.1 --path packages/aortix --caps Clock,Fs,Net,Process,Scheduler,Stdio
 ```
 
 Or inside a Blood workspace (`package.blood`):
@@ -255,7 +255,7 @@ Measured on Apple M2 (macOS arm64), **1 worker / 1 CPU core saturated**, **5 int
 
 | Blood `0.0.27` Framework | `pipe16_1w` median (req/s) | `oha_ka_1w` median (req/s) | `oha` p50 / p99 | RSS |
 |---|---:|---:|---|---:|
-| **`aortix` static** (`.static_text`, `v0.4.0`) | **3,760,427** | **186,785** | **0.283 / 0.593 ms** | **2.5 MB** |
+| **`aortix` static** (`.static_text`, `v0.4.1`) | **3,760,427** | **186,785** | **0.283 / 0.593 ms** | **2.5 MB** |
 | **`aortix` dynamic** (`.get` closure, 0 allocs) | **3,055,797** | **186,706** | **0.283 / 0.594 ms** | **2.5 MB** |
 | Blood `pkg/http` (`0.0.27`, first-party) | 2,526,673 | 181,024 | 0.294 / 0.623 ms | 2.0 MB |
 | `Blust` `v0.6.0` | 1,658,553 | 171,643 | 0.314 / 0.674 ms | 2.1 MB |
@@ -283,7 +283,7 @@ Key takeaways (same machine, same interleaved 10-target harness, server CPU `86.
 | Path | Responsibility |
 |---|---|
 | `workspace.blood` | Workspace manifest (`packages/*`, `examples/*`, pinned to Blood `0.0.27`) |
-| `packages/aortix/package.blood` | Pure library package manifest (`aortix` v0.4.0, no `entry`, explicit `caps`) |
+| `packages/aortix/package.blood` | Pure library package manifest (`aortix` v0.4.1, no `entry`, explicit `caps`) |
 | `packages/aortix/wire.blood` | Wire parser (`WireRequest.is_http11`), bounded chunked request decoder, URL percent-decode, cookie parser, `DateCache`, `StaticTemplate`, `Allow` |
 | `packages/aortix/router.blood` | `O(1)` zero-alloc `ExactSlot` route map plus `:param` / `*wildcard` segment matcher |
 | `packages/aortix/auth.blood` | RFC 6265bis `Cookie` builder, `const_eq`, `Bearer`/`Basic` auth parsers, raw-byte rightmost `X-Forwarded-For` IP parser, `RequestIdConfig` |
