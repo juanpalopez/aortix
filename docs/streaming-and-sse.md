@@ -65,3 +65,38 @@ app.listen_with_hub("127.0.0.1:8080", hub)?
 | **Capacity (`SseConfig`)** | Bounds topics, subscribers, replay ring, and `max_event_wire_bytes` (128 KiB); subscribe overflow returns `503` |
 | **Publish** | Fire-and-forget (`.with_sse_publish` keeps route status); validate size in handler if you want `413` |
 | **Lifecycle** | `: keepalive\n\n` heartbeats, slow-consumer eviction + buffer compaction, clean `0\r\n\r\n` on `SIGTERM` |
+
+## Native RFC 6455 WebSockets (`WsHub` + `WsHandler`)
+
+Zero-dependency, zero-grant **RFC 6455 WebSockets** with pure-Blood SHA-1 + Base64 handshake, full frame validation, and lock-safe, HashDoS-immune cross-worker room pub/sub:
+
+```blood
+layer ChatWs: aortix.WsHandler {
+    fn on_open(conn: aortix.WsConn) -> aortix.WsAction {
+        .SendText { text: "joined:${conn.meta}" }
+    }
+    fn on_message(conn: aortix.WsConn, msg: aortix.WsFrame) -> aortix.WsAction {
+        if msg.is_text() {
+            return .PublishText { room: conn.meta.clone(), text: msg.text() }
+        }
+        .PublishBinary { room: conn.meta.clone(), bytes: msg.payload.clone() }
+    }
+    fn on_close(_conn: aortix.WsConn, _code: u16) -> () { () }
+}
+
+let app = aortix.App.new()
+    .get("/ws/rooms/:room") { ctx =>
+        let room = ctx.param_decoded("room") ?? "lobby"
+        aortix.ws_upgrade(1u64).with_ws_room(room).with_ws_meta(room)
+    }
+
+let ws_hub = aortix.WsHub.default()
+defer ws_hub.release()
+provide { std.sys.Host, std.tasks.PoolTasks, aortix.HostHandler.None, ChatWs, aortix.AccessLogger.None } {
+    app.listen_ws("127.0.0.1:8084", ws_hub)?
+}
+```
+
+- **Protocol hardening:** Validates `GET` + HTTP/1.1 + `Upgrade: websocket` + multi-line `Connection: Upgrade` + `Sec-WebSocket-Version: 13` (returns `426` with `Sec-WebSocket-Version: 13` on wrong version) + strict 24-char Base64 `Sec-WebSocket-Key` (rejects duplicate keys). Enforces client masking (`1002`), RSV=0 (`1002`), minimal length encoding (`1002`), UTF-8 text/close-reason validation (`1007`), valid close codes (`1002`), `max_frame_bytes`/`max_message_bytes` (`1009`), fragmented message reassembly with interleaved `Ping`/`Pong`, pipelined frames right after upgrade, periodic `Ping` heartbeats, and `1001 Going Away` close frames on `SIGTERM`.
+- **Entrypoints:** `App.listen_ws`, `App.listen_mut_ws`, `App.listen_with_hubs`, `App.listen_mut_with_hubs`, `aortix.serve_ws`, and `aortix.serve_with_hubs` (existing `listen`/`serve` methods stay 100% backwards-compatible without needing `WsHandler`).
+- **Showcase:** See [`examples/live_chat/`](https://github.com/pichxyaponn/aortix/tree/main/examples/live_chat) for multi-worker rooms + HTTP-to-WS broadcast bridge.

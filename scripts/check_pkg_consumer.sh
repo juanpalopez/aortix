@@ -107,9 +107,11 @@ pub fn main() -> u8 {
     0u8
 }
 
-test "external aortix package consumer smoke (v0.1 + v0.2 + v0.3 + v0.4 public API)" {
+test "external aortix package consumer smoke (v0.1 + v0.2 + v0.3 + v0.4 + v0.5 public API)" {
     let hub = aortix.SseHub.default()
     defer hub.release()
+    let ws_hub = aortix.WsHub.default()
+    defer ws_hub.release()
     let lim = aortix.RateLimiter.new(aortix.RateLimitConfig { requests: 2u64, window_sec: 10u64, burst: 2u64, ..aortix.RateLimitConfig {} })
     defer lim.release()
     provide { std.sys.MemFs, std.sys.Clock.Fixed, ConsumerHost, aortix.AccessLogger.None } {
@@ -171,6 +173,7 @@ test "external aortix package consumer smoke (v0.1 + v0.2 + v0.3 + v0.4 public A
             }
             .doc(aortix.RouteDoc.new("Upload").with_multipart_body(aortix.Schema.object().prop("k", aortix.Schema.string())))
             .get("/v4/range") { _ => aortix.file("ext_range.txt", "text/plain") }
+            .get("/v5/ws") { _ => aortix.ws_upgrade(1u64).with_ws_subprotocol("chat.v1").with_ws_room("lobby") }
             .host_get("/err", 1u64)
             .on_error { _ctx, err =>
                 aortix.json(ConsumerErr { status: err.status_code(), msg: err.message() }).with_status(err.status_code())
@@ -215,6 +218,11 @@ test "external aortix package consumer smoke (v0.1 + v0.2 + v0.3 + v0.4 public A
         assert r_v4u.status == 200u16 && r_v4u.body == "val"
         let r_v4r = app.handle_raw("GET /v4/range HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-3\r\n\r\n")
         assert r_v4r.status == 206u16 && r_v4r.body == "0123" && r_v4r.raw.contains("Content-Range: bytes 0-3/10\r\n")
+
+        assert aortix.ws_compute_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        let r_v5 = app.handle_raw("GET /v5/ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+        assert r_v5.status == 101u16 && r_v5.raw.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n") && r_v5.raw.contains("Sec-WebSocket-Protocol: chat.v1\r\n")
+        assert ws_hub.conn_count() == 0u64 && ws_hub.room_count() == 0u64
 
         let r_err = app.test_get("/err")
         assert r_err.status == 418u16 && r_err.body == r#"{"status":418,"msg":"teapot"}"#

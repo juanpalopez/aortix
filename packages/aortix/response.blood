@@ -12,6 +12,7 @@ pub enum BodyKind {
     Chunked { chunks: Vec<std.bytes.Bytes> }
     Stream { pull: StreamPull }
     Sse { spec: SseSpec }
+    Ws { spec: WsSpec }
 }
 
 pub struct Res {
@@ -75,7 +76,7 @@ pub fn Res.is_file(res: Res) -> bool {
 @inline
 pub fn Res.is_streaming_body(res: Res) -> bool {
     match res.body {
-        .Chunked { .. } | .Stream { .. } | .Sse { .. } => true
+        .Chunked { .. } | .Stream { .. } | .Sse { .. } | .Ws { .. } => true
         _ => false
     }
 }
@@ -299,6 +300,59 @@ pub fn sse_subscribe_many(topics: [str]) -> Res {
         headers: default_sse_headers()
         sse_publishes: []
     }
+}
+
+pub fn ws_upgrade(tag: u64) -> Res {
+    Res {
+        status: 101u16
+        content_type: ""
+        body: .Ws {
+            spec: WsSpec {
+                tag: tag
+                subprotocol: ""
+                initial_rooms: []
+                meta: ""
+            }
+        }
+        headers: []
+        sse_publishes: []
+    }
+}
+
+pub fn Res.with_ws_subprotocol(move r: Res, proto: str) -> Res {
+    let Res { status, content_type, body, headers, sse_publishes } = r
+    let next_body = match move body {
+        .Ws { spec } => {
+            spec.subprotocol = proto.clone()
+            BodyKind.Ws { spec: move spec }
+        }
+        other => other
+    }
+    Res { status: status, content_type: content_type, body: move next_body, headers: headers, sse_publishes: sse_publishes }
+}
+
+pub fn Res.with_ws_room(move r: Res, room: str) -> Res {
+    let Res { status, content_type, body, headers, sse_publishes } = r
+    let next_body = match move body {
+        .Ws { spec } => {
+            spec.initial_rooms.push(room.clone())
+            BodyKind.Ws { spec: move spec }
+        }
+        other => other
+    }
+    Res { status: status, content_type: content_type, body: move next_body, headers: headers, sse_publishes: sse_publishes }
+}
+
+pub fn Res.with_ws_meta(move r: Res, meta: str) -> Res {
+    let Res { status, content_type, body, headers, sse_publishes } = r
+    let next_body = match move body {
+        .Ws { spec } => {
+            spec.meta = meta.clone()
+            BodyKind.Ws { spec: move spec }
+        }
+        other => other
+    }
+    Res { status: status, content_type: content_type, body: move next_body, headers: headers, sse_publishes: sse_publishes }
 }
 
 pub fn Res.with_last_event_id(move r: Res, last_id: str) -> Res {

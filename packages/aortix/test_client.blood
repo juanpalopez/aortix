@@ -113,6 +113,10 @@ priv fn finish_test_pending_work(
                         }
                     }
                 }
+                .Ws { head_bytes, reject_bytes: _, spec: _ } => {
+                    out.push_bytes(head_bytes.view_of())
+                    emit_pending_sse_log(mut scratch, 101u16)
+                }
             }
         }
     }
@@ -2319,5 +2323,193 @@ test "v0.4 interrogate regressions F1-F11: XFF obs-text, multipart backslash/dup
             assert match d_r0_1 { .Some(d) => d.allowed && d.limit == 1u64, .None => false }
             assert match d_r0_2 { .Some(d) => !d.allowed && d.limit == 1u64, .None => false }
         }
+    }
+}
+
+test "v0.5 WebSocket RFC 6455 SHA-1/Base64 vector, frame codec, fragmentation, and protocol errors" {
+    // RFC 6455 §1.3 official test vector
+    assert is_valid_ws_key("dGhlIHNhbXBsZSBub25jZQ==")
+    assert !is_valid_ws_key("too-short==")
+    assert !is_valid_ws_key("dGhlIHNhbXBsZSBub25jZQ=A")
+    assert !is_valid_ws_key("dGhlIHNhbXBsZSBub25jZR==")
+    assert ws_compute_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+    // Masked text + 16-bit extended length (200 bytes) + fragmented message with interleaved Ping
+    let mask: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+    let wire = std.bytes.Bytes.new()
+    let hello = std.bytes.of_str("hello ws")
+    ws_write_masked_client_frame(mut wire, true, 0x01u8, mask, hello.view_of())
+
+    let st = WsConnState {}
+    let (ev1, c1) = ws_step_decode(mut st, wire.view_of(), 65536u64, 262144u64)
+    assert c1 == wire.len()
+    assert match ev1 { .Message { frame } => frame.is_text() && frame.text() == "hello ws", _ => false }
+
+    // 200-byte binary frame (16-bit length header)
+    let big_bin: Vec<u8> = Vec.with_capacity<u8>(200u64)
+    let bi: u64 = 0u64
+    while bi < 200u64 {
+        big_bin.push((bi & 0xFFu64).to_u8())
+        bi += 1u64
+    }
+    let w2 = std.bytes.Bytes.new()
+    ws_write_masked_client_frame(mut w2, true, 0x02u8, mask, big_bin.view_of())
+    let (ev2, c2) = ws_step_decode(mut st, w2.view_of(), 65536u64, 262144u64)
+    assert c2 == w2.len()
+    assert match ev2 { .Message { frame } => frame.is_binary() && frame.payload.len() == 200u64 && frame.payload[199u64] == 199u8, _ => false }
+
+    // Fragmented UTF-8 text + interleaved Ping control frame
+    let frag = std.bytes.Bytes.new()
+    let p1 = std.bytes.of_str("hel")
+    let ping_p = std.bytes.of_str("kp")
+    let p2 = std.bytes.of_str("lo!")
+    ws_write_masked_client_frame(mut frag, false, 0x01u8, mask, p1.view_of())
+    ws_write_masked_client_frame(mut frag, true, 0x09u8, mask, ping_p.view_of())
+    ws_write_masked_client_frame(mut frag, true, 0x00u8, mask, p2.view_of())
+
+    let (fe1, fc1) = ws_step_decode(mut st, frag.view_of(), 65536u64, 262144u64)
+    assert match fe1 { .NeedMore => true, _ => false }
+    frag.consume(fc1)
+    let (fe2, fc2) = ws_step_decode(mut st, frag.view_of(), 65536u64, 262144u64)
+    assert match fe2 { .Ping { payload } => payload.len() == 2u64 && payload[0u64] == 107u8, _ => false }
+    frag.consume(fc2)
+    let (fe3, fc3) = ws_step_decode(mut st, frag.view_of(), 65536u64, 262144u64)
+    assert fc3 == frag.len()
+    assert match fe3 { .Message { frame } => frame.is_text() && frame.text() == "hello!", _ => false }
+
+    // Protocol violations: unmasked (1002), RSV bit (1002), invalid UTF-8 text (1007), invalid close code 1005 (1002), oversized (1009)
+    let unmasked: [u8] = [0x81u8, 0x02u8, 0x68u8, 0x69u8]
+    let (eu, _) = ws_step_decode(mut st, unmasked, 65536u64, 262144u64)
+    assert match eu { .ProtocolError { code, .. } => code == 1002u16, _ => false }
+
+    let rsv_bad: [u8] = [0xC1u8, 0x80u8, 0u8, 0u8, 0u8, 0u8]
+    let (er, _) = ws_step_decode(mut st, rsv_bad, 65536u64, 262144u64)
+    assert match er { .ProtocolError { code, .. } => code == 1002u16, _ => false }
+
+    let bad_utf8: [u8] = [0xFFu8, 0xFEu8]
+    let wu = std.bytes.Bytes.new()
+    ws_write_masked_client_frame(mut wu, true, 0x01u8, mask, bad_utf8)
+    let (e7, _) = ws_step_decode(mut st, wu.view_of(), 65536u64, 262144u64)
+    assert match e7 { .ProtocolError { code, .. } => code == 1007u16, _ => false }
+
+    let bad_close: [u8] = [0x03u8, 0xEDu8] // 1005 MUST NOT appear on wire
+    let wc = std.bytes.Bytes.new()
+    ws_write_masked_client_frame(mut wc, true, 0x08u8, mask, bad_close)
+    let (ec, _) = ws_step_decode(mut st, wc.view_of(), 65536u64, 262144u64)
+    assert match ec { .ProtocolError { code, .. } => code == 1002u16, _ => false }
+
+    let big_w = std.bytes.Bytes.new()
+    ws_write_masked_client_frame(mut big_w, true, 0x02u8, mask, big_bin.view_of())
+    let (e9, _) = ws_step_decode(mut st, big_w.view_of(), 64u64, 262144u64)
+    assert match e9 { .ProtocolError { code, .. } => code == 1009u16, _ => false }
+
+    // Server frame encoding is never masked and sanitizes 1005 -> 1000
+    let srv_out = std.bytes.Bytes.new()
+    ws_write_close_frame(mut srv_out, 1005u16, "done")
+    let sv = srv_out.view_of()
+    assert sv.len() == 8u64 && sv[0u64] == 0x88u8 && sv[1u64] == 0x06u8 && sv[2u64] == 0x03u8 && sv[3u64] == 0xE8u8
+}
+
+test "v0.5 WsHub rooms, multi-worker queues, capacity caps, and App HTTP->WS upgrade handshake" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Poll.Test, HostHandler.None, AccessLogger.None } {
+        let poller = std.sys.Poll.open()?
+        defer {
+            let _ = try std.sys.Poll.close(mut poller)
+        }
+        let w0 = poller.waker(std.sys.Token { raw: 10u64 })?
+        let w1 = std.sys.Waker.share(w0)
+        let hub = WsHub.new(WsConfig {
+            max_conns: 2u64
+            max_rooms: 2u64
+            max_pending_per_conn: 2u64
+            ..WsConfig {}
+        })
+        defer hub.release()
+        hub.register_worker(0u64, move w0)
+        hub.register_worker(1u64, move w1)
+        defer hub.unregister_worker(0u64)
+        defer hub.unregister_worker(1u64)
+
+        let c0 = SseConnId { worker_id: 0u64, slot_idx: 0u64, gen: 1u64 }
+        let c1 = SseConnId { worker_id: 1u64, slot_idx: 0u64, gen: 1u64 }
+        let c2 = SseConnId { worker_id: 0u64, slot_idx: 1u64, gen: 1u64 }
+        let lobby: Vec<str> = ["lobby"]
+        assert hub.connect(c0, lobby.view_of())
+        assert hub.connect(c1, lobby.view_of())
+        assert !hub.connect(c2, lobby.view_of()) // max_conns=2 cap
+        assert hub.conn_count() == 2u64 && hub.room_count() == 1u64
+
+        assert hub.publish_text("lobby", "hi all") == 2u64
+        assert hub.publish_text("lobby", "msg2") == 2u64
+        assert hub.publish_text("lobby", "dropped-by-cap") == 0u64 // max_pending_per_conn=2
+
+        let d0 = hub.drain_worker(0u64)
+        let d1 = hub.drain_worker(1u64)
+        assert d0.len() == 2u64 && d1.len() == 2u64
+
+        hub.disconnect(c0)
+        hub.disconnect(c1)
+        assert hub.conn_count() == 0u64 && hub.room_count() == 0u64
+
+        // App HTTP->WS upgrade handshake validation + .before auth guard
+        let app = App.new()
+            .with_gzip()
+            .with_security_headers()
+            .group("/secure") { move g =>
+                g.before { mut ctx =>
+                    if ctx.header("x-token") is .Some(t) {
+                        if t == "secret" {
+                            return .Next
+                        }
+                    }
+                    .Respond { res: unauthorized("denied") }
+                }
+                .get("/ws") { _ =>
+                    ws_upgrade(1u64).with_ws_subprotocol("chat.v1").with_ws_room("lobby")
+                }
+            }
+            .get("/ws") { _ => ws_upgrade(0u64) }
+
+        // Valid RFC 6455 upgrade -> 101 Switching Protocols + Sec-WebSocket-Accept + subprotocol, never gzipped
+        let r101 = app.handle_raw(
+            "GET /secure/ws HTTP/1.1\r\nHost: localhost\r\nX-Token: secret\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nAccept-Encoding: gzip\r\n\r\n"
+        )
+        assert r101.status == 101u16
+        assert r101.raw.contains("Upgrade: websocket\r\n")
+        assert r101.raw.contains("Connection: Upgrade\r\n")
+        assert r101.raw.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
+        assert r101.raw.contains("Sec-WebSocket-Protocol: chat.v1\r\n")
+        assert !r101.raw.contains("Content-Length:")
+        assert !r101.raw.contains("Content-Encoding:")
+
+        // Auth guard blocks before upgrade
+        let r401 = app.handle_raw(
+            "GET /secure/ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        )
+        assert r401.status == 401u16
+
+        // Wrong version -> 426 Upgrade Required with Sec-WebSocket-Version: 13
+        let r426 = app.handle_raw(
+            "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 8\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        )
+        assert r426.status == 426u16 && r426.raw.contains("Sec-WebSocket-Version: 13\r\n")
+
+        // Missing key, duplicate key, or HTTP/1.0 -> 400 Bad Request; multi-line Connection headers -> 101
+        let r400_key = app.handle_raw(
+            "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        )
+        assert r400_key.status == 400u16
+        let r400_dup = app.handle_raw(
+            "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        )
+        assert r400_dup.status == 400u16
+        let r400_10 = app.handle_raw(
+            "GET /ws HTTP/1.0\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        )
+        assert r400_10.status == 400u16
+        let r101_multi = app.handle_raw(
+            "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        )
+        assert r101_multi.status == 101u16 && r101_multi.raw.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
     }
 }

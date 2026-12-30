@@ -27,7 +27,7 @@ Open `http://127.0.0.1:8080/docs` for the interactive Scalar API UI.
 ## Option 2: Add to an existing project
 
 ```sh
-blood pkg add github:pichxyaponn/aortix@v0.4.2 --path packages/aortix --caps Clock,Fs,Net,Process,Scheduler,Stdio
+blood pkg add github:pichxyaponn/aortix@v0.5.0 --path packages/aortix --caps Clock,Fs,Net,Process,Scheduler,Stdio
 ```
 
 Or add directly in `package.blood` (no `grants:` needed):
@@ -41,7 +41,7 @@ Package {
     deps: [
         Dep {
             name: "aortix"
-            source: .Git { url: "https://github.com/pichxyaponn/aortix.git", tag: "v0.4.2", path: "packages/aortix" }
+            source: .Git { url: "https://github.com/pichxyaponn/aortix.git", tag: "v0.5.0", path: "packages/aortix" }
             caps: [.Clock, .Fs, .Net, .Process, .Scheduler, .Stdio]
         }
     ]
@@ -78,4 +78,4 @@ BLOOD_CPU=native blood build my_app.main --opt 3 --lto thin -o my_app
 
 - [Routing & Middleware](routing-and-middleware.md)
 - [Validation & OpenAPI 3.1](validation-and-openapi.md)
-- [Streaming & Native SSE](streaming-and-sse.md)
+- [Streaming, SSE & WebSockets](streaming-and-sse.md)

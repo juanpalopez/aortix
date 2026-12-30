@@ -71,6 +71,11 @@ pub enum PendingStream {
         spec: SseSpec
         chunked: bool
     }
+    Ws {
+        head_bytes: std.bytes.Bytes
+        reject_bytes: std.bytes.Bytes
+        spec: WsSpec
+    }
 }
 
 @derive(Copy, std.Eq)

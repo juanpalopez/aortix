@@ -1,6 +1,6 @@
 ---
 name: aortix
-description: Build, test, and harden HTTP/1.1 APIs and real-time SSE services in Blood (0.0.28) using the aortix web framework (1 Dep, 0 Grants). Use when creating routes, Schema 422 validation, OpenAPI 3.1/Scalar docs, chunked streaming, SSE pub/sub, multipart uploads, rate limiting, cookies/auth, or in-memory tests with aortix.
+description: Build, test, and harden HTTP/1.1 APIs, real-time SSE, and native RFC 6455 WebSockets in Blood (0.0.28) using the aortix web framework (1 Dep, 0 Grants). Use when creating routes, Schema 422 validation, OpenAPI 3.1/Scalar docs, chunked streaming, SSE pub/sub, WebSocket rooms, multipart uploads, rate limiting, cookies/auth, or in-memory tests with aortix.
 ---
 
 # aortix (Blood `0.0.28`)
@@ -10,7 +10,7 @@ Fast, zero-dependency, contract-first HTTP/1.1 web framework for Blood (`0.0.28`
 ## Install
 
 ```sh
-blood pkg add github:pichxyaponn/aortix@v0.4.2 --path packages/aortix --caps Clock,Fs,Net,Process,Scheduler,Stdio
+blood pkg add github:pichxyaponn/aortix@v0.5.0 --path packages/aortix --caps Clock,Fs,Net,Process,Scheduler,Stdio
 ```
 
 Or in `package.blood` (no `grants:` block needed):
@@ -24,7 +24,7 @@ Package {
     deps: [
         Dep {
             name: "aortix"
-            source: .Git { url: "https://github.com/pichxyaponn/aortix.git", tag: "v0.4.2", path: "packages/aortix" }
+            source: .Git { url: "https://github.com/pichxyaponn/aortix.git", tag: "v0.5.0", path: "packages/aortix" }
             caps: [.Clock, .Fs, .Net, .Process, .Scheduler, .Stdio]
         }
     ]
@@ -131,6 +131,22 @@ app.listen_with_hub("127.0.0.1:8080", hub)?
 
 - Pull streams: `aortix.stream_with(content_type, tag, seed) { mut sc, mut out => ... }` or `aortix.sse_stream_with(tag, seed) { ... }` (default cap `65536` chunks; adjust with `.with_max_chunks(n)`).
 - `.with_sse_publish` is fire-and-forget; check payload length in the handler if you want `413`.
+
+### Native RFC 6455 WebSockets (`WsHub` + `WsHandler`)
+
+```blood
+layer ChatWs: aortix.WsHandler {
+    fn on_open(conn: aortix.WsConn) -> aortix.WsAction { .SendText { text: "joined:${conn.meta}" } }
+    fn on_message(conn: aortix.WsConn, msg: aortix.WsFrame) -> aortix.WsAction {
+        if msg.is_text() { return .PublishText { room: conn.meta.clone(), text: msg.text() } }
+        .PublishBinary { room: conn.meta.clone(), bytes: msg.payload.clone() }
+    }
+    fn on_close(_conn: aortix.WsConn, _code: u16) -> () { () }
+}
+```
+
+- Upgrade a route with `aortix.ws_upgrade(tag).with_ws_room(room).with_ws_meta(room)` (optionally `.with_ws_subprotocol("chat.v1")`).
+- Serve with `app.listen_ws(addr, ws_hub)?` (1w), `aortix.serve_ws(addr, workers, ws_hub)?` (Nw), or `listen_with_hubs`/`serve_with_hubs` when using both SSE and WebSockets. Existing `listen`/`serve` callers do not need `WsHandler`.
 
 ### Auth, cookies, multipart uploads & Range files
 

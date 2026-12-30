@@ -60,6 +60,7 @@ jobs:
           blood build aortix_tasks_api.main --opt 2 -o /tmp/aortix_tasks_api
           blood build aortix_live_events.main --opt 2 -o /tmp/aortix_live_events
           blood build aortix_notes_sqlite.main --opt 2 -o /tmp/aortix_notes_sqlite
+          blood build aortix_live_chat.main --opt 2 -o /tmp/aortix_live_chat
           ./aortix --self-check
 
       - name: Release hygiene and README benchmark parity

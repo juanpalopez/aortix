@@ -1,0 +1,1210 @@
+namespace aortix
+
+const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+@derive(Copy, std.Eq, std.Show)
+pub enum WsOpcode {
+    Text
+    Binary
+    Close
+    Ping
+    Pong
+}
+
+pub struct WsFrame {
+    pub opcode: WsOpcode
+    pub payload: Vec<u8>
+}
+
+pub fn WsFrame.text(f: WsFrame) -> str {
+    match try std.text.from_utf8_slice(f.payload.view_of()) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+pub fn WsFrame.is_text(f: WsFrame) -> bool {
+    f.opcode == .Text
+}
+
+pub fn WsFrame.is_binary(f: WsFrame) -> bool {
+    f.opcode == .Binary
+}
+
+pub fn WsFrame.clone_frame(f: WsFrame) -> WsFrame {
+    WsFrame { opcode: f.opcode, payload: f.payload.clone() }
+}
+
+@derive(std.Eq)
+pub struct WsConfig {
+    pub max_frame_bytes: u64 = 65536u64
+    pub max_message_bytes: u64 = 262144u64
+    pub max_write_buf: u64 = 262144u64
+    pub ping_interval_sec: i64 = 30i64
+    pub max_rooms: u64 = 1024u64
+    pub max_conns: u64 = 4096u64
+    pub max_rooms_per_conn: u64 = 16u64
+    pub max_pending_per_conn: u64 = 128u64
+    pub max_room_len: u64 = 256u64
+}
+
+pub struct WsSpec {
+    pub tag: u64 = 0u64
+    pub subprotocol: str = ""
+    pub initial_rooms: Vec<str> = []
+    pub meta: str = ""
+}
+
+pub fn WsSpec.clone_spec(s: WsSpec) -> WsSpec {
+    let rooms: Vec<str> = Vec.with_capacity<str>(s.initial_rooms.len())
+    let i: u64 = 0u64
+    while i < s.initial_rooms.len() {
+        rooms.push(s.initial_rooms[i].clone())
+        i += 1u64
+    }
+    WsSpec {
+        tag: s.tag
+        subprotocol: s.subprotocol.clone()
+        initial_rooms: move rooms
+        meta: s.meta.clone()
+    }
+}
+
+pub struct WsConn {
+    pub id: SseConnId
+    pub tag: u64
+    pub meta: str
+}
+
+pub enum WsAction {
+    None
+    SendText { text: str }
+    SendBinary { bytes: Vec<u8> }
+    PublishText { room: str, text: str }
+    PublishBinary { room: str, bytes: Vec<u8> }
+    Join { room: str }
+    Leave { room: str }
+    Close { code: u16, reason: str }
+    Batch { actions: Vec<WsAction> }
+}
+
+pub shareable service WsHandler {
+    fn on_open(conn: WsConn) -> WsAction
+    fn on_message(conn: WsConn, msg: WsFrame) -> WsAction
+    fn on_close(conn: WsConn, code: u16) -> ()
+}
+
+pub layer WsHandler.None: WsHandler {
+    fn on_open(_conn: WsConn) -> WsAction {
+        .None
+    }
+
+    fn on_message(_conn: WsConn, _msg: WsFrame) -> WsAction {
+        .None
+    }
+
+    fn on_close(_conn: WsConn, _code: u16) -> () {
+        ()
+    }
+}
+
+// --- Pure-Blood SHA-1 + Base64 for RFC 6455 Sec-WebSocket-Accept (0 external deps, 0 Grants) ---
+
+@overflow(wrap)
+priv fn rotl32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32u32 - n))
+}
+
+@overflow(wrap)
+pub fn ws_sha1(data: [u8]) -> [u8; 20] {
+    let msg_len = data.len()
+    let bit_len: u64 = msg_len * 8u64
+    // Pad to 56 mod 64, then append 8-byte big-endian bit length.
+    let rem = (msg_len + 1u64) % 64u64
+    let pad_zeros = if rem <= 56u64 { 56u64 - rem } else { 120u64 - rem }
+    let total = msg_len + 1u64 + pad_zeros + 8u64
+    let buf = std.bytes.Bytes.with_capacity(total)
+    buf.push_bytes(data)
+    buf.push_byte(0x80u8)
+    let zi: u64 = 0u64
+    while zi < pad_zeros {
+        buf.push_byte(0u8)
+        zi += 1u64
+    }
+    buf.push_u64_be(bit_len)
+
+    let h0: u32 = 0x67452301u32
+    let h1: u32 = 0xEFCDAB89u32
+    let h2: u32 = 0x98BADCFEu32
+    let h3: u32 = 0x10325476u32
+    let h4: u32 = 0xC3D2E1F0u32
+
+    let w: [u32; 80] = [0u32; 80]
+    let bytes = buf.view_of()
+    let offset: u64 = 0u64
+    while offset < bytes.len() {
+        let j: u64 = 0u64
+        while j < 16u64 {
+            let p = offset + j * 4u64
+            w[j] = (bytes[p].to_u32() << 24u32)
+                | (bytes[p + 1u64].to_u32() << 16u32)
+                | (bytes[p + 2u64].to_u32() << 8u32)
+                | bytes[p + 3u64].to_u32()
+            j += 1u64
+        }
+        while j < 80u64 {
+            w[j] = rotl32(w[j - 3u64] ^ w[j - 8u64] ^ w[j - 14u64] ^ w[j - 16u64], 1u32)
+            j += 1u64
+        }
+
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+
+        let t: u64 = 0u64
+        while t < 80u64 {
+            let f: u32 = 0u32
+            let k: u32 = 0u32
+            if t < 20u64 {
+                f = (b & c) | ((~b) & d)
+                k = 0x5A827999u32
+            } else if t < 40u64 {
+                f = b ^ c ^ d
+                k = 0x6ED9EBA1u32
+            } else if t < 60u64 {
+                f = (b & c) | (b & d) | (c & d)
+                k = 0x8F1BBCDCu32
+            } else {
+                f = b ^ c ^ d
+                k = 0xCA62C1D6u32
+            }
+            let temp = rotl32(a, 5u32) + f + e + k + w[t]
+            e = d
+            d = c
+            c = rotl32(b, 30u32)
+            b = a
+            a = temp
+            t += 1u64
+        }
+
+        h0 = h0 + a
+        h1 = h1 + b
+        h2 = h2 + c
+        h3 = h3 + d
+        h4 = h4 + e
+        offset += 64u64
+    }
+
+    let out: [u8; 20] = [0u8; 20]
+    let words: [u32; 5] = [h0, h1, h2, h3, h4]
+    let wi: u64 = 0u64
+    while wi < 5u64 {
+        let word = words[wi]
+        out[wi * 4u64] = ((word >> 24u32) & 0xFFu32).to_u8()
+        out[wi * 4u64 + 1u64] = ((word >> 16u32) & 0xFFu32).to_u8()
+        out[wi * 4u64 + 2u64] = ((word >> 8u32) & 0xFFu32).to_u8()
+        out[wi * 4u64 + 3u64] = (word & 0xFFu32).to_u8()
+        wi += 1u64
+    }
+    out
+}
+
+priv fn b64_char(v: u8) -> u8 {
+    if v < 26u8 {
+        65u8 + v
+    } else if v < 52u8 {
+        97u8 + (v - 26u8)
+    } else if v < 62u8 {
+        48u8 + (v - 52u8)
+    } else if v == 62u8 {
+        43u8
+    } else {
+        47u8
+    }
+}
+
+priv fn b64_val(c: u8) -> i32 {
+    if c >= 65u8 && c <= 90u8 {
+        (c - 65u8).to_i32()
+    } else if c >= 97u8 && c <= 122u8 {
+        (c - 97u8 + 26u8).to_i32()
+    } else if c >= 48u8 && c <= 57u8 {
+        (c - 48u8 + 52u8).to_i32()
+    } else if c == 43u8 {
+        62i32
+    } else if c == 47u8 {
+        63i32
+    } else {
+        -1i32
+    }
+}
+
+pub fn ws_base64_20(digest: [u8; 20]) -> str {
+    let out = std.bytes.Bytes.with_capacity(28u64)
+    let i: u64 = 0u64
+    while i < 18u64 {
+        let b0 = digest[i]
+        let b1 = digest[i + 1u64]
+        let b2 = digest[i + 2u64]
+        out.push_byte(b64_char(b0 >> 2u8))
+        out.push_byte(b64_char(((b0 & 0x03u8) << 4u8) | (b1 >> 4u8)))
+        out.push_byte(b64_char(((b1 & 0x0Fu8) << 2u8) | (b2 >> 6u8)))
+        out.push_byte(b64_char(b2 & 0x3Fu8))
+        i += 3u64
+    }
+    // Last 2 bytes -> 3 chars + '='
+    let a = digest[18u64]
+    let b = digest[19u64]
+    out.push_byte(b64_char(a >> 2u8))
+    out.push_byte(b64_char(((a & 0x03u8) << 4u8) | (b >> 4u8)))
+    out.push_byte(b64_char((b & 0x0Fu8) << 2u8))
+    out.push_byte(61u8)
+    match try out.to_str() {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+// RFC 6455 §4.1: Sec-WebSocket-Key must be base64 of exactly 16 bytes (24 chars ending in "==").
+pub fn is_valid_ws_key(raw: str) -> bool {
+    let key = raw.trim()
+    if key.len() != 24u64 {
+        return false
+    }
+    let bs = std.bytes.of_str(key)
+    if bs[22u64] != 61u8 || bs[23u64] != 61u8 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 22u64 {
+        if b64_val(bs[i]) < 0i32 {
+            return false
+        }
+        i += 1u64
+    }
+    // 16 bytes = 128 bits; 22 base64 chars = 132 bits -> low 4 bits of char 21 must be 0.
+    let last = b64_val(bs[21u64])
+    (last & 0x0Fi32) == 0i32
+}
+
+pub fn ws_compute_accept_key(client_key: str) -> str {
+    let trimmed = client_key.trim()
+    let combined = std.bytes.Bytes.with_capacity(trimmed.len() + WS_GUID.len())
+    combined.push_str(trimmed)
+    combined.push_str(WS_GUID)
+    let digest = ws_sha1(combined.view_of())
+    ws_base64_20(digest)
+}
+
+pub fn is_valid_ws_subprotocol(proto: str) -> bool {
+    if proto.is_empty() || proto.len() > 128u64 {
+        return false
+    }
+    is_safe_header_name(proto)
+}
+
+priv fn ws_eq_ascii_ci(a: str, b_lower: str) -> bool {
+    if a.len() != b_lower.len() {
+        return false
+    }
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b_lower)
+    let i: u64 = 0u64
+    while i < ab.len() {
+        let c = ab[i]
+        let lc = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        if lc != bb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn header_token_contains_ci(val: str, token: str) -> bool {
+    let parts = val.split(",")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if ws_eq_ascii_ci(parts[i].trim(), token) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn ws_validate_handshake(
+    method: Method,
+    is_http11: bool,
+    upgrade_hdr: Option<str>,
+    conn_hdr: Option<str>,
+    version_hdr: Option<str>,
+    key_hdr: Option<str>,
+) -> Result<str, str> {
+    if method != .Get {
+        return .Err("WebSocket upgrade requires GET")
+    }
+    if !is_http11 {
+        return .Err("WebSocket upgrade requires HTTP/1.1")
+    }
+    let .Some(upg) = upgrade_hdr else {
+        return .Err("missing Upgrade: websocket header")
+    }
+    if !header_token_contains_ci(upg, "websocket") {
+        return .Err("invalid Upgrade header")
+    }
+    let .Some(conn) = conn_hdr else {
+        return .Err("missing Connection: Upgrade header")
+    }
+    if !header_token_contains_ci(conn, "upgrade") {
+        return .Err("invalid Connection header")
+    }
+    let .Some(ver) = version_hdr else {
+        return .Err("missing Sec-WebSocket-Version: 13 header")
+    }
+    if ver.trim() != "13" {
+        return .Err("unsupported Sec-WebSocket-Version (expected 13)")
+    }
+    let .Some(key) = key_hdr else {
+        return .Err("missing Sec-WebSocket-Key header")
+    }
+    if !is_valid_ws_key(key) {
+        return .Err("invalid Sec-WebSocket-Key")
+    }
+    .Ok(ws_compute_accept_key(key))
+}
+
+pub fn write_ws_upgrade_101(
+    mut out: std.bytes.Bytes,
+    accept_key: str,
+    subprotocol: str,
+    extra_headers: [Header],
+    server_name: str,
+    date29: [u8],
+) {
+    out.push_str("HTTP/1.1 101 Switching Protocols\r\nDate: ")
+    out.push_bytes(date29)
+    out.push_str("\r\nServer: ")
+    out.push_str(sanitize_header_value(server_name, "Aortix"))
+    out.push_str("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    out.push_str(accept_key)
+    out.push_str("\r\n")
+    if !subprotocol.is_empty() && is_valid_ws_subprotocol(subprotocol) {
+        out.push_str("Sec-WebSocket-Protocol: ")
+        out.push_str(subprotocol)
+        out.push_str("\r\n")
+    }
+    let i: u64 = 0u64
+    while i < extra_headers.len() {
+        let h = extra_headers[i]
+        if is_safe_header_name(h.name) && is_safe_header_part(h.value) {
+            if !ws_eq_ascii_ci(h.name, "upgrade")
+                && !ws_eq_ascii_ci(h.name, "connection")
+                && !ws_eq_ascii_ci(h.name, "sec-websocket-accept")
+                && !ws_eq_ascii_ci(h.name, "sec-websocket-protocol")
+                && !ws_eq_ascii_ci(h.name, "content-length")
+                && !ws_eq_ascii_ci(h.name, "transfer-encoding")
+                && !ws_eq_ascii_ci(h.name, "content-encoding")
+                && !ws_eq_ascii_ci(h.name, "date")
+                && !ws_eq_ascii_ci(h.name, "server")
+            {
+                out.push_str(h.name)
+                out.push_str(": ")
+                out.push_str(h.value)
+                out.push_str("\r\n")
+            }
+        }
+        i += 1u64
+    }
+    out.push_str("\r\n")
+}
+
+// --- RFC 6455 Wire Frame Encoder & Decoder ---
+
+pub fn is_valid_ws_close_code(code: u16) -> bool {
+    if code >= 1000u16 && code <= 1003u16 {
+        return true
+    }
+    if code >= 1007u16 && code <= 1011u16 {
+        return true
+    }
+    if code >= 3000u16 && code <= 4999u16 {
+        return true
+    }
+    false
+}
+
+priv fn opcode_to_byte(op: WsOpcode) -> u8 {
+    match op {
+        .Text => 0x01u8
+        .Binary => 0x02u8
+        .Close => 0x08u8
+        .Ping => 0x09u8
+        .Pong => 0x0Au8
+    }
+}
+
+pub fn ws_write_server_frame(mut out: std.bytes.Bytes, opcode: WsOpcode, payload: [u8]) {
+    let b0: u8 = 0x80u8 | opcode_to_byte(opcode)
+    out.push_byte(b0)
+    let n = payload.len()
+    if n < 126u64 {
+        out.push_byte(n.to_u8())
+    } else if n <= 65535u64 {
+        out.push_byte(126u8)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(127u8)
+        out.push_u64_be(n)
+    }
+    if n > 0u64 {
+        out.push_bytes(payload)
+    }
+}
+
+pub fn ws_write_close_frame(mut out: std.bytes.Bytes, code: u16, reason: str) {
+    let safe_code = if is_valid_ws_close_code(code) { code } else { 1000u16 }
+    let r_bytes = std.bytes.of_str(reason)
+    // RFC 6455 §5.5: control frame payload max 125 bytes (2-byte code + <=123 bytes UTF-8 reason).
+    let max_r: u64 = 123u64
+    let r_len = if r_bytes.len() <= max_r {
+        r_bytes.len()
+    } else {
+        reason.floor_char_boundary(max_r)
+    }
+    let payload = std.bytes.Bytes.with_capacity(2u64 + r_len)
+    payload.push_u16_be(safe_code)
+    if r_len > 0u64 {
+        payload.push_bytes(r_bytes.slice(0u64, r_len).view_of())
+    }
+    ws_write_server_frame(mut out, .Close, payload.view_of())
+}
+
+pub fn ws_write_masked_client_frame(mut out: std.bytes.Bytes, fin: bool, raw_opcode: u8, mask: [u8; 4], payload: [u8]) {
+    let b0: u8 = (if fin { 0x80u8 } else { 0u8 }) | (raw_opcode & 0x0Fu8)
+    out.push_byte(b0)
+    let n = payload.len()
+    if n < 126u64 {
+        out.push_byte(0x80u8 | n.to_u8())
+    } else if n <= 65535u64 {
+        out.push_byte(0x80u8 | 126u8)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(0x80u8 | 127u8)
+        out.push_u64_be(n)
+    }
+    out.push_byte(mask[0u64])
+    out.push_byte(mask[1u64])
+    out.push_byte(mask[2u64])
+    out.push_byte(mask[3u64])
+    let i: u64 = 0u64
+    while i < n {
+        out.push_byte(payload[i] ^ mask[i & 3u64])
+        i += 1u64
+    }
+}
+
+pub enum WsDecodeResult {
+    Incomplete
+    Frame {
+        fin: bool
+        raw_opcode: u8
+        payload: Vec<u8>
+        consumed: u64
+    }
+    ProtocolError {
+        code: u16
+        reason: str
+    }
+}
+
+pub fn ws_try_decode_client_frame(buf: [u8], max_frame_bytes: u64) -> WsDecodeResult {
+    let avail = buf.len()
+    if avail < 2u64 {
+        return .Incomplete
+    }
+    let b0 = buf[0u64]
+    let b1 = buf[1u64]
+    // RSV1-3 must be 0 when no extension is negotiated (RFC 6455 §5.2).
+    if (b0 & 0x70u8) != 0u8 {
+        return .ProtocolError { code: 1002u16, reason: "reserved bits set" }
+    }
+    let fin = (b0 & 0x80u8) != 0u8
+    let raw_opcode = b0 & 0x0Fu8
+    let is_control = (raw_opcode & 0x08u8) != 0u8
+    if raw_opcode > 2u8 && raw_opcode < 8u8 {
+        return .ProtocolError { code: 1002u16, reason: "reserved data opcode" }
+    }
+    if raw_opcode > 0x0Au8 {
+        return .ProtocolError { code: 1002u16, reason: "reserved control opcode" }
+    }
+    // RFC 6455 §5.1: client-to-server frames MUST be masked.
+    if (b1 & 0x80u8) == 0u8 {
+        return .ProtocolError { code: 1002u16, reason: "unmasked client frame" }
+    }
+    let len7 = (b1 & 0x7Fu8).to_u64()
+    if is_control && (!fin || len7 > 125u64) {
+        return .ProtocolError { code: 1002u16, reason: "invalid control frame" }
+    }
+
+    let hdr_len: u64 = 2u64
+    let payload_len: u64 = len7
+    if len7 == 126u64 {
+        if avail < 4u64 {
+            return .Incomplete
+        }
+        payload_len = (buf[2u64].to_u64() << 8u64) | buf[3u64].to_u64()
+        if payload_len < 126u64 {
+            return .ProtocolError { code: 1002u16, reason: "non-minimal 16-bit length" }
+        }
+        hdr_len = 4u64
+    } else if len7 == 127u64 {
+        if avail < 10u64 {
+            return .Incomplete
+        }
+        if (buf[2u64] & 0x80u8) != 0u8 {
+            return .ProtocolError { code: 1002u16, reason: "64-bit length MSB set" }
+        }
+        payload_len = (buf[2u64].to_u64() << 56u64)
+            | (buf[3u64].to_u64() << 48u64)
+            | (buf[4u64].to_u64() << 40u64)
+            | (buf[5u64].to_u64() << 32u64)
+            | (buf[6u64].to_u64() << 24u64)
+            | (buf[7u64].to_u64() << 16u64)
+            | (buf[8u64].to_u64() << 8u64)
+            | buf[9u64].to_u64()
+        if payload_len <= 65535u64 {
+            return .ProtocolError { code: 1002u16, reason: "non-minimal 64-bit length" }
+        }
+        hdr_len = 10u64
+    }
+
+    if payload_len > max_frame_bytes {
+        return .ProtocolError { code: 1009u16, reason: "frame exceeds max_frame_bytes" }
+    }
+    let total = hdr_len + 4u64 + payload_len
+    if avail < total {
+        return .Incomplete
+    }
+
+    let m0 = buf[hdr_len]
+    let m1 = buf[hdr_len + 1u64]
+    let m2 = buf[hdr_len + 2u64]
+    let m3 = buf[hdr_len + 3u64]
+    let mask: [u8; 4] = [m0, m1, m2, m3]
+    let data_start = hdr_len + 4u64
+    let payload: Vec<u8> = Vec.with_capacity<u8>(payload_len)
+    let i: u64 = 0u64
+    while i < payload_len {
+        payload.push(buf[data_start + i] ^ mask[i & 3u64])
+        i += 1u64
+    }
+    .Frame {
+        fin: fin
+        raw_opcode: raw_opcode
+        payload: move payload
+        consumed: total
+    }
+}
+
+pub struct WsConnState {
+    pub tag: u64 = 0u64
+    pub meta: str = ""
+    pub close_sent: bool = false
+    pub close_code: u16 = 1006u16
+    pub frag_active: bool = false
+    pub frag_opcode: WsOpcode = .Text
+    pub frag_buf: Vec<u8> = []
+}
+
+pub enum WsStepEvent {
+    NeedMore
+    Message { frame: WsFrame }
+    Ping { payload: Vec<u8> }
+    Pong
+    PeerClose { code: u16 }
+    ProtocolError { code: u16, reason: str }
+}
+
+pub fn ws_step_decode(
+    mut state: WsConnState,
+    buf: [u8],
+    max_frame_bytes: u64,
+    max_message_bytes: u64,
+) -> (WsStepEvent, u64) {
+    match ws_try_decode_client_frame(buf, max_frame_bytes) {
+        .Incomplete => (.NeedMore, 0u64)
+        .ProtocolError { code, reason } => (.ProtocolError { code: code, reason: reason }, 0u64)
+        .Frame { fin, raw_opcode, payload, consumed } => {
+            if raw_opcode == 0x09u8 {
+                return (.Ping { payload: move payload }, consumed)
+            }
+            if raw_opcode == 0x0Au8 {
+                return (.Pong, consumed)
+            }
+            if raw_opcode == 0x08u8 {
+                let plen = payload.len()
+                if plen == 1u64 {
+                    return (.ProtocolError { code: 1002u16, reason: "1-byte close payload" }, consumed)
+                }
+                if plen == 0u64 {
+                    return (.PeerClose { code: 1005u16 }, consumed)
+                }
+                let code = (payload[0u64].to_u16() << 8u16) | payload[1u64].to_u16()
+                if !is_valid_ws_close_code(code) {
+                    return (.ProtocolError { code: 1002u16, reason: "invalid close code" }, consumed)
+                }
+                if plen > 2u64 {
+                    let reason_slice = payload.slice(2u64, plen)
+                    match try std.bytes.validate_utf8(reason_slice.view_of()) {
+                        .Ok(_) => ()
+                        .Err(_) => return (.ProtocolError { code: 1007u16, reason: "invalid utf-8 close reason" }, consumed)
+                    }
+                }
+                return (.PeerClose { code: code }, consumed)
+            }
+            if raw_opcode == 0x00u8 {
+                if !state.frag_active {
+                    return (.ProtocolError { code: 1002u16, reason: "unexpected continuation frame" }, consumed)
+                }
+                if state.frag_buf.len() + payload.len() > max_message_bytes {
+                    return (.ProtocolError { code: 1009u16, reason: "fragmented message exceeds limit" }, consumed)
+                }
+                let pi: u64 = 0u64
+                while pi < payload.len() {
+                    state.frag_buf.push(payload[pi])
+                    pi += 1u64
+                }
+                if !fin {
+                    return (.NeedMore, consumed)
+                }
+                let full = std.mem.replace(mut state.frag_buf, [])
+                let op = state.frag_opcode
+                state.frag_active = false
+                if op == .Text {
+                    match try std.bytes.validate_utf8(full.view_of()) {
+                        .Ok(_) => ()
+                        .Err(_) => return (.ProtocolError { code: 1007u16, reason: "invalid utf-8 text message" }, consumed)
+                    }
+                }
+                return (.Message { frame: WsFrame { opcode: op, payload: move full } }, consumed)
+            }
+            // Data frame: Text (1) or Binary (2)
+            if state.frag_active {
+                return (.ProtocolError { code: 1002u16, reason: "interleaved data frame during fragmentation" }, consumed)
+            }
+            let op: WsOpcode = if raw_opcode == 0x01u8 { .Text } else { .Binary }
+            if payload.len() > max_message_bytes {
+                return (.ProtocolError { code: 1009u16, reason: "message exceeds limit" }, consumed)
+            }
+            if !fin {
+                state.frag_active = true
+                state.frag_opcode = op
+                state.frag_buf = move payload
+                return (.NeedMore, consumed)
+            }
+            if op == .Text {
+                match try std.bytes.validate_utf8(payload.view_of()) {
+                    .Ok(_) => ()
+                    .Err(_) => return (.ProtocolError { code: 1007u16, reason: "invalid utf-8 text message" }, consumed)
+                }
+            }
+            (.Message { frame: WsFrame { opcode: op, payload: move payload } }, consumed)
+        }
+    }
+}
+
+// --- Lock-safe, HashDoS-immune Multi-Worker WsHub ---
+
+pub enum WsDeliveryKind {
+    Frame { opcode: WsOpcode, payload: Vec<u8> }
+    Close { code: u16, reason: str }
+}
+
+pub struct WsDelivery {
+    pub slot_idx: u64
+    pub gen: u64
+    pub kind: WsDeliveryKind
+}
+
+priv struct WsRoomBucket {
+    name: str
+    conns: Vec<SseConnId>
+}
+
+priv struct WsConnRecord {
+    conn: SseConnId
+    rooms: Vec<str>
+    pending_count: u64
+}
+
+priv struct WsWorkerQueue {
+    worker_id: u64
+    pending: Vec<WsDelivery>
+}
+
+priv linear struct WsWorkerWaker {
+    worker_id: u64
+    waker: std.sys.Waker
+}
+
+priv linear struct WsHubInner {
+    config: WsConfig
+    rooms: Vec<WsRoomBucket>
+    conns: Vec<WsConnRecord>
+    worker_queues: Vec<WsWorkerQueue>
+    worker_wakers: Vec<WsWorkerWaker>
+}
+
+pub struct WsHub {
+    priv inner: std.sync.Shared<std.sync.Mutex<WsHubInner>>
+}
+
+priv fn drop_ws_hub_inner(move st: WsHubInner) {
+    let WsHubInner {
+        config: _,
+        rooms: _,
+        conns: _,
+        worker_queues: _,
+        worker_wakers,
+    } = st
+    Vec.drain_with(move worker_wakers) { move ww =>
+        let WsWorkerWaker { worker_id: _, waker } = ww
+        std.sys.Waker.release(move waker)
+    }
+}
+
+priv fn find_ws_room_idx(rooms: [WsRoomBucket], name: str) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi = rooms.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2u64)
+        let ord = cmp_str_bytes(rooms[mid].name, name)
+        if ord == 0i8 {
+            return (true, mid)
+        }
+        if ord < 0i8 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    (false, lo)
+}
+
+priv fn find_ws_conn_rec(conns: [WsConnRecord], cid: SseConnId) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < conns.len() {
+        if conns[i].conn == cid {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_ws_worker_queue(queues: [WsWorkerQueue], worker_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < queues.len() {
+        if queues[i].worker_id == worker_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn wake_ws_worker(wakers: [WsWorkerWaker], worker_id: u64) {
+    let i: u64 = 0u64
+    while i < wakers.len() {
+        if wakers[i].worker_id == worker_id {
+            let _ = wakers[i].waker.wake()
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn enqueue_ws_delivery(mut st: WsHubInner, cid: SseConnId, move kind: WsDeliveryKind) -> bool {
+    let .Some(cidx) = find_ws_conn_rec(st.conns.view_of(), cid) else {
+        return false
+    }
+    if st.conns[cidx].pending_count >= st.config.max_pending_per_conn {
+        return false
+    }
+    let .Some(qidx) = find_ws_worker_queue(st.worker_queues.view_of(), cid.worker_id) else {
+        return false
+    }
+    st.conns[cidx].pending_count += 1u64
+    st.worker_queues[qidx].pending.push(WsDelivery {
+        slot_idx: cid.slot_idx
+        gen: cid.gen
+        kind: move kind
+    })
+    wake_ws_worker(st.worker_wakers.view_of(), cid.worker_id)
+    true
+}
+
+priv fn insert_ws_room_sorted(mut rooms: Vec<WsRoomBucket>, idx: u64, move bucket: WsRoomBucket) {
+    rooms.push(move bucket)
+    let i = rooms.len() - 1u64
+    while i > idx {
+        let prev = i - 1u64
+        let tmp = WsRoomBucket {
+            name: rooms[prev].name.clone()
+            conns: rooms[prev].conns.clone()
+        }
+        rooms[prev] = WsRoomBucket {
+            name: rooms[i].name.clone()
+            conns: rooms[i].conns.clone()
+        }
+        rooms[i] = move tmp
+        i -= 1u64
+    }
+}
+
+priv fn remove_ws_room_sorted(mut rooms: Vec<WsRoomBucket>, idx: u64) {
+    let last = rooms.len() - 1u64
+    let i = idx
+    while i < last {
+        let nxt = i + 1u64
+        rooms[i] = WsRoomBucket {
+            name: rooms[nxt].name.clone()
+            conns: rooms[nxt].conns.clone()
+        }
+        i += 1u64
+    }
+    let popped = try rooms.pop()
+    let _ = popped.is_ok()
+}
+
+pub fn WsHub.new(config: WsConfig) -> WsHub {
+    let inner = WsHubInner {
+        config: config.clone()
+        rooms: []
+        conns: []
+        worker_queues: []
+        worker_wakers: Vec.new_linear<WsWorkerWaker>()
+    }
+    WsHub {
+        inner: std.sync.Shared.new_mutex(move inner)
+    }
+}
+
+pub fn WsHub.default() -> WsHub {
+    WsHub.new(WsConfig {})
+}
+
+pub fn WsHub.share(hub: WsHub) -> WsHub {
+    WsHub {
+        inner: std.sync.Shared.share(hub.inner)
+    }
+}
+
+pub fn WsHub.release(move hub: WsHub) {
+    let WsHub { inner } = hub
+    std.sync.Shared.release_mutex_with(move inner) { move st =>
+        drop_ws_hub_inner(move st)
+    }
+}
+
+pub fn WsHub.config(hub: WsHub) -> WsConfig {
+    std.sync.Shared.with_mutex(hub.inner) { st =>
+        st.config.clone()
+    }
+}
+
+pub fn WsHub.register_worker(hub: WsHub, worker_id: u64, move waker: std.sys.Waker) {
+    std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        if find_ws_worker_queue(st.worker_queues.view_of(), worker_id).is_none() {
+            st.worker_queues.push(WsWorkerQueue {
+                worker_id: worker_id
+                pending: []
+            })
+        }
+        let old_wakers = std.mem.replace(mut st.worker_wakers, Vec.new_linear<WsWorkerWaker>())
+        let kept: Vec<WsWorkerWaker> = Vec.new_linear<WsWorkerWaker>()
+        Vec.drain_with(move old_wakers) { move ww =>
+            if ww.worker_id == worker_id {
+                let WsWorkerWaker { worker_id: _, waker: old_w } = ww
+                std.sys.Waker.release(move old_w)
+            } else {
+                Vec.push_linear(mut kept, move ww)
+            }
+        }
+        Vec.push_linear(mut kept, WsWorkerWaker {
+            worker_id: worker_id
+            waker: move waker
+        })
+        let empty = std.mem.replace(mut st.worker_wakers, move kept)
+        Vec.drain_with(move empty) { move ww =>
+            let WsWorkerWaker { worker_id: _, waker: rem_w } = ww
+            std.sys.Waker.release(move rem_w)
+        }
+    }
+}
+
+pub fn WsHub.unregister_worker(hub: WsHub, worker_id: u64) {
+    std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        let old_wakers = std.mem.replace(mut st.worker_wakers, Vec.new_linear<WsWorkerWaker>())
+        let kept: Vec<WsWorkerWaker> = Vec.new_linear<WsWorkerWaker>()
+        Vec.drain_with(move old_wakers) { move ww =>
+            if ww.worker_id == worker_id {
+                let WsWorkerWaker { worker_id: _, waker: old_w } = ww
+                std.sys.Waker.release(move old_w)
+            } else {
+                Vec.push_linear(mut kept, move ww)
+            }
+        }
+        let empty = std.mem.replace(mut st.worker_wakers, move kept)
+        Vec.drain_with(move empty) { move ww =>
+            let WsWorkerWaker { worker_id: _, waker: rem_w } = ww
+            std.sys.Waker.release(move rem_w)
+        }
+    }
+}
+
+priv fn join_room_locked(mut st: WsHubInner, cidx: u64, cid: SseConnId, room: str) -> bool {
+    if room.is_empty() || room.len() > st.config.max_room_len {
+        return false
+    }
+    let ri: u64 = 0u64
+    while ri < st.conns[cidx].rooms.len() {
+        if st.conns[cidx].rooms[ri] == room {
+            return true
+        }
+        ri += 1u64
+    }
+    if st.conns[cidx].rooms.len() >= st.config.max_rooms_per_conn {
+        return false
+    }
+    let (found, idx) = find_ws_room_idx(st.rooms.view_of(), room)
+    if !found {
+        if st.rooms.len() >= st.config.max_rooms {
+            return false
+        }
+        insert_ws_room_sorted(mut st.rooms, idx, move WsRoomBucket {
+            name: room.clone()
+            conns: [cid]
+        })
+    } else {
+        st.rooms[idx].conns.push(cid)
+    }
+    st.conns[cidx].rooms.push(room.clone())
+    true
+}
+
+pub fn WsHub.connect(hub: WsHub, cid: SseConnId, initial_rooms: [str]) -> bool {
+    std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        if find_ws_worker_queue(st.worker_queues.view_of(), cid.worker_id).is_none() {
+            return false
+        }
+        if st.conns.len() >= st.config.max_conns {
+            return false
+        }
+        if find_ws_conn_rec(st.conns.view_of(), cid).is_some() {
+            return false
+        }
+        st.conns.push(WsConnRecord {
+            conn: cid
+            rooms: []
+            pending_count: 0u64
+        })
+        let cidx = st.conns.len() - 1u64
+        let i: u64 = 0u64
+        while i < initial_rooms.len() {
+            let _ = join_room_locked(mut st, cidx, cid, initial_rooms[i])
+            i += 1u64
+        }
+        true
+    }
+}
+
+pub fn WsHub.join(hub: WsHub, cid: SseConnId, room: str) -> bool {
+    std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        let .Some(cidx) = find_ws_conn_rec(st.conns.view_of(), cid) else {
+            return false
+        }
+        join_room_locked(mut st, cidx, cid, room)
+    }
+}
+
+priv fn leave_room_locked(mut st: WsHubInner, cidx: u64, cid: SseConnId, room: str) -> bool {
+    let found_pos: Option<u64> = .None
+    let ri: u64 = 0u64
+    while ri < st.conns[cidx].rooms.len() {
+        if st.conns[cidx].rooms[ri] == room {
+            found_pos = .Some(ri)
+            break
+        }
+        ri += 1u64
+    }
+    let .Some(rpos) = found_pos else {
+        return false
+    }
+    let last_r = st.conns[cidx].rooms.len() - 1u64
+    if rpos != last_r {
+        st.conns[cidx].rooms[rpos] = st.conns[cidx].rooms[last_r].clone()
+    }
+    let popped_r = try st.conns[cidx].rooms.pop()
+    let _ = popped_r.is_ok()
+
+    let (found, bidx) = find_ws_room_idx(st.rooms.view_of(), room)
+    if found {
+        let ci: u64 = 0u64
+        while ci < st.rooms[bidx].conns.len() {
+            if st.rooms[bidx].conns[ci] == cid {
+                let last_c = st.rooms[bidx].conns.len() - 1u64
+                if ci != last_c {
+                    st.rooms[bidx].conns[ci] = st.rooms[bidx].conns[last_c]
+                }
+                let popped_c = try st.rooms[bidx].conns.pop()
+                let _ = popped_c.is_ok()
+                break
+            }
+            ci += 1u64
+        }
+        if st.rooms[bidx].conns.is_empty() {
+            remove_ws_room_sorted(mut st.rooms, bidx)
+        }
+    }
+    true
+}
+
+pub fn WsHub.leave(hub: WsHub, cid: SseConnId, room: str) -> bool {
+    std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        let .Some(cidx) = find_ws_conn_rec(st.conns.view_of(), cid) else {
+            return false
+        }
+        leave_room_locked(mut st, cidx, cid, room)
+    }
+}
+
+pub fn WsHub.disconnect(hub: WsHub, cid: SseConnId) {
+    std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        let .Some(cidx) = find_ws_conn_rec(st.conns.view_of(), cid) else {
+            return
+        }
+        while !st.conns[cidx].rooms.is_empty() {
+            let rname = st.conns[cidx].rooms[0u64].clone()
+            let _ = leave_room_locked(mut st, cidx, cid, rname)
+        }
+        let last = st.conns.len() - 1u64
+        if cidx != last {
+            st.conns[cidx] = WsConnRecord {
+                conn: st.conns[last].conn
+                rooms: st.conns[last].rooms.clone()
+                pending_count: st.conns[last].pending_count
+            }
+        }
+        let popped_conn = try st.conns.pop()
+        let _ = popped_conn.is_ok()
+    }
+}
+
+pub fn WsHub.publish_text(hub: WsHub, room: str, text: str) -> u64 {
+    let payload = std.bytes.of_str(text)
+    hub.publish_frame(room, .Text, payload.view_of())
+}
+
+pub fn WsHub.publish_binary(hub: WsHub, room: str, payload: [u8]) -> u64 {
+    hub.publish_frame(room, .Binary, payload)
+}
+
+pub fn WsHub.publish_frame(hub: WsHub, room: str, opcode: WsOpcode, payload: [u8]) -> u64 {
+    std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        if payload.len() > st.config.max_message_bytes {
+            return 0u64
+        }
+        let (found, bidx) = find_ws_room_idx(st.rooms.view_of(), room)
+        if !found {
+            return 0u64
+        }
+        let targets = st.rooms[bidx].conns.clone()
+        let sent: u64 = 0u64
+        let i: u64 = 0u64
+        while i < targets.len() {
+            let copy_buf: Vec<u8> = Vec.with_capacity<u8>(payload.len())
+            let bi: u64 = 0u64
+            while bi < payload.len() {
+                copy_buf.push(payload[bi])
+                bi += 1u64
+            }
+            if enqueue_ws_delivery(mut st, targets[i], move .Frame { opcode: opcode, payload: move copy_buf }) {
+                sent += 1u64
+            }
+            i += 1u64
+        }
+        sent
+    }
+}
+
+pub fn WsHub.send_text(hub: WsHub, cid: SseConnId, text: str) -> bool {
+    let payload = std.bytes.of_str(text)
+    std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        if payload.len() > st.config.max_message_bytes {
+            return false
+        }
+        enqueue_ws_delivery(mut st, cid, move .Frame { opcode: .Text, payload: move payload })
+    }
+}
+
+pub fn WsHub.send_binary(hub: WsHub, cid: SseConnId, payload: [u8]) -> bool {
+    let copy_buf: Vec<u8> = Vec.with_capacity<u8>(payload.len())
+    let i: u64 = 0u64
+    while i < payload.len() {
+        copy_buf.push(payload[i])
+        i += 1u64
+    }
+    std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        if copy_buf.len() > st.config.max_message_bytes {
+            return false
+        }
+        enqueue_ws_delivery(mut st, cid, move .Frame { opcode: .Binary, payload: move copy_buf })
+    }
+}
+
+pub fn WsHub.close_conn(hub: WsHub, cid: SseConnId, code: u16, reason: str) -> bool {
+    std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        enqueue_ws_delivery(mut st, cid, move .Close { code: code, reason: reason.clone() })
+    }
+}
+
+pub fn WsHub.drain_worker(hub: WsHub, worker_id: u64) -> Vec<WsDelivery> {
+    std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        let .Some(qidx) = find_ws_worker_queue(st.worker_queues.view_of(), worker_id) else {
+            return []
+        }
+        let out = std.mem.replace(mut st.worker_queues[qidx].pending, [])
+        let i: u64 = 0u64
+        while i < out.len() {
+            let d = out[i]
+            let cid = SseConnId {
+                worker_id: worker_id
+                slot_idx: d.slot_idx
+                gen: d.gen
+            }
+            if find_ws_conn_rec(st.conns.view_of(), cid) is .Some(cidx) {
+                if st.conns[cidx].pending_count > 0u64 {
+                    st.conns[cidx].pending_count -= 1u64
+                }
+            }
+            i += 1u64
+        }
+        out
+    }
+}
+
+pub fn WsHub.room_count(hub: WsHub) -> u64 {
+    std.sync.Shared.with_mutex(hub.inner) { st =>
+        st.rooms.len()
+    }
+}
+
+pub fn WsHub.conn_count(hub: WsHub) -> u64 {
+    std.sync.Shared.with_mutex(hub.inner) { st =>
+        st.conns.len()
+    }
+}

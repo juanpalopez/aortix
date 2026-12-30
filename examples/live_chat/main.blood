@@ -1,0 +1,264 @@
+namespace aortix_live_chat
+
+@derive(std.Json)
+struct BroadcastReq {
+    pub text: str
+}
+
+@derive(std.Json)
+struct BroadcastResp {
+    pub room: str
+    pub delivered: u64
+}
+
+@derive(Copy, std.Json)
+struct WsStats {
+    pub rooms: u64
+    pub connections: u64
+}
+
+const TAG_HOST_STATS: u64 = 1u64
+const TAG_HOST_BROADCAST: u64 = 2u64
+
+const WS_TAG_ECHO: u64 = 1u64
+const WS_TAG_ROOM: u64 = 2u64
+
+layer ChatHost(hub: aortix.WsHub): aortix.HostHandler {
+    fn handle(tag: u64, ctx: aortix.HostCtx) -> aortix.Res fails { aortix.HttpError } {
+        if tag == TAG_HOST_STATS {
+            return aortix.json(WsStats {
+                rooms: hub.room_count()
+                connections: hub.conn_count()
+            })
+        }
+        if tag == TAG_HOST_BROADCAST {
+            let room = ctx.param_decoded("room") ?? "lobby"
+            let .Ok(req) = aortix.parse_json<BroadcastReq>(ctx.body_str()) else {
+                fail .BadRequest { msg: "invalid json" }
+            }
+            let delivered = hub.publish_text(room, req.text)
+            return aortix.json(BroadcastResp {
+                room: room.clone()
+                delivered: delivered
+            })
+        }
+        fail .NotFound { msg: "unknown host route" }
+    }
+}
+
+layer ChatWsHandler: aortix.WsHandler {
+    fn on_open(conn: aortix.WsConn) -> aortix.WsAction {
+        if conn.tag == WS_TAG_ECHO {
+            return .SendText { text: "ready:echo" }
+        }
+        if conn.tag == WS_TAG_ROOM {
+            return .SendText { text: "joined:${conn.meta}" }
+        }
+        .None
+    }
+
+    fn on_message(conn: aortix.WsConn, msg: aortix.WsFrame) -> aortix.WsAction {
+        if conn.tag == WS_TAG_ECHO {
+            if msg.is_text() {
+                let txt = msg.text()
+                if txt == "/close" {
+                    return .Close { code: 1000u16, reason: "bye" }
+                }
+                return .SendText { text: "echo:$txt" }
+            }
+            return .SendBinary { bytes: msg.payload.clone() }
+        }
+        if conn.tag == WS_TAG_ROOM {
+            if msg.is_text() {
+                let txt = msg.text()
+                if txt.starts_with("/join ") && txt.len() > 6u64 {
+                    let target = txt[6u64..txt.len()].clone()
+                    return .Batch {
+                        actions: [
+                            .Join { room: target.clone() },
+                            .SendText { text: "joined:$target" },
+                        ]
+                    }
+                }
+                if txt.starts_with("/leave ") && txt.len() > 7u64 {
+                    let target = txt[7u64..txt.len()].clone()
+                    return .Batch {
+                        actions: [
+                            .Leave { room: target.clone() },
+                            .SendText { text: "left:$target" },
+                        ]
+                    }
+                }
+                return .PublishText {
+                    room: conn.meta.clone()
+                    text: "[${conn.meta}] $txt"
+                }
+            }
+            return .PublishBinary {
+                room: conn.meta.clone()
+                bytes: msg.payload.clone()
+            }
+        }
+        .None
+    }
+
+    fn on_close(_conn: aortix.WsConn, _code: u16) -> () {
+        ()
+    }
+}
+
+priv fn index_html() -> str {
+    """
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Aortix Live Chat (WebSockets)</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; background: #0f1117; color: #e6edf3; }
+    pre { background: #161b22; padding: 1rem; border-radius: 8px; overflow: auto; min-height: 220px; }
+    input, button { padding: 0.5rem 0.75rem; font-size: 1rem; }
+  </style>
+</head>
+<body>
+  <h1>Aortix Native RFC 6455 WebSocket Chat</h1>
+  <p>Zero external dependencies, zero extra capabilities. Connects to <code>/ws/rooms/lobby</code> and serves Scalar docs at <a href="/docs">/docs</a>.</p>
+  <form id="f">
+    <input id="msg" placeholder="Send a WebSocket message..." required>
+    <button type="submit">Send</button>
+  </form>
+  <pre id="log"></pre>
+  <script>
+    const log = document.getElementById('log');
+    const append = (s) => { log.textContent += s + '\n'; };
+    const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+    const ws = new WebSocket(proto + location.host + '/ws/rooms/lobby');
+    ws.onopen = () => append('[open]');
+    ws.onmessage = (e) => append(e.data);
+    ws.onclose = (e) => append('[close code=' + e.code + ' reason=' + e.reason + ']');
+    document.getElementById('f').addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const input = document.getElementById('msg');
+      ws.send(input.value);
+      input.value = '';
+    });
+  </script>
+</body>
+</html>
+"""
+}
+
+priv fn build_chat_app() -> aortix.App<()> {
+    let broadcast_schema = aortix.Schema.object()
+        .prop("text", aortix.Schema.string().min_len(1u64).max_len(4096u64).example("Announcement from HTTP!"))
+        .strict()
+
+    let stats_schema = aortix.Schema.object()
+        .prop("rooms", aortix.Schema.integer().min_i64(0i64))
+        .prop("connections", aortix.Schema.integer().min_i64(0i64))
+
+    aortix.App.new()
+        .with_config(aortix.AppConfig {
+            server_name: "AortixLiveChat"
+            idle_timeout_sec: 30i64
+            shutdown_timeout_sec: 4i64
+            ..aortix.AppConfig {}
+        })
+        .with_security_headers()
+        .with_openapi(aortix.OpenApiConfig {
+            title: "Aortix Live Chat API"
+            version: "0.5.0"
+            description: "Zero-dependency RFC 6455 WebSocket rooms + HTTP broadcast bridge."
+            ..aortix.OpenApiConfig {}
+        })
+        .get("/") { _ => aortix.html(index_html()) }
+        .get("/ws/echo") { _ => aortix.ws_upgrade(WS_TAG_ECHO) }
+        .get("/ws/rooms/:room") { ctx =>
+            let room = ctx.param_decoded("room") ?? "lobby"
+            aortix.ws_upgrade(WS_TAG_ROOM)
+                .with_ws_room(room)
+                .with_ws_meta(room)
+        }
+        .group("/secure") { move g =>
+            g.before { mut ctx =>
+                if ctx.header("x-ws-token") is .Some(tok) {
+                    if tok == "secret" {
+                        return .Next
+                    }
+                }
+                .Respond { res: aortix.unauthorized("missing or invalid X-Ws-Token") }
+            }
+            .get("/ws") { _ =>
+                aortix.ws_upgrade(WS_TAG_ECHO).with_ws_subprotocol("aortix.v1")
+            }
+        }
+        .host_get("/api/stats", TAG_HOST_STATS)
+        .doc(aortix.RouteDoc.new("WebSocket hub statistics").with_response(200u16, "Stats", stats_schema))
+        .host_post("/api/rooms/:room/broadcast", TAG_HOST_BROADCAST)
+        .doc(
+            aortix.RouteDoc.new("Broadcast text to a WebSocket room from HTTP")
+                .with_body(broadcast_schema)
+                .with_response(200u16, "Delivered count", aortix.Schema.object().prop("room", aortix.Schema.string()).prop("delivered", aortix.Schema.integer()))
+        )
+}
+
+layer ChatFactory: aortix.AppFactory {
+    fn build() -> aortix.App<()> {
+        build_chat_app()
+    }
+}
+
+pub fn main() -> u8 {
+    let ws_hub = aortix.WsHub.new(aortix.WsConfig {
+        max_frame_bytes: 16384u64
+        max_message_bytes: 32768u64
+        ping_interval_sec: 5i64
+        ..aortix.WsConfig {}
+    })
+    defer ws_hub.release()
+    let exit_code: u8 = 0u8
+
+    provide { std.sys.Host, std.tasks.PoolTasks, ChatHost(ws_hub), ChatWsHandler, ChatFactory, aortix.AccessLogger.None } {
+        let args = std.os.args()
+        let port_str = if args.len() >= 1u64 { args[0u64] } else { "8084" }
+        let workers: u64 = if args.len() >= 2u64 {
+            let parsed: Option<u64> = try std.num.parse_u64(args[1u64])
+            parsed ?? 1u64
+        } else {
+            1u64
+        }
+        let addr = "127.0.0.1:$port_str"
+        let res: Option<()> = try aortix.serve_ws(addr, workers, ws_hub)
+        if res.is_none() {
+            exit_code = 1u8
+        }
+    }
+    exit_code
+}
+
+test "live_chat in-memory upgrade, auth guard, and stats/broadcast routes" {
+    let ws_hub = aortix.WsHub.default()
+    defer ws_hub.release()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ChatHost(ws_hub), aortix.AccessLogger.None } {
+        let app = build_chat_app()
+
+        let r_idx = app.test_get("/")
+        assert r_idx.status == 200u16 && r_idx.body.contains("WebSocket")
+
+        let r_stats = app.test_get("/api/stats")
+        assert r_stats.status == 200u16 && r_stats.body.contains("\"connections\":0")
+
+        let r_422 = app.test_post("/api/rooms/lobby/broadcast", r#"{"text":""}"#)
+        assert r_422.status == 422u16
+
+        let r_401 = app.handle_raw(
+            "GET /secure/ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        )
+        assert r_401.status == 401u16
+
+        let r_101 = app.handle_raw(
+            "GET /secure/ws HTTP/1.1\r\nHost: localhost\r\nX-Ws-Token: secret\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        )
+        assert r_101.status == 101u16 && r_101.raw.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n") && r_101.raw.contains("Sec-WebSocket-Protocol: aortix.v1\r\n")
+    }
+}

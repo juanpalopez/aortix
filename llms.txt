@@ -1,4 +1,4 @@
-# aortix (v0.4.2)
+# aortix (v0.5.0)
 
 > Fast, zero-dependency, contract-first HTTP/1.1 web framework for Blood (0.0.28) — explicit APIs, zero-allocation hot paths, Schema 422 + OpenAPI 3.1/Scalar, chunked streaming, native SSE, and microsecond in-memory tests. Predictable for humans and coding agents.
 
@@ -12,7 +12,7 @@
 - [Getting Started](https://raw.githubusercontent.com/pichxyaponn/aortix/main/docs/getting-started.md): Install aortix (1 Dep, 0 Grants), copy template/, and run your first server.
 - [Routing & Middleware](https://raw.githubusercontent.com/pichxyaponn/aortix/main/docs/routing-and-middleware.md): Static AOT fast paths, :param/*wildcard, scoped groups, plugins, CORS, gzip, and security headers.
 - [Validation & OpenAPI 3.1](https://raw.githubusercontent.com/pichxyaponn/aortix/main/docs/validation-and-openapi.md): Single-source Schema 422 validation across path, query, header, cookie, and body plus Scalar /docs.
-- [Streaming & Native SSE](https://raw.githubusercontent.com/pichxyaponn/aortix/main/docs/streaming-and-sse.md): RFC 9112 chunked streaming, incremental pull generators, and lock-safe SseHub pub/sub.
+- [Streaming, SSE & WebSockets](https://raw.githubusercontent.com/pichxyaponn/aortix/main/docs/streaming-and-sse.md): RFC 9112 chunked streaming, lock-safe SseHub pub/sub, and zero-dep RFC 6455 WebSockets.
 - [Host I/O, Multi-Worker & Testing](https://raw.githubusercontent.com/pichxyaponn/aortix/main/docs/host-io-and-testing.md): Declarative files, HostHandler services, N-worker serving, and fast in-memory blood test suites.
 - [Benchmarks](https://raw.githubusercontent.com/pichxyaponn/aortix/main/docs/benchmarks.md): Head-to-head Blood framework benchmarks with 126B exact parity and 0-spill hot paths.
 - [Deployment & Security](https://raw.githubusercontent.com/pichxyaponn/aortix/main/docs/deployment-and-security.md): Reverse-proxy TLS architecture, AppConfig limits, and anti-smuggling/DoS guarantees.

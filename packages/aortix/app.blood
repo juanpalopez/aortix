@@ -1263,6 +1263,116 @@ priv fn resolve_ctx_file_body<S>(
     )
 }
 
+@inline(never)
+priv fn resolve_ws_upgrade<S>(
+    ctx: Ctx<S>,
+    is_http11: bool,
+    is_head: bool,
+    server_name: str,
+    d29: [u8],
+    mut res: Res,
+    mut ctx_scratch: CtxScratch,
+) -> bool {
+    let ws_spec_opt: Option<WsSpec> = match res.body {
+        .Ws { spec } => .Some(spec.clone_spec())
+        _ => .None
+    }
+    let .Some(spec) = ws_spec_opt else {
+        return false
+    }
+    if res.status != 101u16 {
+        res.body = .Text { text: "" }
+        res.content_type = "text/plain"
+        return false
+    }
+    if is_head {
+        res.status = 400u16
+        res.content_type = "text/plain"
+        res.body = .Text { text: "WebSocket upgrade requires GET" }
+        return false
+    }
+    let upg_all = ctx.headers_all("upgrade")
+    let conn_all = ctx.headers_all("connection")
+    let ver_all = ctx.headers_all("sec-websocket-version")
+    let key_all = ctx.headers_all("sec-websocket-key")
+    if ver_all.len() > 1u64 || key_all.len() > 1u64 {
+        res.status = 400u16
+        res.content_type = "text/plain"
+        res.body = .Text { text: "duplicate WebSocket handshake header" }
+        return false
+    }
+    let upg_joined = if upg_all.is_empty() {
+        Option.None<str>
+    } else {
+        let jb = std.bytes.Bytes.new()
+        let ui: u64 = 0u64
+        while ui < upg_all.len() {
+            if ui > 0u64 { jb.push_str(", ") }
+            jb.push_str(upg_all[ui])
+            ui += 1u64
+        }
+        Option.Some(jb.to_str() ?? "")
+    }
+    let conn_joined = if conn_all.is_empty() {
+        Option.None<str>
+    } else {
+        let jb = std.bytes.Bytes.new()
+        let ci: u64 = 0u64
+        while ci < conn_all.len() {
+            if ci > 0u64 { jb.push_str(", ") }
+            jb.push_str(conn_all[ci])
+            ci += 1u64
+        }
+        Option.Some(jb.to_str() ?? "")
+    }
+    let ver_hdr: Option<str> = if ver_all.is_empty() { .None } else { .Some(ver_all[0u64].clone()) }
+    let key_hdr: Option<str> = if key_all.is_empty() { .None } else { .Some(key_all[0u64].clone()) }
+    match ws_validate_handshake(
+        ctx.method,
+        is_http11,
+        upg_joined,
+        conn_joined,
+        ver_hdr,
+        key_hdr,
+    ) {
+        .Ok(accept_key) => {
+            if !res.sse_publishes.is_empty() {
+                let pubs = std.mem.replace(mut res.sse_publishes, [])
+                let pi: u64 = 0u64
+                while pi < pubs.len() {
+                    ctx_scratch.pending_publishes.push(pubs[pi].clone())
+                    pi += 1u64
+                }
+            }
+            let head = std.bytes.Bytes.with_capacity(256u64)
+            write_ws_upgrade_101(mut head, accept_key, spec.subprotocol, res.headers.view_of(), server_name, d29)
+            let reject = std.bytes.Bytes.with_capacity(256u64)
+            write_sse_reject_503(mut reject, res, server_name, d29)
+            ctx_scratch.pending_stream = .Some(.Ws {
+                head_bytes: move head
+                reject_bytes: move reject
+                spec: move spec
+            })
+            true
+        }
+        .Err(msg) => {
+            let bad_ver = match ver_hdr {
+                .Some(v) => v.trim() != "13"
+                .None => false
+            }
+            if bad_ver {
+                res.status = 426u16
+                res.add_header("Sec-WebSocket-Version", "13")
+            } else {
+                res.status = 400u16
+            }
+            res.content_type = "text/plain"
+            res.body = .Text { text: msg }
+            false
+        }
+    }
+}
+
 priv fn finish_res<S>(
     app: App<S>,
     ctx: Ctx<S>,
@@ -1307,20 +1417,23 @@ priv fn finish_res<S>(
         apply_gzip_compression_resolved(ccfg, ok_gz, file_304, mut res, mut ctx_scratch)
     }
     if res.needs_slow_finish() {
-        write_res_wire_streaming(
-            mut res,
-            app.ok_text_prefix.view_of(),
-            app.ok_json_prefix.view_of(),
-            app.config.server_name,
-            d29,
-            keep_alive,
-            is_head,
-            is_http11,
-            mut ctx_scratch,
-            mut out,
-        )
+        let ws_pending = resolve_ws_upgrade(ctx, is_http11, is_head, app.config.server_name, d29, mut res, mut ctx_scratch)
+        if !ws_pending {
+            write_res_wire_streaming(
+                mut res,
+                app.ok_text_prefix.view_of(),
+                app.ok_json_prefix.view_of(),
+                app.config.server_name,
+                d29,
+                keep_alive,
+                is_head,
+                is_http11,
+                mut ctx_scratch,
+                mut out,
+            )
+        }
         let defer_log = match ctx_scratch.pending_stream {
-            .Some(.Sse { .. }) => true
+            .Some(.Sse { .. }) | .Some(.Ws { .. }) => true
             _ => false
         }
         if defer_log {
@@ -1548,6 +1661,9 @@ priv fn finish_dynamic_special<S>(
 ) needs { std.sys.Fs } {
     if res.is_file() {
         let _ = resolve_ctx_file_body(ctx, app.config.max_static_file_bytes, mut res)
+    }
+    if resolve_ws_upgrade(ctx, is_http11, is_head, app.config.server_name, d29, mut res, mut ctx_scratch) {
+        return
     }
     write_res_wire_streaming(
         mut res,

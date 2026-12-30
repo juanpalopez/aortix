@@ -36,7 +36,7 @@ DOC_PAGES = [
     ("getting-started", "Getting Started", "Install aortix (1 Dep, 0 Grants), copy template/, and run your first server."),
     ("routing-and-middleware", "Routing & Middleware", "Static AOT fast paths, :param/*wildcard, scoped groups, plugins, CORS, gzip, and security headers."),
     ("validation-and-openapi", "Validation & OpenAPI 3.1", "Single-source Schema 422 validation across path, query, header, cookie, and body plus Scalar /docs."),
-    ("streaming-and-sse", "Streaming & Native SSE", "RFC 9112 chunked streaming, incremental pull generators, and lock-safe SseHub pub/sub."),
+    ("streaming-and-sse", "Streaming, SSE & WebSockets", "RFC 9112 chunked streaming, lock-safe SseHub pub/sub, and zero-dep RFC 6455 WebSockets."),
     ("host-io-and-testing", "Host I/O, Multi-Worker & Testing", "Declarative files, HostHandler services, N-worker serving, and fast in-memory blood test suites."),
     ("benchmarks", "Benchmarks", "Head-to-head Blood framework benchmarks with 126B exact parity and 0-spill hot paths."),
     ("deployment-and-security", "Deployment & Security", "Reverse-proxy TLS architecture, AppConfig limits, and anti-smuggling/DoS guarantees."),
@@ -56,7 +56,7 @@ def read_meta() -> dict:
     m_tc = re.search(r'^\s*toolchain:\s*"([^"]+)"', ws_txt, re.M)
     bench = json.loads(read_text(ROOT / "bench_results.json"))
     return {
-        "version": m_ver.group(1) if m_ver else "0.4.2",
+        "version": m_ver.group(1) if m_ver else "0.5.0",
         "toolchain": m_tc.group(1) if m_tc else "0.0.28",
         "bench": bench,
     }
@@ -516,7 +516,7 @@ def render_shell(
       </div>
       <nav class="top-nav" aria-label="Primary">
         <a href="{base}/docs/getting-started/" class="{'active' if active_nav == 'docs' else ''}">Docs</a>
-        <a href="{base}/docs/streaming-and-sse/" class="{'active' if active_nav == 'sse' else ''}">SSE &amp; Streaming</a>
+        <a href="{base}/docs/streaming-and-sse/" class="{'active' if active_nav == 'sse' else ''}">SSE &amp; WebSockets</a>
         <a href="{base}/docs/benchmarks/" class="{'active' if active_nav == 'bench' else ''}">Benchmarks</a>
         <a href="{REPO_URL}/tree/main/template">Template</a>
         <a href="{base}/llms.txt">llms.txt</a>
@@ -579,7 +579,7 @@ let item_schema = aortix.Schema.object()
     .strict()
 
 let app = aortix.App.new()
-    .with_openapi(aortix.OpenApiConfig { title: "Items API", version: "0.4.2", ..aortix.OpenApiConfig {} })
+    .with_openapi(aortix.OpenApiConfig { title: "Items API", version: "0.5.0", ..aortix.OpenApiConfig {} })
     .with_schema("CreateItem", move item_schema)
     .post("/api/v1/items") { ctx =>
         aortix.json_raw(ctx.body_str()).with_status(201u16)
@@ -742,23 +742,23 @@ app.listen_with_hub("127.0.0.1:8080", hub)?"""
         </div>
 
         <div class="bento-card bento-span-2">
-          <span class="bento-badge"><span class="pulse-dot"></span> Native Streaming &amp; Uploads · v0.4.2</span>
-          <h3>Chunked Streaming, SSE &amp; Production APIs</h3>
-          <p>RFC 9112 pull streams, lock-safe <code>SseHub</code>, GCRA <code>429</code> rate limiting, RFC 7578 multipart uploads, and Range <code>206</code>.</p>
+          <span class="bento-badge"><span class="pulse-dot"></span> Realtime &amp; Production · v0.5.0</span>
+          <h3>WebSockets, SSE, Streaming &amp; Uploads</h3>
+          <p>Zero-dep RFC 6455 WebSockets (<code>WsHub</code>), lock-safe <code>SseHub</code>, RFC 9112 pull streams, GCRA <code>429</code> rate limits, multipart uploads, and Range <code>206</code>.</p>
           <div class="chip-row">
+            <span class="chip">RFC 6455 WebSockets</span>
             <span class="chip">Last-Event-ID replay</span>
             <span class="chip">GCRA 429 rate limits</span>
             <span class="chip">Multipart uploads</span>
             <span class="chip">Range 206/416</span>
-            <span class="chip">RFC 6265bis cookies</span>
           </div>
-          <a class="bento-link" href="{base}/docs/streaming-and-sse/">Streaming &amp; SSE &rarr;</a>
+          <a class="bento-link" href="{base}/docs/streaming-and-sse/">SSE &amp; WebSockets &rarr;</a>
         </div>
 
         <div class="bento-card">
           <span class="bento-badge">Hardened HTTP/1.1</span>
           <h3>RFC 9110/9112 Defenses</h3>
-          <p>Blocks <code>TE+CL</code>, CRLF/NUL, symlink escape, and Slowloris. 18 live suites · Blood Scan Grade A.</p>
+          <p>Blocks <code>TE+CL</code>, CRLF/NUL, symlink escape, and Slowloris. 20 live suites · Blood Scan Grade A.</p>
           <a class="bento-link" href="{base}/docs/deployment-and-security/">Security &amp; deploy &rarr;</a>
         </div>
 

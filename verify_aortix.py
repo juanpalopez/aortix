@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
+import base64
 import gzip
+import hashlib
 import json
 import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
@@ -1215,6 +1218,205 @@ def main() -> None:
         finally:
             stop_aortix(pn2)
         print("PASS 19: live notes_sqlite (bsqlite disk persistence across restart, FTS5 search, Schema 422, graceful SIGTERM)")
+
+        # 20. Live v0.5 RFC 6455 Native WebSockets (1w protocol compliance + 2w cross-worker room pub/sub + SIGTERM 1001)
+        chat_bin = resolve_example_bin("AORTIX_LIVE_CHAT_BIN", "/tmp/aortix_live_chat", "aortix_live_chat.main", ex_tmp)
+
+        def ws_mask_frame(opcode: int, payload: bytes, fin: bool = True, masked: bool = True, mask_key: bytes = b"\x37\xfa\x21\x3d") -> bytes:
+            b0 = (0x80 if fin else 0) | (opcode & 0x0F)
+            n = len(payload)
+            mbit = 0x80 if masked else 0
+            if n < 126:
+                hdr = bytes([b0, mbit | n])
+            elif n <= 65535:
+                hdr = bytes([b0, mbit | 126]) + struct.pack("!H", n)
+            else:
+                hdr = bytes([b0, mbit | 127]) + struct.pack("!Q", n)
+            if not masked:
+                return hdr + payload
+            body = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+            return hdr + mask_key + body
+
+        def ws_recv_exact(sock: socket.socket, buf: bytearray, n: int) -> bytes:
+            while len(buf) < n:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    raise EOFError(f"unexpected EOF waiting for {n} bytes (have {len(buf)})")
+                buf.extend(chunk)
+            out = bytes(buf[:n])
+            del buf[:n]
+            return out
+
+        def ws_recv_frame(sock: socket.socket, buf: bytearray):
+            h = ws_recv_exact(sock, buf, 2)
+            fin = (h[0] & 0x80) != 0
+            opcode = h[0] & 0x0F
+            masked = (h[1] & 0x80) != 0
+            assert not masked, f"server frame MUST NOT be masked: {h!r}"
+            ln = h[1] & 0x7F
+            if ln == 126:
+                ln = struct.unpack("!H", ws_recv_exact(sock, buf, 2))[0]
+            elif ln == 127:
+                ln = struct.unpack("!Q", ws_recv_exact(sock, buf, 8))[0]
+            payload = ws_recv_exact(sock, buf, ln) if ln else b""
+            return fin, opcode, payload
+
+        def ws_connect(port: int, path: str, extra_headers: str = "", pipelined: bytes = b""):
+            key = "dGhlIHNhbXBsZSBub25jZQ=="
+            expected_accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            req = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Version: 13\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                f"{extra_headers}\r\n"
+            ).encode() + pipelined
+            s = socket.create_connection(("127.0.0.1", port), timeout=3.0)
+            s.settimeout(3.0)
+            s.sendall(req)
+            buf = bytearray()
+            while b"\r\n\r\n" not in buf:
+                chunk = s.recv(4096)
+                if not chunk:
+                    raise EOFError(f"EOF during WS handshake: {bytes(buf)!r}")
+                buf.extend(chunk)
+            idx = buf.index(b"\r\n\r\n")
+            head = bytes(buf[:idx + 4])
+            del buf[:idx + 4]
+            return s, head, buf, expected_accept
+
+        # 20a. 1-worker RFC 6455 protocol compliance: auth, 426, pipelined frame, binary, fragmentation + interleaved ping, 1002/1007/1009, server close
+        pw1 = start_cmd([chat_bin, "18521", "1"], 18521)
+        try:
+            # Unauthorized upgrade blocked by .before guard
+            s401, h401, _, _ = ws_connect(18521, "/secure/ws")
+            s401.close()
+            assert h401.startswith(b"HTTP/1.1 401 Unauthorized\r\n"), h401
+
+            # Wrong version -> 426 Upgrade Required with Sec-WebSocket-Version: 13
+            r426 = probe(
+                18521,
+                b"GET /ws/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 8\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            )
+            assert r426.startswith(b"HTTP/1.1 426 ") and b"Sec-WebSocket-Version: 13\r\n" in r426, r426
+
+            # Authorized upgrade with subprotocol + initial on_open frame
+            sa, ha, ba, acc = ws_connect(18521, "/secure/ws", "X-Ws-Token: secret\r\n")
+            try:
+                assert ha.startswith(b"HTTP/1.1 101 Switching Protocols\r\n"), ha
+                assert f"Sec-WebSocket-Accept: {acc}\r\n".encode() in ha, ha
+                assert b"Sec-WebSocket-Protocol: aortix.v1\r\n" in ha, ha
+                assert ws_recv_frame(sa, ba) == (True, 1, b"ready:echo")
+            finally:
+                sa.close()
+
+            # Pipelined text frame in upgrade packet + 300B binary + fragmented text with interleaved Ping + /close (1000)
+            pipe_frame = ws_mask_frame(1, b"pipe-hello")
+            se, he, be, _ = ws_connect(18521, "/ws/echo", pipelined=pipe_frame)
+            try:
+                assert he.startswith(b"HTTP/1.1 101 Switching Protocols\r\n"), he
+                assert ws_recv_frame(se, be) == (True, 1, b"ready:echo")
+                assert ws_recv_frame(se, be) == (True, 1, b"echo:pipe-hello")
+
+                bin300 = bytes((i * 7) & 0xFF for i in range(300))
+                se.sendall(ws_mask_frame(2, bin300))
+                assert ws_recv_frame(se, be) == (True, 2, bin300)
+
+                se.sendall(
+                    ws_mask_frame(1, b"frag1-", fin=False)
+                    + ws_mask_frame(9, b"ping-mid", fin=True)
+                    + ws_mask_frame(0, b"frag2-", fin=False)
+                    + ws_mask_frame(0, b"frag3", fin=True)
+                )
+                assert ws_recv_frame(se, be) == (True, 10, b"ping-mid")
+                assert ws_recv_frame(se, be) == (True, 1, b"echo:frag1-frag2-frag3")
+
+                se.sendall(ws_mask_frame(1, b"/close"))
+                fin, op, pl = ws_recv_frame(se, be)
+                assert fin and op == 8 and struct.unpack("!H", pl[:2])[0] == 1000 and pl[2:] == b"bye", (fin, op, pl)
+            finally:
+                se.close()
+
+            # Protocol error 1002: unmasked client frame
+            s_unm, _, b_unm, _ = ws_connect(18521, "/ws/echo")
+            try:
+                assert ws_recv_frame(s_unm, b_unm) == (True, 1, b"ready:echo")
+                s_unm.sendall(ws_mask_frame(1, b"bad", masked=False))
+                fin, op, pl = ws_recv_frame(s_unm, b_unm)
+                assert fin and op == 8 and struct.unpack("!H", pl[:2])[0] == 1002, (fin, op, pl)
+            finally:
+                s_unm.close()
+
+            # Protocol error 1007: invalid UTF-8 text frame
+            s_u7, _, b_u7, _ = ws_connect(18521, "/ws/echo")
+            try:
+                assert ws_recv_frame(s_u7, b_u7) == (True, 1, b"ready:echo")
+                s_u7.sendall(ws_mask_frame(1, b"\xff\xfe"))
+                fin, op, pl = ws_recv_frame(s_u7, b_u7)
+                assert fin and op == 8 and struct.unpack("!H", pl[:2])[0] == 1007, (fin, op, pl)
+            finally:
+                s_u7.close()
+
+            # Protocol error 1009: oversized frame (>16384B configured on live_chat)
+            s_big, _, b_big, _ = ws_connect(18521, "/ws/echo")
+            try:
+                assert ws_recv_frame(s_big, b_big) == (True, 1, b"ready:echo")
+                s_big.sendall(ws_mask_frame(2, b"x" * 20000))
+                fin, op, pl = ws_recv_frame(s_big, b_big)
+                assert fin and op == 8 and struct.unpack("!H", pl[:2])[0] == 1009, (fin, op, pl)
+            finally:
+                s_big.close()
+
+            pw1.terminate()
+            assert pw1.wait(timeout=3.0) == 0
+        finally:
+            stop_aortix(pw1)
+
+        # 20b. 2-worker cross-worker room pub/sub + HTTP->WS broadcast + graceful SIGTERM 1001 Going Away
+        pw2 = start_cmd([chat_bin, "18522", "2"], 18522)
+        try:
+            c1, h1, b1, _ = ws_connect(18522, "/ws/rooms/devs")
+            c2, h2, b2, _ = ws_connect(18522, "/ws/rooms/devs")
+            try:
+                assert h1.startswith(b"HTTP/1.1 101 ") and h2.startswith(b"HTTP/1.1 101 ")
+                assert ws_recv_frame(c1, b1) == (True, 1, b"joined:devs")
+                assert ws_recv_frame(c2, b2) == (True, 1, b"joined:devs")
+
+                # Client 1 (worker 0) publishes to room -> reaches both Client 1 and Client 2 (worker 1)
+                c1.sendall(ws_mask_frame(1, b"cross-worker-hi"))
+                assert ws_recv_frame(c1, b1) == (True, 1, b"[devs] cross-worker-hi")
+                assert ws_recv_frame(c2, b2) == (True, 1, b"[devs] cross-worker-hi")
+
+                # HTTP POST broadcast bridge -> reaches both WS clients across workers
+                hb = b'{"text":"from-http-bridge"}'
+                r_hb = probe(
+                    18522,
+                    f"POST /api/rooms/devs/broadcast HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {len(hb)}\r\n\r\n".encode() + hb,
+                )
+                assert r_hb.startswith(b"HTTP/1.1 200 OK\r\n") and b'"delivered":2' in r_hb, r_hb
+                assert ws_recv_frame(c1, b1) == (True, 1, b"from-http-bridge")
+                assert ws_recv_frame(c2, b2) == (True, 1, b"from-http-bridge")
+
+                r_st = probe(18522, b"GET /api/stats HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                assert b'"rooms":1' in r_st and b'"connections":2' in r_st, r_st
+
+                # Graceful SIGTERM sends RFC 6455 1001 Going Away to every open WS connection and exits 0
+                t_term = time.time()
+                pw2.terminate()
+                f1, op1, p1 = ws_recv_frame(c1, b1)
+                f2, op2, p2 = ws_recv_frame(c2, b2)
+                assert f1 and op1 == 8 and struct.unpack("!H", p1[:2])[0] == 1001, (f1, op1, p1)
+                assert f2 and op2 == 8 and struct.unpack("!H", p2[:2])[0] == 1001, (f2, op2, p2)
+                assert pw2.wait(timeout=3.0) == 0
+                assert time.time() - t_term < 2.5
+            finally:
+                c1.close()
+                c2.close()
+        finally:
+            stop_aortix(pw2)
+        print("PASS 20: live v0.5 RFC 6455 WebSockets (1w auth/426/pipelined/binary/fragmented+ping/1002/1007/1009 + 2w cross-worker rooms/HTTP bridge/SIGTERM 1001)")
     finally:
         shutil.rmtree(ex_tmp, ignore_errors=True)
 
