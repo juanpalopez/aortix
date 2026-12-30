@@ -57,7 +57,7 @@ def read_meta() -> dict:
     bench = json.loads(read_text(ROOT / "bench_results.json"))
     return {
         "version": m_ver.group(1) if m_ver else "0.4.0",
-        "toolchain": m_tc.group(1) if m_tc else "0.0.26",
+        "toolchain": m_tc.group(1) if m_tc else "0.0.27",
         "bench": bench,
     }
 
@@ -216,12 +216,24 @@ def strip_md_inline(text: str) -> str:
 
 def render_bench_panel(bench: dict) -> str:
     scenarios = bench["scenarios"]
-    blust_ver = bench.get("meta", {}).get("versions", {}).get("blust", "v0.4.0")
-    rows_meta = [
+    vers = bench.get("meta", {}).get("versions", {})
+    blust_ver = vers.get("blust", "v0.6.0")
+    ntex_ver = vers.get("ntex", "4")
+    axum_ver = vers.get("axum", "0.8")
+    elysia_ver = vers.get("elysia", "1.4")
+    hono_ver = vers.get("hono", "5")
+    blood_rows = [
         ("aortix_static", "aortix static", True, "primary"),
         ("aortix_dynamic", "aortix dynamic", True, "secondary"),
         ("blood_pkg_http", "Blood pkg/http", False, "peer"),
         ("blood_blust", f"Blust {blust_ver}", False, "peer"),
+    ]
+    cross_candidates = [
+        ("elysia_static", f"Elysia {elysia_ver} static", False, "cross"),
+        ("rust_ntex", f"Rust ntex {ntex_ver}", False, "cross"),
+        ("rust_axum", f"Rust axum {axum_ver}", False, "cross"),
+        ("elysia_dynamic", f"Elysia {elysia_ver} dyn", False, "cross"),
+        ("hono_bun", f"Hono {hono_ver} (Bun)", False, "cross"),
     ]
     views = []
     for idx_sc, (sc_key, show_p99, note) in enumerate(
@@ -231,18 +243,22 @@ def render_bench_panel(bench: dict) -> str:
         ]
     ):
         sc = scenarios[sc_key]
+        cross_rows = [r for r in cross_candidates if r[0] in sc]
+        all_rows = blood_rows + cross_rows
         raw_med = sc["blood_raw"]["median"]
-        max_val = max([raw_med] + [sc[k]["median"] for k, _, _, _ in rows_meta]) * 1.04
+        max_val = max([raw_med] + [sc[k]["median"] for k, _, _, _ in all_rows]) * 1.04
         ceil_pct = min(98.0, (raw_med / max_val) * 100.0)
         rows_html = []
-        for key, label, is_aortix, cls in rows_meta:
+        for idx_r, (key, label, is_aortix, cls) in enumerate(all_rows):
+            if cross_rows and idx_r == len(blood_rows):
+                rows_html.append('<div class="bench-group-sep"><span>Cross-language peers (Rust &amp; Bun · 1 worker)</span></div>')
             st = sc[key]
             med = st["median"]
             pct = (med / max_val) * 100.0
             sub = (
                 f"p50 {st['p50_ms_med']:.2f}ms · p99 {st['p99_ms_med']:.2f}ms"
                 if show_p99 and st.get("p99_ms_med") is not None
-                else f"RSS {st['srv_rss_mb']:.1f} MB · 0 err"
+                else f"RSS {st['srv_rss_mb']:.1f} MB · {st['resp_len']}B · 0 err"
             )
             name_cls = "bench-name strong" if is_aortix else "bench-name"
             rows_html.append(
@@ -272,7 +288,7 @@ def render_bench_panel(bench: dict) -> str:
         '<button class="seg-btn active" type="button" data-bench-tab="pipe16_1w">pipe16_1w · Pipelined</button>'
         '<button class="seg-btn" type="button" data-bench-tab="oha_ka_1w">oha_ka_1w · Keep-Alive</button>'
         '</div>'
-        '<span class="bench-meta-note">Apple M2 · 5 interleaved rounds · 126B exact parity · 0 drift</span>'
+        '<span class="bench-meta-note">Apple M2 · 5 interleaved rounds · 10 targets · 0 drift</span>'
         '</div>'
         + "".join(views)
         + "</div>"
@@ -739,8 +755,8 @@ app.listen_with_hub("127.0.0.1:8080", hub)?"""
     <section>
       <div class="section-head">
         <div class="section-kicker">Verified Numbers</div>
-        <h2>Head-to-head on Blood {html.escape(meta['toolchain'])}</h2>
-        <p>126-byte exact parity on Apple M2 — generated straight from <code>bench_results.json</code>.</p>
+        <h2>Head-to-head on Blood {html.escape(meta['toolchain'])}, Rust &amp; Bun</h2>
+        <p>Single-worker interleaved runs on Apple M2 — generated straight from <code>bench_results.json</code>.</p>
       </div>
       {render_bench_panel(bench)}
     </section>

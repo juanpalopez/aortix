@@ -612,7 +612,7 @@ pub fn build_host_ctx(
     }
 }
 
-@inline
+@inline(never)
 @overflow(wrap)
 pub fn build_ctx_reused<S>(
     req: WireRequest,
@@ -682,7 +682,7 @@ pub fn build_ctx_reused<S>(
     }
 }
 
-@inline
+@inline(never)
 @overflow(wrap)
 pub fn reclaim_ctx_scratch<S>(mut ctx: Ctx<S>, mut scratch: CtxScratch) {
     if ctx.headers_raw.cap() > 0u64 {

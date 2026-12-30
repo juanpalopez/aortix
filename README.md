@@ -1,13 +1,13 @@
 # aortix
 
-**Fast, zero-dependency, contract-first HTTP/1.1 web framework for [Blood](https://blood-lang.org) (`0.0.26`)** — explicit APIs, zero-allocation hot paths, single-source OpenAPI 3.1 + `422` validation, and native SSE. Predictable for humans and coding agents.
+**Fast, zero-dependency, contract-first HTTP/1.1 web framework for [Blood](https://blood-lang.org) (`0.0.27`)** — explicit APIs, zero-allocation hot paths, single-source OpenAPI 3.1 + `422` validation, and native SSE. Predictable for humans and coding agents.
 
 [Docs Site](https://pichxyaponn.github.io/aortix/) · [Getting Started](docs/getting-started.md) · [Starter Template](template/) · [Benchmarks](docs/benchmarks.md) · [`llms.txt`](llms.txt)
 
 ## Highlights
 
 - **Fluent builder API** — chain `.static_text`, `.static_json`, `.static_dir`, `.get`/`.post`/`.put`/`.patch`/`.delete`/`.options`, `.group`, `.plugin`, `.with_cors`, `.with_gzip`/`.with_compression`, `.with_security_headers`/`.with_default_header`, `.with_request_id`, `.with_rate_limit`, `.with_openapi`, `.with_schema`, `.doc`, `.before`, `.after`, `.on_error`, and `.on_not_found` on `App<S>`.
-- **Zero-allocation static & dynamic hot paths** — two-phase AOT static templates with flat `O(1)` exact-match dispatch (`3.81M req/s` on depth-16 pipelined `pipe16_1w` / `187,056 req/s` on non-pipelined `oha_ka_1w`, `102.0%` of raw `blood-http` at `2.5 MB` RSS) plus zero-allocation reusable `CtxScratch` dynamic routing (`3.01M req/s` `pipe16_1w` / `186,193 req/s` `oha_ka_1w` at `2.5 MB` RSS) and zero-alloc AOT gzip/OpenAPI/Scalar templates, all enforced in tests with `@budget(max_heap_allocs: 0)` and `spills=0` on arm64.
+- **Zero-allocation static & dynamic hot paths** — two-phase AOT static templates with flat `O(1)` exact-match dispatch (`3.76M req/s` on depth-16 pipelined `pipe16_1w` / `186,785 req/s` on non-pipelined `oha_ka_1w`, `100.2%` of raw `blood-http` at `2.5 MB` RSS) plus zero-allocation reusable `CtxScratch` dynamic routing (`3.06M req/s` `pipe16_1w` / `186,706 req/s` `oha_ka_1w` at `2.5 MB` RSS) and zero-alloc AOT gzip/OpenAPI/Scalar templates, all enforced in tests with `@budget(max_heap_allocs: 0)` and `spills=0` on arm64.
 - **Native Chunked Response Streaming & Server-Sent Events (SSE)** — RFC 9112 §7.1 HTTP/1.1 `Transfer-Encoding: chunked` streaming (`chunked`, `chunked_text`, incremental pull generator `stream`/`stream_with`, HTTP/1.0 raw-body + `Connection: close` fallback, `HEAD` 0-byte body) and native WHATWG HTML §9.2.6 SSE (`sse_events`, `sse_stream`/`sse_stream_with`, live pub/sub `sse_subscribe`/`sse_subscribe_many` + `with_sse_publish` backed by lock-safe, HashDoS-immune `SseHub`) with multi-topic `Last-Event-ID` chronological replay rings, `: keepalive\n\n` heartbeats, per-connection `max_sse_write_buf` slow-consumer eviction + buffer compaction, `text/event-stream` gzip/buffering guards, OpenAPI `.with_response_sse(...)` docs, and graceful `SIGTERM`/`SIGINT` `0\r\n\r\n` stream termination across both 1-worker and N-worker servers.
 - **Full Request Contract Validation + OpenAPI 3.1 + Scalar UI** — build schemas once with `Schema.object()` / `.string()` / `.integer()` / `.number()` / `.boolean()` / `.array()` / `.ref_name()`, get automatic `422 Unprocessable Entity` validation across **`path`, `query`, `header`, `cookie`, and JSON `body`** from one `RouteDoc` source of truth (OpenAPI 3.1 `style: form`/`simple` arrays, JSON `content` object params, scalar HPP duplicate rejection, strict percent/UTF-8 & 64-bit integer checks, Unicode code-point lengths, duplicate-key rejection, strict `email`/`uri`/`uuid` formats), AOT pre-rendered `/openapi.json` (OpenAPI `3.1.0`), and a built-in Scalar API Reference UI on `/docs` (`Scalar.createApiReference`).
 - **Hardened HTTP/1.1 engine** — `kqueue`/`std.sys.Poll` non-blocking server with L1-hot per-worker scratch buffers (`~2.5 MB` RSS), RFC 9110/9112 validation (`tchar` bitmask, strict single `Host`, `Content-Length` framing, bounded `Transfer-Encoding: chunked` request decoding with strict RFC 9112 §7.1.1 `chunk-ext`/trailer/bare-LF validation and anti-smuggling guards blocking `TE+CL`/HTTP/1.0/duplicate/unsupported codings, `HEAD` 0-byte body, `405` + `Allow`, sticky `Connection: close`, `431` graceful drain per RFC 9112 §9.6, full pipelined backpressure & `SHUT_WR` drain, idle timeout, Slowloris `header_timeout_sec` -> `408`, `max_connections` cap, accept-error backoff, and graceful `SIGINT`/`SIGTERM` shutdown on both 1-worker and multi-worker modes that finishes requests and pull streams already in flight before `shutdown_timeout_sec`).
@@ -162,7 +162,7 @@ let app = aortix.App.new()
 
 ### Host I/O in handlers
 
-Because Blood `0.0.26` stored function pointers (`fn(Ctx<S>) -> Res`) cannot declare `needs` or `fails`, `aortix` provides two host-I/O patterns:
+Because Blood `0.0.27` stored function pointers (`fn(Ctx<S>) -> Res`) cannot declare `needs` or `fails`, `aortix` provides two host-I/O patterns:
 
 1. **Declarative file serving** — return `aortix.file("public/index.html", "text/html")` or register `.static_dir("/assets", "public")`. Files are read via `std.sys.Fs`, with absolute paths and `..` segments blocked (`403`).
 2. **`HostHandler` shareable service** — register `.host_get` / `.host_post` / `.host_put` / `.host_delete` with a `u64` tag and provide a layer:
@@ -179,7 +179,7 @@ layer MyHost: aortix.HostHandler needs { std.sys.Fs, std.sys.Clock } {
 }
 ```
 
-`HttpError` variants (`.BadRequest`, `.Unauthorized`, `.Forbidden`, `.NotFound`, `.Internal`, `.Custom`) map automatically to HTTP status responses. Since `std.sys.Env` and `std.sys.Signals` are non-shareable in Blood `0.0.26`, read environment variables at startup and pass them into `App.with_state(...)`.
+`HttpError` variants (`.BadRequest`, `.Unauthorized`, `.Forbidden`, `.NotFound`, `.Internal`, `.Custom`) map automatically to HTTP status responses. Since `std.sys.Env` and `std.sys.Signals` are non-shareable in Blood `0.0.27`, read environment variables at startup and pass them into `App.with_state(...)`.
 
 ### Multi-worker serving
 
@@ -238,36 +238,51 @@ python3 verify_aortix.py
 ./scripts/check_hotpath_spills.sh
 ./scripts/check_pkg_consumer.sh
 
-# Interleaved 5-round Blood-framework benchmark runner with regression gate (set AORTIX_BENCH_DIR)
-python3 bench_aortix.py 5 2 --cooldown 60 --round-cooldown 8 --min-static-ratio 0.93
+# Interleaved 5-round Blood + cross-language benchmark runner with regression gate (set AORTIX_BENCH_DIR)
+python3 bench_aortix.py 5 2 --cooldown 60 --round-cooldown 12 --min-static-ratio 0.93
 ```
 
-## Measured performance (Blood `0.0.26` frameworks)
+## Measured performance (Blood `0.0.27`, Rust & Bun)
 
-Measured on Apple M2 (macOS arm64), **1 worker / 1 core saturated**, **5 interleaved rounds** (2s/run + 1s warmup, 60s scenario cooldown + 8s round cooldown, `thermal_drift.detected: false` — `-2.13%` median drop on `pipe16_1w`, `-0.23%` median drop on `oha_ka_1w`, `0/5` affected targets), **0 errors across all 50 runs**, with exact **126-byte HTTP/1.1 response parity** (`200 OK`, RFC 7231 `Date`, `Server`, `Content-Type: text/plain`, `Content-Length: 13`, body `"Hello, World!"`; raw data in [`bench_results.json`](bench_results.json)):
+Measured on Apple M2 (macOS arm64), **1 worker / 1 CPU core saturated**, **5 interleaved rounds across all 10 targets** (2s/run + 1s warmup, 60s scenario cooldown + 12s round cooldown, `thermal_drift.detected: false` — `-0.09%` median drop on `pipe16_1w`, `-0.20%` median drop on `oha_ka_1w`, `0/10` affected targets), **0 errors across all 100 timed runs**, returning HTTP/1.1 `200 OK` with RFC 7231 `Date`, `Server`, `Content-Type: text/plain`, `Content-Length: 13`, and `"Hello, World!"` (`126B` exact wire parity on Blood, Rust, and Elysia dynamic; `152B` on Elysia static and `141B` on Hono due to Bun/Hono default response headers; raw data in [`bench_results.json`](bench_results.json)):
 
 - **Workloads:**
   - `pipe16_1w` — HTTP/1.1 pipelined plaintext (`64` connections, pipeline depth `16`, `2` load-generator threads)
   - `oha_ka_1w` — HTTP/1.1 keep-alive non-pipelined plaintext (`oha`, `64` connections, no compression)
+- **Build flags:** Blood `0.0.27` (`BLOOD_CPU=native --opt 3 --lto thin`), Rust `1.101.0` (`RUSTFLAGS="-C target-cpu=native" cargo build --release`, `opt-level=3`, `lto="thin"`, `codegen-units=1`, 1 worker / `current_thread`), Bun `1.5.0` (`NODE_ENV=production`, 1 process).
 
-| Blood `0.0.26` Framework | `pipe16_1w` median (req/s) | `oha_ka_1w` median (req/s) | `oha` p50 / p99 | RSS |
+### Blood `0.0.27` frameworks
+
+| Blood `0.0.27` Framework | `pipe16_1w` median (req/s) | `oha_ka_1w` median (req/s) | `oha` p50 / p99 | RSS |
 |---|---:|---:|---|---:|
-| **`aortix` static** (`.static_text`, `v0.4.0`) | **3,808,108** | **187,056** | **0.285 / 0.606 ms** | **2.5 MB** |
-| **`aortix` dynamic** (`.get` closure, 0 allocs) | **3,009,069** | **186,193** | **0.285 / 0.605 ms** | **2.5 MB** |
-| Blood `pkg/http` (`0.0.26`, first-party) | 2,530,866 | 180,811 | 0.295 / 0.628 ms | 2.0 MB |
-| `Blust` `v0.4.0` | 1,512,571 | 170,637 | 0.317 / 0.674 ms | 2.0 MB |
+| **`aortix` static** (`.static_text`, `v0.4.0`) | **3,760,427** | **186,785** | **0.283 / 0.593 ms** | **2.5 MB** |
+| **`aortix` dynamic** (`.get` closure, 0 allocs) | **3,055,797** | **186,706** | **0.283 / 0.594 ms** | **2.5 MB** |
+| Blood `pkg/http` (`0.0.27`, first-party) | 2,526,673 | 181,024 | 0.294 / 0.623 ms | 2.0 MB |
+| `Blust` `v0.6.0` | 1,658,553 | 171,643 | 0.314 / 0.674 ms | 2.1 MB |
 
-*Reference ceiling — raw hardcoded Blood TCP loop (`blood-http`, no router): `3,731,947 req/s` (`pipe16_1w`), `188,460 req/s` (`oha_ka_1w`), `0.282 / 0.578 ms` (`p50/p99`), `6.1 MB` RSS.*
+*Reference ceiling — raw hardcoded Blood TCP loop (`blood-http`, no router): `3,751,673 req/s` (`pipe16_1w`), `188,818 req/s` (`oha_ka_1w`), `0.281 / 0.574 ms` (`p50/p99`), `6.1 MB` RSS.*
 
-Key takeaways (same machine, same compiler `blood 0.0.26`, same interleaved harness):
-- **`aortix` static** runs **1.50x** faster than Blood's first-party `pkg/http` and **2.52x** faster than `Blust v0.4.0` on depth-16 pipelined `pipe16_1w` (**+3.5%** / **+9.6%** on non-pipelined `oha_ka_1w`), reaching **102.0%** of our raw TCP ceiling on `pipe16_1w` at **2.5 MB RSS**.
-- **`aortix` dynamic** (`.get` closure with full `O(1)` `ExactSlot` routing and zero-allocation `CtxScratch` reuse) runs **1.19x** faster than `Blood pkg/http` and **1.99x** faster than `Blust v0.4.0` on `pipe16_1w` (**+3.0%** / **+9.1%** on `oha_ka_1w`) at **2.5 MB RSS**.
+### Cross-language frameworks (same interleaved run, 1 worker)
+
+| Framework (Runtime) | Wire | `pipe16_1w` median (req/s) | `oha_ka_1w` median (req/s) | `oha` p50 / p99 | RSS |
+|---|---:|---:|---:|---|---:|
+| **`aortix` static** (Blood `0.0.27`) | 126B | **3,760,427** | **186,785** | **0.283 / 0.593 ms** | **2.5 MB** |
+| **`aortix` dynamic** (Blood `0.0.27`, 0 allocs) | 126B | **3,055,797** | **186,706** | **0.283 / 0.594 ms** | **2.5 MB** |
+| `Elysia` `1.4.34` static (Bun `1.5.0`) | 152B | 1,702,282 | 168,553 | 0.322 / 0.693 ms | 41.2 MB |
+| `ntex` `4.13.4` (Rust `1.101.0`, `tokio`, 1w) | 126B | 1,566,211 | 171,567 | 0.368 / 0.510 ms | 6.4 MB |
+| `axum` `0.8.9` (Rust `1.101.0`, `tokio`, 1w) | 126B | 522,928 | 155,792 | 0.405 / 0.495 ms | 4.4 MB |
+| `Elysia` `1.4.34` dynamic (Bun `1.5.0`) | 126B | 239,690 | 149,899 | 0.373 / 0.809 ms | 56.6 MB |
+| `Hono` `5.0.6` (Bun `1.5.0`, `Bun.serve`) | 141B | 217,152 | 145,146 | 0.387 / 0.841 ms | 51.2 MB |
+
+Key takeaways (same machine, same interleaved 10-target harness, server CPU `86.4%`–`100.1%`):
+- **Within Blood `0.0.27`:** `aortix` static runs **1.49x** faster than Blood's first-party `pkg/http` and **2.27x** faster than `Blust v0.6.0` on `pipe16_1w` (**+3.2%** / **+8.8%** on `oha_ka_1w`), matching our raw TCP ceiling (**100.2%**) at **2.5 MB RSS**. `aortix` dynamic (0 allocs) runs **1.21x** faster than `pkg/http` and **1.84x** faster than `Blust v0.6.0` on `pipe16_1w`.
+- **Cross-language (`pipe16_1w` & `oha_ka_1w`):** On pipelined `pipe16_1w`, `aortix` static leads `Elysia` static by **2.21x**, Rust `ntex` by **2.40x**, and Rust `axum` by **7.19x**; `aortix` dynamic leads `ntex` by **1.95x**, `axum` by **5.84x**, `Elysia` dynamic by **12.75x**, and `Hono` (Bun) by **14.07x**. On non-pipelined `oha_ka_1w` (where macOS loopback syscall/RTT dominates), `aortix` leads on throughput (**+8.9%** vs `ntex`, **+10.8%** vs `Elysia` static, **+19.9%** vs `axum`, **+28.7%** vs `Hono`) and `p50` (`0.283 ms`), while Rust `axum`/`ntex` hold tighter `p99` tail latency (`0.495–0.510 ms` vs `0.593 ms`) and `aortix` uses `16x–22x` less RSS than Bun runtimes (`2.5 MB` vs `41–57 MB`).
 
 ## Workspace structure
 
 | Path | Responsibility |
 |---|---|
-| `workspace.blood` | Workspace manifest (`packages/*`, `examples/*`, pinned to Blood `0.0.26`) |
+| `workspace.blood` | Workspace manifest (`packages/*`, `examples/*`, pinned to Blood `0.0.27`) |
 | `packages/aortix/package.blood` | Pure library package manifest (`aortix` v0.4.0, no `entry`, explicit `caps`) |
 | `packages/aortix/wire.blood` | Wire parser (`WireRequest.is_http11`), bounded chunked request decoder, URL percent-decode, cookie parser, `DateCache`, `StaticTemplate`, `Allow` |
 | `packages/aortix/router.blood` | `O(1)` zero-alloc `ExactSlot` route map plus `:param` / `*wildcard` segment matcher |

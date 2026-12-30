@@ -760,6 +760,27 @@ a:hover { text-decoration: underline; }
 .bench-fill.peer {
   background: #475569;
 }
+.bench-fill.cross {
+  background: linear-gradient(90deg, #334155, #64748b);
+}
+.bench-group-sep {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 4px 0 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+.bench-group-sep::before,
+.bench-group-sep::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
 .bench-ceiling {
   position: absolute;
   top: -5px;

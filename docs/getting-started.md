@@ -1,10 +1,10 @@
 # Getting Started
 
-Zero-dependency HTTP/1.1 web framework for [Blood](https://blood-lang.org) (`0.0.26`) — **1 dependency, 0 `Grant` blocks**.
+Zero-dependency HTTP/1.1 web framework for [Blood](https://blood-lang.org) (`0.0.27`) — **1 dependency, 0 `Grant` blocks**.
 
 ## Requirements
 
-- **Blood `0.0.26`** (`blood --version`)
+- **Blood `0.0.27`** (`blood --version`)
 - **Clang 16+** (`$BLOOD_CC`) on macOS arm64, Linux x86-64-v3, or Linux arm64
 
 ## Option 1: Copy `template/` (fastest)
@@ -37,7 +37,7 @@ Package {
     name: "my_app"
     version: "0.1.0"
     entry: "my_app.main"
-    toolchain: "0.0.26"
+    toolchain: "0.0.27"
     deps: [
         Dep {
             name: "aortix"

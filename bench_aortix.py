@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import socket
 import statistics
 import subprocess
@@ -20,6 +21,10 @@ AORTIX_BIN = os.path.join(AORTIX_DIR, "aortix")
 BLOOD_RAW_BIN = os.path.join(BENCH_DIR, "blood-http", "blood-http")
 BLOOD_PKG_HTTP_BIN = os.path.join(BENCH_DIR, "blood-pkg-http", "blood-pkg-http")
 BLOOD_BLUST_BIN = os.path.join(BENCH_DIR, "blood-blust", "blood-blust")
+RUST_NTEX_BIN = os.path.join(BENCH_DIR, "rust-ntex", "target", "release", "rust-ntex-bench")
+RUST_AXUM_BIN = os.path.join(BENCH_DIR, "rust-axum", "target", "release", "rust-axum-bench")
+BUN_DIR = os.path.join(BENCH_DIR, "bun-elysia")
+BUN_BIN = shutil.which("bun") or os.path.join(BUN_DIR, "bin", "bun")
 PIPEBENCH = os.path.join(BENCH_DIR, "pipebench", "target", "release", "pipebench")
 
 DATE_RE = re.compile(rb"Date: [A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT\r\n", re.IGNORECASE)
@@ -134,30 +139,56 @@ def detect_thermal_drift(sc_sum: dict) -> dict:
 
 def start_target(name: str, port: int) -> tuple[subprocess.Popen, int, int]:
     env = os.environ.copy()
-    env["BLOOD_THREADS"] = "4"
+    cwd = BENCH_DIR
     actual_port = port
     if name == "blood_raw":
         cmd = [BLOOD_RAW_BIN, f"127.0.0.1:{port}", "1"]
+        env["BLOOD_THREADS"] = "4"
         expected = "B"
     elif name == "aortix_static":
         cmd = [AORTIX_BIN, f"127.0.0.1:{port}", "1", "static"]
+        env["BLOOD_THREADS"] = "4"
         expected = "A"
     elif name == "aortix_dynamic":
         cmd = [AORTIX_BIN, f"127.0.0.1:{port}", "1", "dynamic"]
+        env["BLOOD_THREADS"] = "4"
         expected = "A"
     elif name == "blood_pkg_http":
         actual_port = 18643
         cmd = [BLOOD_PKG_HTTP_BIN]
+        env["BLOOD_THREADS"] = "4"
         expected = "H"
     elif name == "blood_blust":
         actual_port = 18644
         cmd = [BLOOD_BLUST_BIN]
+        env["BLOOD_THREADS"] = "4"
         expected = "L"
+    elif name == "rust_ntex":
+        cmd = [RUST_NTEX_BIN, f"127.0.0.1:{port}"]
+        expected = "N"
+    elif name == "rust_axum":
+        cmd = [RUST_AXUM_BIN, f"127.0.0.1:{port}"]
+        expected = "X"
+    elif name == "elysia_static":
+        cmd = [BUN_BIN, os.path.join(BUN_DIR, "elysia_static.ts"), str(port)]
+        env["NODE_ENV"] = "production"
+        cwd = BUN_DIR
+        expected = "E"
+    elif name == "elysia_dynamic":
+        cmd = [BUN_BIN, os.path.join(BUN_DIR, "elysia_dynamic.ts"), str(port)]
+        env["NODE_ENV"] = "production"
+        cwd = BUN_DIR
+        expected = "E"
+    elif name == "hono_bun":
+        cmd = [BUN_BIN, os.path.join(BUN_DIR, "hono_bun.ts"), str(port)]
+        env["NODE_ENV"] = "production"
+        cwd = BUN_DIR
+        expected = "H"
     else:
         raise ValueError(name)
 
     assert_port_free(actual_port)
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
+    proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
     try:
         wait_port(actual_port, proc)
         resp_len = preflight(actual_port, expected)
@@ -296,8 +327,25 @@ def check_ratios(results: dict, min_static_ratio: float | None) -> None:
             raise SystemExit(f"FAIL: static ratio {ratio:.4f} < {min_static_ratio:.4f}")
 
 
+def read_pkg_ver(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f).get("version", "unknown")
+    except Exception:
+        return "unknown"
+
+
+def read_cargo_lock_ver(lock_path: str, pkg_name: str) -> str:
+    try:
+        text = open(lock_path, encoding="utf-8").read()
+        m = re.search(rf'name = "{re.escape(pkg_name)}"\nversion = "([^"]+)"', text)
+        return m.group(1) if m else "unknown"
+    except Exception:
+        return "unknown"
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Blood-framework interleaved benchmark runner for aortix")
+    parser = argparse.ArgumentParser(description="Blood + cross-language interleaved benchmark runner for aortix")
     parser.add_argument("rounds", nargs="?", type=int, default=5, help="Interleaved rounds per scenario")
     parser.add_argument("secs", nargs="?", type=int, default=2, help="Seconds per timed run")
     parser.add_argument("--cooldown", type=int, default=15, help="Cooldown seconds between scenarios (default 15)")
@@ -306,6 +354,16 @@ def main() -> None:
         type=int,
         default=0,
         help="Optional cooldown seconds between rounds within a scenario (default 0, useful on fanless CPUs)",
+    )
+    parser.add_argument(
+        "--blood-only",
+        action="store_true",
+        help="Run only Blood targets (blood_raw, aortix_static, aortix_dynamic, blood_pkg_http, blood_blust)",
+    )
+    parser.add_argument(
+        "--preflight-only",
+        action="store_true",
+        help="Start each selected target, verify HTTP/1.1 preflight parity, print response byte length, and exit",
     )
     parser.add_argument(
         "--min-static-ratio",
@@ -332,8 +390,31 @@ def main() -> None:
     secs = args.secs
     cooldown = max(0, args.cooldown)
     round_cooldown = max(0, args.round_cooldown)
-    targets = ["blood_raw", "aortix_static", "aortix_dynamic", "blood_pkg_http", "blood_blust"]
-    ports = {"blood_raw": 18602, "aortix_static": 18603, "aortix_dynamic": 18604, "blood_pkg_http": 18643, "blood_blust": 18644}
+    blood_targets = ["blood_raw", "aortix_static", "aortix_dynamic", "blood_pkg_http", "blood_blust"]
+    cross_targets = ["rust_ntex", "rust_axum", "elysia_static", "elysia_dynamic", "hono_bun"]
+    targets = blood_targets if args.blood_only else blood_targets + cross_targets
+    ports = {
+        "blood_raw": 18602,
+        "aortix_static": 18603,
+        "aortix_dynamic": 18604,
+        "blood_pkg_http": 18643,
+        "blood_blust": 18644,
+        "rust_ntex": 18645,
+        "rust_axum": 18646,
+        "elysia_static": 18647,
+        "elysia_dynamic": 18648,
+        "hono_bun": 18649,
+    }
+
+    if args.preflight_only:
+        for t in targets:
+            srv, resp_len, actual_port = start_target(t, ports[t])
+            try:
+                print(f"PREFLIGHT OK {t:15s} port={actual_port} resp_len={resp_len}B", flush=True)
+            finally:
+                stop_target(srv)
+                time.sleep(0.1)
+        return
 
     blood_ver = subprocess.check_output(["blood", "--version"], text=True).strip()
     m_ver = re.search(r"blood\s+(\d+\.\d+\.\d+)", blood_ver)
@@ -352,18 +433,30 @@ def main() -> None:
             m_blust = re.search(r'tag:\s*"([^"]+)"', bf.read())
             if m_blust:
                 blust_ver = m_blust.group(1)
+    versions = {
+        "blood": blood_ver,
+        "aortix": aortix_ver,
+        "blood_pkg_http": f"{blood_short} (first-party)",
+        "blust": blust_ver,
+    }
+    if not args.blood_only:
+        versions.update(
+            {
+                "rust": subprocess.check_output(["rustc", "--version"], text=True).strip(),
+                "ntex": read_cargo_lock_ver(os.path.join(BENCH_DIR, "rust-ntex", "Cargo.lock"), "ntex"),
+                "axum": read_cargo_lock_ver(os.path.join(BENCH_DIR, "rust-axum", "Cargo.lock"), "axum"),
+                "bun": subprocess.check_output([BUN_BIN, "--version"], text=True).strip(),
+                "elysia": read_pkg_ver(os.path.join(BUN_DIR, "node_modules", "elysia", "package.json")),
+                "hono": read_pkg_ver(os.path.join(BUN_DIR, "node_modules", "hono", "package.json")),
+            }
+        )
     meta = {
         "uptime_start": subprocess.check_output(["uptime"], text=True).strip(),
         "cpu": subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip(),
         "rounds": rounds,
         "secs_per_run": secs,
         "source_sha256": compute_source_hash(AORTIX_DIR),
-        "versions": {
-            "blood": blood_ver,
-            "aortix": aortix_ver,
-            "blood_pkg_http": f"{blood_short} (first-party)",
-            "blust": blust_ver,
-        },
+        "versions": versions,
         "aortix_bin_bytes": os.path.getsize(AORTIX_BIN),
         "blood_raw_bin_bytes": os.path.getsize(BLOOD_RAW_BIN),
     }
