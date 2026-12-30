@@ -34,7 +34,7 @@ ENV BLOOD_CPU="generic"
 
 WORKDIR /app
 COPY package.blood package.lock ./
-RUN blood pkg fetch --frozen
+RUN blood pkg fetch
 
 COPY . .
 RUN blood --frozen check --all-errors \

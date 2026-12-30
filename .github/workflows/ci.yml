@@ -48,10 +48,10 @@ jobs:
 
       - name: Unit tests, type check, and lint
         run: |
-          blood pkg fetch --frozen
-          blood test
-          blood check
-          blood lint
+          blood pkg fetch
+          blood --frozen test
+          blood --frozen check
+          blood --frozen lint
 
       - name: Build CLI and showcase examples
         run: |
